@@ -31,6 +31,7 @@ import com.lagradost.cloudstream3.ui.home.ChildProviderSettings
 import com.lagradost.cloudstream3.ui.home.CustomHomeSources
 import com.lagradost.cloudstream3.ui.playlists.M3uPlaylist
 import com.lagradost.cloudstream3.ui.playlists.M3uPlaylistSettings
+import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen.launchSafe
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
@@ -710,7 +711,7 @@ object BackupUtils {
     fun FragmentActivity.restorePrompt() {
         runOnUiThread {
             try {
-                restoreFileSelector?.launch(
+                restoreFileSelector?.launchSafe(
                     arrayOf(
                         "text/plain",
                         "text/str",

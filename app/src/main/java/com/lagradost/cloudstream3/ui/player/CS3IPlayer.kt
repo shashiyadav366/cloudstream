@@ -1270,10 +1270,13 @@ class CS3IPlayer : IPlayer {
                         context.getString(R.string.software_decoding_key),
                         -1
                     )
+                    val isAudioOnly = current == 3 || current == 4
                     val (isSoftwareDecodingEnabled, isSoftwareDecodingPreferred) = when (current) {
                         0 -> true to false // HW+SW, aka on but prefer hw
                         2 -> true to true // SW+HW, aka on but prefer sw
                         1 -> false to false // HW, aka off
+                        3 -> true to true // HW+ but prefer sw audio
+                        4 -> true to false // HW+ but prefer hw audio
                         // -1 = automatic
                         // We do not want tv to have software decoding, because of crashes
                         else -> isLayout(PHONE or EMULATOR) to false
@@ -1296,7 +1299,17 @@ class CS3IPlayer : IPlayer {
                     }
                     compressor = activeCompressor
 
-                    val factory = if (isSoftwareDecodingEnabled) {
+                    val factory = if (isAudioOnly) {
+                        FixedNextRenderersFactoryWithoutVideo(context, activeCompressor).apply {
+                            setEnableDecoderFallback(true)
+                            setExtensionRendererMode(
+                                if (isSoftwareDecodingPreferred)
+                                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                                else
+                                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                            )
+                        }
+                    } else if (isSoftwareDecodingEnabled) {
                         FixedNextRenderersFactory(context, activeCompressor).apply {
                             setEnableDecoderFallback(true)
                             setExtensionRendererMode(
