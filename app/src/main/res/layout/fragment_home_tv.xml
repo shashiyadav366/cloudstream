@@ -136,6 +136,14 @@
         tools:listitem="@layout/homepage_parent_tv"
         tools:visibility="gone" />
 
+    <!-- Phone-only pull-to-refresh view, kept as a hidden stub so the shared
+         FragmentHomeBinding also works with the TV layout. -->
+    <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+        android:id="@+id/home_swipe_refresh"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:visibility="gone" />
+
     <TextClock
             android:id="@+id/home_clock"
             android:layout_width="wrap_content"

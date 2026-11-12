@@ -17,11 +17,9 @@ import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewbinding.ViewBinding
 import androidx.viewpager2.widget.ViewPager2
-import android.widget.Toast
 import com.google.android.material.navigation.NavigationBarItemView
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getActivity
 import com.lagradost.cloudstream3.CommonActivity.activity
-import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.noneApi
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.LoadResponse
@@ -98,10 +96,6 @@ class HomeParentItemAdapterPreview(
         }
 
         return HeaderViewHolder(binding, viewModel, accountViewModel)
-    }
-
-    override fun onBindHeader(holder: ViewHolderState<Bundle>) {
-        (holder as? HeaderViewHolder)?.bind()
     }
 
     override fun onViewDetachedFromWindow(holder: ViewHolderState<Bundle>) {
@@ -346,12 +340,6 @@ private val headProfilePic: ImageView? =
 private val headProfilePicCard: View? =
     itemView.findViewById(R.id.home_head_profile_padding)
 
-private val headReloadProvider: View? =
-    itemView.findViewById(R.id.home_head_reload_provider)
-
-private val alternateHeadReloadProvider: View? =
-    itemView.findViewById(R.id.alternate_home_head_reload_provider)
-
 private val alternateHeadProfilePic: ImageView? =
     itemView.findViewById(R.id.alternate_home_head_profile_pic)
 
@@ -478,12 +466,6 @@ private val homeNonePadding: View =
             previewViewpager.unregisterOnPageChangeCallback(previewCallback)
         }
 
-        fun bind() {
-    headReloadProvider?.setOnClickListener {
-        viewModel.reloadHomeFromUI()
-        showToast(R.string.action_reload, Toast.LENGTH_SHORT)
-    }
-}
         init {
             previewViewpager.setPageTransformer(HomeScrollTransformer())
 
@@ -512,14 +494,6 @@ private val homeNonePadding: View =
 
             headProfilePicCard?.setOnClickListener {
                 activity?.showAccountSelectLinear()
-            }
-
-            // The hero preview header (search, reload, profile) is hidden when the
-            // selected provider has no preview — custom merged sources have none —
-            // so the fallback header needs its own reload action.
-            alternateHeadReloadProvider?.setOnClickListener {
-                viewModel.reloadHomeFromUI()
-                showToast(R.string.action_reload, Toast.LENGTH_SHORT)
             }
 
             fun showAccountEditBox(context: Context): Boolean {

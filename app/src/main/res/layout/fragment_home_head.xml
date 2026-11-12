@@ -44,7 +44,7 @@
                 android:layout_weight="1"
                 android:gravity="center_vertical"
                 android:iconifiedByDefault="true"
-                android:nextFocusRight="@id/home_head_reload_provider"
+                android:nextFocusRight="@id/home_head_profile_padding"
                 android:padding="0dp"
                 android:textColor="@color/white"
                 android:textColorHint="@color/white"
@@ -69,6 +69,7 @@
                 android:nextFocusRight="@id/home_head_profile_padding"
                 android:padding="13dp"
                 android:src="@drawable/ic_refresh"
+                android:visibility="gone"
                 app:tint="?attr/white" />
 
             <!-- Profile -->
@@ -80,7 +81,7 @@
                 android:focusable="true"
                 android:foreground="@drawable/rounded_select_ripple"
                 android:gravity="center"
-                android:nextFocusLeft="@id/home_head_reload_provider"
+                android:nextFocusLeft="@id/home_search"
                 android:orientation="horizontal">
 
                 <androidx.cardview.widget.CardView
@@ -167,6 +168,7 @@
             android:nextFocusRight="@id/alternate_home_head_profile_padding"
             android:padding="13dp"
             android:src="@drawable/ic_refresh"
+            android:visibility="gone"
             app:tint="?attr/white" />
 
         <LinearLayout
@@ -177,7 +179,7 @@
             android:focusable="true"
             android:foreground="@drawable/rounded_select_ripple"
             android:gravity="center"
-            android:nextFocusLeft="@id/alternate_home_head_reload_provider"
+            android:nextFocusLeft="@id/home_search"
             android:orientation="horizontal">
 
             <androidx.cardview.widget.CardView

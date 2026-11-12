@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -909,6 +910,8 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
     override fun onDestroyView() {
         (activity as? ComponentActivity)?.detachBackPressedCallback("HomeFragment_BackPress")
+        isPullToRefresh = false
+        showReloadToastOnSuccess = false
         bottomSheetDialog?.ownHide()
         super.onDestroyView()
     }
@@ -1182,6 +1185,9 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
         configEvent.invoke()
     }
 
+    private var isPullToRefresh = false
+    private var showReloadToastOnSuccess = false
+
     @SuppressLint("SetTextI18n")
     override fun onBindingCreated(binding: FragmentHomeBinding) {
         context?.let { HomeChildItemAdapter.updatePosterSize(it) }
@@ -1194,8 +1200,8 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homeApiFab.setOnClickListener(apiChangeClickListener)
             homeApiFab.setOnLongClickListener {
                 if (currentApiName == noneApi.name) return@setOnLongClickListener false
+                showReloadToastOnSuccess = true
                 homeViewModel.reloadHomeFromUI()
-                showToast(R.string.action_reload, Toast.LENGTH_SHORT)
                 true
             }
             homeChangeApi.setOnClickListener(apiChangeClickListener)
@@ -1211,11 +1217,25 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homeMasterRecycler.setRecycledViewPool(ParentItemAdapter.sharedPool)
             homeMasterRecycler.adapter = homeMasterAdapter
 
+            // Pull-to-refresh replaces the refresh button on phones. A white
+            // ring on a translucent dark circle matches the app's dark theme.
+            homeSwipeRefresh.setColorSchemeColors(Color.WHITE)
+            homeSwipeRefresh.setProgressBackgroundColorSchemeColor(
+                Color.parseColor("#E6111111")
+            )
+            homeSwipeRefresh.isEnabled = isLayout(PHONE)
+            homeSwipeRefresh.setOnRefreshListener {
+                if (!isLayout(PHONE)) return@setOnRefreshListener
+                isPullToRefresh = true
+                showReloadToastOnSuccess = true
+                homeViewModel.reloadHomeFromUI()
+            }
+
             homeApiFab.isVisible = isLayout(PHONE)
 
             homePreviewReloadProvider.setOnClickListener {
+                showReloadToastOnSuccess = true
                 homeViewModel.reloadHomeFromUI()
-                showToast(R.string.action_reload, Toast.LENGTH_SHORT)
             }
 
             homePreviewSearchButton.setOnClickListener { _ ->
@@ -1355,7 +1375,15 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
         }
 
         observe(homeViewModel.page) { data ->
+            // Keep the current page visible during a pull-to-refresh; the spinner
+            // at the top is the only progress feedback, as in Reels.
+            if (isPullToRefresh && data is Resource.Loading) return@observe
+
+            isPullToRefresh = false
+
             binding.apply {
+                homeSwipeRefresh.isRefreshing = false
+
                 if (isLayout(TV or EMULATOR)) {
                     val plugin = APIHolder.getApiFromNameNull(homeViewModel.apiName.value)
                         ?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
@@ -1369,8 +1397,14 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
                         homeLoading.isVisible = false
                         homeLoadingError.isVisible = false
+                        homeSwipeRefresh.isVisible = true
                         homeMasterRecycler.isVisible = true
                         homeLoadingShimmer.stopShimmer()
+
+                        if (showReloadToastOnSuccess) {
+                            showReloadToastOnSuccess = false
+                            showToast(R.string.action_reload, Toast.LENGTH_SHORT)
+                        }
 
                         //home_loaded?.isVisible = true
                         if (toggleRandomButton) {
@@ -1394,6 +1428,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                     }
                     //Open browser directly, without a menu.
                     is Resource.Failure -> {
+                        showReloadToastOnSuccess = false
                         homeLoadingShimmer.stopShimmer()
                         homeReloadConnectionerror.setOnClickListener(apiChangeClickListener)
                         homeReloadConnectionOpenInBrowser.setOnClickListener {
@@ -1407,6 +1442,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
                         homeLoading.isVisible = false
                         homeLoadingError.isVisible = true
+                        homeSwipeRefresh.isInvisible = true
                         homeMasterRecycler.isInvisible = true
 
                         // Based on https://github.com/recloudstream/cloudstream/pull/1438
@@ -1441,6 +1477,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         homeLoadingShimmer.startShimmer()
                         homeLoading.isVisible = true
                         homeLoadingError.isVisible = false
+                        homeSwipeRefresh.isInvisible = true
                         homeMasterRecycler.isInvisible = true
                         lastHomePage = null
                         (homeMasterRecycler.adapter as? ParentItemAdapter)?.apply {
