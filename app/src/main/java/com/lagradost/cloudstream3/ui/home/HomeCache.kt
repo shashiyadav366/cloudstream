@@ -143,7 +143,7 @@ object HomeCache {
         pages: List<HomePageResponse?>,
         shouldCommit: () -> Boolean = { true },
     ) = withContext(Dispatchers.IO) {
-        if (pages.none { it?.items?.isNotEmpty() == true }) {
+        if (pages.none { page -> page?.items?.any { it.list.isNotEmpty() } == true }) {
             remove(context, providerKey, shouldCommit)
             return@withContext
         }

@@ -74,6 +74,12 @@ class HomeViewModel : ViewModel() {
         // Let plugin batches settle, then rebuild a custom home entry once so every
         // category shows without a manual refresh.
         private const val CUSTOM_HOME_REFRESH_DELAY_MS = 1500L
+        // Some providers publish their categories before their cards are ready during
+        // a cold start, and different categories can fail on different requests. Retry
+        // an incomplete page a few times and merge the results, instead of leaving the
+        // home screen stuck with headers only.
+        private const val INCOMPLETE_HOME_RETRY_DELAY_MS = 1500L
+        private const val INCOMPLETE_HOME_MAX_RETRIES = 3
 
         suspend fun getResumeWatching(): List<DataStoreHelper.ResumeWatchingResult>? {
             if (!DataStoreHelper.isWatchHistoryEnabled()) return emptyList()
@@ -521,6 +527,130 @@ class HomeViewModel : ViewModel() {
 
     private var onGoingLoad: Job? = null
     private var isCurrentlyLoadingName: String? = null
+    private var incompleteHomeRetryJob: Job? = null
+    private var incompleteHomeRetryKey: String? = null
+    private var incompleteHomeRetryCount = 0
+
+    /**
+     * The last page shown for a provider. A refresh can come back with only some of
+     * its rows filled (providers often fetch each category separately), so this is
+     * used as a fallback until the remaining rows arrive. It is in-memory only and
+     * keyed by provider, so switching providers never mixes their cards.
+     */
+    private var lastHomePagesKey: String? = null
+    private var lastHomePages: List<HomePageResponse?>? = null
+
+    /** True when the provider returned at least one section with cards. */
+    private fun List<HomePageResponse?>.hasHomeCards(): Boolean =
+        any { page -> page?.items?.any { it.list.isNotEmpty() } == true }
+
+    /** True when the visible page has at least one card, not just category headers. */
+    private fun Map<String, ExpandableHomepageList>.hasHomeCards(): Boolean =
+        values.any { it.list.list.isNotEmpty() }
+
+    /** True when a category row is present but has no cards in it. */
+    private fun List<HomePageResponse?>.hasEmptyHomeSections(): Boolean =
+        any { page -> page?.items?.any { it.list.isEmpty() } == true }
+
+    /** True when a category row is visible but has no cards in it. */
+    private fun Map<String, ExpandableHomepageList>.hasEmptyHomeSections(): Boolean =
+        values.any { it.list.list.isEmpty() }
+
+    /** A page is complete only when every section it returned has cards. */
+    private fun List<HomePageResponse?>.isIncompleteHome(): Boolean =
+        !hasHomeCards() || hasEmptyHomeSections()
+
+    /**
+     * Fills rows that came back empty from [fallback] (the cache or an earlier
+     * retry). A partial provider response must not hide cards that are already
+     * known, and a later retry can complete the remaining rows.
+     */
+    private fun mergeHomePages(
+        primary: List<HomePageResponse?>,
+        fallback: List<HomePageResponse?>?,
+    ): List<HomePageResponse?> {
+        if (fallback.isNullOrEmpty()) return primary
+
+        val fallbackSections = fallback
+            .flatMap { it?.items.orEmpty() }
+            .filter { it.list.isNotEmpty() }
+            .associateBy { HomeCategorySettings.normalize(it.name) }
+        if (fallbackSections.isEmpty()) return primary
+
+        val merged = primary.map { page ->
+            page?.copy(
+                items = page.items.map { section ->
+                    if (section.list.isNotEmpty()) {
+                        section
+                    } else {
+                        fallbackSections[HomeCategorySettings.normalize(section.name)]
+                            ?.let { section.copy(list = it.list) }
+                            ?: section
+                    }
+                }
+            )
+        }.toMutableList()
+
+        // A partial response may omit a whole page/category. Recover those from
+        // fallback, but only while the fresh response itself is incomplete: a
+        // complete response is authoritative and may have removed a category.
+        if (!primary.isIncompleteHome()) return merged
+
+        val knownNames = merged
+            .flatMap { it?.items.orEmpty() }
+            .mapTo(HashSet()) { HomeCategorySettings.normalize(it.name) }
+        fallback.forEach { page ->
+            val missing = page?.items
+                ?.filter { it.list.isNotEmpty() }
+                ?.filterNot { HomeCategorySettings.normalize(it.name) in knownNames }
+                .orEmpty()
+            if (page != null && missing.isNotEmpty()) {
+                merged += page.copy(items = missing)
+            }
+        }
+        return merged
+    }
+
+    private fun clearIncompleteHomeRetry() {
+        incompleteHomeRetryJob?.cancel()
+        incompleteHomeRetryJob = null
+        incompleteHomeRetryKey = null
+        incompleteHomeRetryCount = 0
+    }
+
+    /**
+     * A provider can return only part of its categories before it is ready to serve
+     * all cards. Each retry is merged with what is already known, so the next
+     * attempt can fill the remaining rows instead of replacing the visible cards.
+     * Repeated incomplete responses are bounded.
+     */
+    private fun scheduleIncompleteHomeRetry(api: MainAPI) {
+        val key = homeCardsKey(api)
+        if (incompleteHomeRetryKey != key) {
+            incompleteHomeRetryKey = key
+            incompleteHomeRetryCount = 0
+        }
+        if (incompleteHomeRetryCount >= INCOMPLETE_HOME_MAX_RETRIES) return
+
+        incompleteHomeRetryJob?.cancel()
+        incompleteHomeRetryJob = viewModelScope.launchSafe {
+            delay(INCOMPLETE_HOME_RETRY_DELAY_MS)
+            if (repo?.api?.let { homeCardsKey(it) } != key) return@launchSafe
+            val current = page.value
+            if (
+                current is Resource.Success &&
+                current.value.hasHomeCards() &&
+                !current.value.hasEmptyHomeSections()
+            ) {
+                return@launchSafe
+            }
+            if (isCurrentlyLoadingName != null) return@launchSafe
+            incompleteHomeRetryCount++
+            // A background retry must not clear the rows already on screen. It only
+            // publishes the merged result when the provider responds.
+            loadAndCancel(api, skipCache = false, silent = true)
+        }
+    }
 
     /**
      * Every new load gets a higher number. Responses belonging to an older
@@ -529,7 +659,11 @@ class HomeViewModel : ViewModel() {
      */
     private val loadRequestId = AtomicLong(0)
 
-    private fun loadAndCancel(api: MainAPI, skipCache: Boolean = false) {
+    private fun loadAndCancel(
+        api: MainAPI,
+        skipCache: Boolean = false,
+        silent: Boolean = false,
+    ) {
         //println("loaded ${api.name}")
         onGoingLoad?.cancel()
         isCurrentlyLoadingName = api.name
@@ -538,7 +672,7 @@ class HomeViewModel : ViewModel() {
         // final cache commit share HomeCache's gate: once this new generation is
         // assigned, an older request can no longer commit its cache entry.
         val requestId = HomeCache.withCommitGate { loadRequestId.incrementAndGet() }
-        onGoingLoad = load(api, requestId, skipCache)
+        onGoingLoad = load(api, requestId, skipCache, silent)
     }
 
     data class ExpandableHomepageList(
@@ -551,6 +685,14 @@ class HomeViewModel : ViewModel() {
     private val _page =
         MutableLiveData<Resource<Map<String, ExpandableHomepageList>>>(Resource.Loading())
     val page: LiveData<Resource<Map<String, ExpandableHomepageList>>> = _page
+
+    /**
+     * Bumped whenever a real provider response (not a cache fallback) with cards is
+     * published. The UI uses it to show the reload toast only after fresh data has
+     * actually arrived.
+     */
+    var freshHomeVersion: Long = 0L
+        private set
 
     val lock: MutableSet<String> = mutableSetOf()
 
@@ -694,7 +836,7 @@ class HomeViewModel : ViewModel() {
 
             val loadedValue = applyHiddenCategories(rawValue, hiddenNormalized)
 
-            if (!fromCache) {
+            if (!fromCache && !loadedValue.isIncompleteHome()) {
                 rememberHomeCards(api, loadedValue)
             }
 
@@ -777,19 +919,24 @@ class HomeViewModel : ViewModel() {
         api: MainAPI,
         requestId: Long,
         skipCache: Boolean = false,
+        silent: Boolean = false,
     ): Job = ioSafe {
-        repo = //if (api != null) {
-            APIRepository(api)
-        //} else {
-        //    autoloadRepo()
-        //}
+        // A silent background retry reloads the same provider. Reuse its repository
+        // instead of rebuilding it, and never reset the provider name or the rows.
+        if (!silent || repo?.api !== api) {
+            repo = APIRepository(api)
+        }
 
-        _apiName.postValue(repo?.name)
-        _randomItems.postValue(listOf())
+        if (!silent) {
+            _apiName.postValue(repo?.name)
+            _randomItems.postValue(listOf())
+        }
 
         if (repo?.hasMainPage != true) {
-            _page.postValue(Resource.Success(emptyMap()))
-            _preview.postValue(Resource.Failure(false, "No homepage"))
+            if (!silent) {
+                _page.postValue(Resource.Success(emptyMap()))
+                _preview.postValue(Resource.Failure(false, "No homepage"))
+            }
             return@ioSafe
         }
 
@@ -813,21 +960,26 @@ class HomeViewModel : ViewModel() {
 
         // Each provider has its own cache entry, so switching to a new plugin
         // never shows the previous plugin's rows while the new one is fetching.
-        // The refresh button passes skipCache=true and always starts from the
-        // spinner + provider response, so it can never appear to "not refresh".
-        val cachedResult = if (skipCache) null else ctx?.let {
+        // The cache is always read: skipCache only controls whether it is shown
+        // immediately, not whether its rows may fill a partial fresh response.
+        val cachedResult = ctx?.let {
             HomeCache.read(it, providerKey)
         }
         val cachedValue = cachedResult?.pages
-        val hasCachedPage = cachedValue?.any { it?.items?.isNotEmpty() == true } == true
+        val hasCachedCards = cachedValue?.hasHomeCards() == true
         // Older than the expiry bucket: do not show it up front. It is still kept
         // as a fallback for when the refresh fails (e.g. offline).
-        val useCacheImmediately = hasCachedPage && cachedResult?.isExpired != true
+        val useCacheImmediately =
+            !skipCache && hasCachedCards && cachedResult?.isExpired != true
 
         // A newer load started while the cache was being read.
         if (requestId != loadRequestId.get()) return@ioSafe
 
-        if (useCacheImmediately && cachedValue != null) {
+        if (silent) {
+            // Background retry: keep the rows and the spinner state the user is
+            // looking at. Only the merged result is published below, so a retry
+            // cannot blank the home screen or restart the shimmer.
+        } else if (useCacheImmediately && cachedValue != null) {
             // Rows appear immediately; the request below refreshes them behind.
             renderHome(api, cachedValue, hiddenNormalized, fromCache = true)
             _preview.postValue(Resource.Loading())
@@ -842,12 +994,27 @@ class HomeViewModel : ViewModel() {
                 if (requestId != loadRequestId.get()) return@ioSafe
 
                 val rawValue = data.value
+                val key = homeCardsKey(api)
+                // The provider may have answered only part of its categories. Keep
+                // the cards that were already on screen for the rows it skipped,
+                // then let the retry below fill the rest.
+                val fallbackValue = lastHomePages
+                    ?.takeIf { lastHomePagesKey == key }
+                    ?: cachedValue
+                val mergedValue = mergeHomePages(rawValue, fallbackValue)
+                val freshHasCards = rawValue.hasHomeCards()
+                val hasCards = mergedValue.hasHomeCards()
+                val isIncomplete = mergedValue.isIncompleteHome()
                 if (ctx != null) {
-                    if (rawValue.any { it?.items?.isNotEmpty() == true }) {
-                        HomeCache.write(ctx, providerKey, rawValue) {
+                    if (freshHasCards) {
+                        // Cache the merged page so a partial response cannot drop
+                        // cards that were already known for other categories.
+                        HomeCache.write(ctx, providerKey, mergedValue) {
                             requestId == loadRequestId.get()
                         }
-                    } else {
+                    } else if (!hasCachedCards) {
+                        // Do not keep a headers-only page, but never throw away a
+                        // previously good cache when the provider is briefly empty.
                         HomeCache.remove(ctx, providerKey) {
                             requestId == loadRequestId.get()
                         }
@@ -856,11 +1023,36 @@ class HomeViewModel : ViewModel() {
                 // The cache write suspends; a newer load may have started while it
                 // ran. Re-check immediately before publishing this response.
                 if (requestId != loadRequestId.get()) return@ioSafe
-                renderHome(api, rawValue, hiddenNormalized, fromCache = false)
+
+                lastHomePagesKey = key
+                lastHomePages = mergedValue
+                if (freshHasCards) {
+                    freshHomeVersion++
+                }
+
+                // A response with no cards but known cards on screen is a failed
+                // refresh: keep the current rows and do not load a hero preview
+                // from stale cards.
+                val isCacheOnly = !freshHasCards && hasCards
+                renderHome(api, mergedValue, hiddenNormalized, fromCache = isCacheOnly)
+                if (isCacheOnly && !silent) publishCachedFallbackPreview()
+
+                if (isIncomplete) {
+                    scheduleIncompleteHomeRetry(api)
+                } else {
+                    clearIncompleteHomeRetry()
+                }
             }
 
             is Resource.Failure -> {
                 if (requestId != loadRequestId.get()) return@ioSafe
+
+                if (silent) {
+                    // A failed background retry must never replace the visible cards
+                    // with an error. Try again shortly if the page is still incomplete.
+                    if (page.value is Resource.Success) scheduleIncompleteHomeRetry(api)
+                    return@ioSafe
+                }
 
                 // Keeping cached rows is better than replacing them with an error
                 // while the provider is temporarily unreachable or still loading.
@@ -868,7 +1060,7 @@ class HomeViewModel : ViewModel() {
                     useCacheImmediately -> publishCachedFallbackPreview()
                     // Expired cache was hidden while refreshing; show it now as an
                     // offline fallback instead of an error screen.
-                    hasCachedPage && cachedValue != null -> {
+                    hasCachedCards && cachedValue != null -> {
                         renderHome(api, cachedValue, hiddenNormalized, fromCache = true)
                         publishCachedFallbackPreview()
                     }
@@ -1017,8 +1209,9 @@ class HomeViewModel : ViewModel() {
      */
     fun reloadHomeFromUI() {
         // skipCache is what makes ic_refresh always perform a real provider
-        // request: it skips the saved page and the stale fallback, so the user
-        // sees loading and then the fresh API response.
+        // request: the saved page is not shown up front, so the user sees the
+        // loading state and then the fresh API response. Its rows are still used
+        // to fill categories that the fresh response did not return.
         loadAndCancel(
             apiName.value ?: noneApi.name,
             forceReload = true,
@@ -1122,9 +1315,13 @@ class HomeViewModel : ViewModel() {
             // api?.let { expandable[it.name]?.list?.list?.isNotEmpty() } == true
             val currentPage = page.value
 
-            // if we don't need to reload and we have a valid homepage or currently loading the same thing then return
+            // if we don't need to reload and we have a complete homepage or currently loading the same thing then return
             val currentLoading = isCurrentlyLoadingName
-            if (!forceReload && (currentPage is Resource.Success && currentPage.value.isNotEmpty() || (currentLoading != null && currentLoading == preferredApiName))) {
+            val hasCompleteHome =
+                currentPage is Resource.Success &&
+                    currentPage.value.hasHomeCards() &&
+                    !currentPage.value.hasEmptyHomeSections()
+            if (!forceReload && (hasCompleteHome || (currentLoading != null && currentLoading == preferredApiName))) {
                 return@ioSafe
             }
 

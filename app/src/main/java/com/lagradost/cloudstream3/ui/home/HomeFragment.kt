@@ -1187,6 +1187,14 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
     private var isPullToRefresh = false
     private var showReloadToastOnSuccess = false
+    private var freshHomeVersionAtRefresh = 0L
+
+    /** Start a refresh and show the toast only when fresh cards arrive. */
+    private fun reloadHomeShowingToast() {
+        freshHomeVersionAtRefresh = homeViewModel.freshHomeVersion
+        showReloadToastOnSuccess = true
+        homeViewModel.reloadHomeFromUI()
+    }
 
     @SuppressLint("SetTextI18n")
     override fun onBindingCreated(binding: FragmentHomeBinding) {
@@ -1200,8 +1208,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homeApiFab.setOnClickListener(apiChangeClickListener)
             homeApiFab.setOnLongClickListener {
                 if (currentApiName == noneApi.name) return@setOnLongClickListener false
-                showReloadToastOnSuccess = true
-                homeViewModel.reloadHomeFromUI()
+                reloadHomeShowingToast()
                 true
             }
             homeChangeApi.setOnClickListener(apiChangeClickListener)
@@ -1227,15 +1234,13 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homeSwipeRefresh.setOnRefreshListener {
                 if (!isLayout(PHONE)) return@setOnRefreshListener
                 isPullToRefresh = true
-                showReloadToastOnSuccess = true
-                homeViewModel.reloadHomeFromUI()
+                reloadHomeShowingToast()
             }
 
             homeApiFab.isVisible = isLayout(PHONE)
 
             homePreviewReloadProvider.setOnClickListener {
-                showReloadToastOnSuccess = true
-                homeViewModel.reloadHomeFromUI()
+                reloadHomeShowingToast()
             }
 
             homePreviewSearchButton.setOnClickListener { _ ->
@@ -1401,7 +1406,10 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         homeMasterRecycler.isVisible = true
                         homeLoadingShimmer.stopShimmer()
 
-                        if (showReloadToastOnSuccess) {
+                        if (
+                            showReloadToastOnSuccess &&
+                            homeViewModel.freshHomeVersion != freshHomeVersionAtRefresh
+                        ) {
                             showReloadToastOnSuccess = false
                             showToast(R.string.action_reload, Toast.LENGTH_SHORT)
                         }
