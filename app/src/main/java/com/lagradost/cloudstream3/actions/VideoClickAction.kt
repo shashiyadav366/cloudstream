@@ -26,6 +26,7 @@ import com.lagradost.cloudstream3.actions.temp.NextPlayerPackage
 import com.lagradost.cloudstream3.actions.temp.OnlyPlayer
 import com.lagradost.cloudstream3.actions.temp.PlayInBrowserAction
 import com.lagradost.cloudstream3.actions.temp.PlayMirrorAction
+import com.lagradost.cloudstream3.actions.temp.ShareLinkAction
 import com.lagradost.cloudstream3.actions.temp.ViewM3U8Action
 import com.lagradost.cloudstream3.actions.temp.VlcNightlyPackage
 import com.lagradost.cloudstream3.actions.temp.VlcPackage
@@ -49,6 +50,7 @@ object VideoClickActionHolder {
         // Default
         PlayInBrowserAction(),
         CopyClipboardAction(),
+        ShareLinkAction(),
         ViewM3U8Action(),
         PlayMirrorAction(),
         // main support external apps
@@ -113,6 +115,9 @@ abstract class VideoClickAction {
 
     /** Which type of sources this action can handle. */
     open val sourceTypes: Set<ExtractorLinkType> = ExtractorLinkType.entries.toSet()
+
+    /** Retry link resolution once with a cleared cache when the first load is empty. */
+    open val retryOnEmptyLinks: Boolean = false
 
     /** Determines which plugin a given provider is from. This is the full path to the plugin. */
     var sourcePlugin: String? = null

@@ -24,6 +24,7 @@ import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
 import com.lagradost.cloudstream3.utils.UiImage
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 const val START_ACTION_RESUME_LATEST = 1
 const val START_ACTION_LOAD_EP = 2
@@ -68,6 +69,10 @@ data class ResultEpisode(
     @SerialName("seasonData") val seasonData: SeasonData? = null,
     /** Plugin that produced this result, when known (see per-plugin progress). */
     @SerialName("sourcePlugin") val sourcePlugin: String? = null,
+    /** Poster of the show/movie card, used when sharing an episode link. */
+    @SerialName("parentPoster") val parentPoster: String? = null,
+    /** Kept in memory for the share action only; never persisted with watch history. */
+    @Transient val parentPosterHeaders: Map<String, String>? = null,
 )
 
 fun ResultEpisode.getRealPosition(): Long {
@@ -107,6 +112,8 @@ fun buildResultEpisode(
     runTime: Int? = null,
     seasonData: SeasonData? = null,
     sourcePlugin: String? = null,
+    parentPoster: String? = null,
+    parentPosterHeaders: Map<String, String>? = null,
 ): ResultEpisode {
     val posDur = getViewPos(id, sourcePlugin)
     val videoWatchState = getVideoWatchState(id) ?: VideoWatchState.None
@@ -133,7 +140,9 @@ fun buildResultEpisode(
         airDate = airDate,
         runTime = runTime,
         seasonData = seasonData,
-        sourcePlugin = sourcePlugin
+        sourcePlugin = sourcePlugin,
+        parentPoster = parentPoster,
+        parentPosterHeaders = parentPosterHeaders,
     )
 }
 

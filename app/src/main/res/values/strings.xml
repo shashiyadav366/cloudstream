@@ -43,6 +43,7 @@
     <string name="next_episode">Next episode</string>
     <string name="result_tags">Genres</string>
     <string name="result_share">Share</string>
+    <string name="share_stream_source">Share stream source</string>
     <string name="result_open_in_browser">Open In Browser</string>
     <string name="browser">Browser</string>
     <string name="skip_loading">Skip Loading</string>

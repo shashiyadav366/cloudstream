@@ -1074,6 +1074,7 @@ class ResultViewModel2 : ViewModel() {
         sourceTypes: Set<ExtractorLinkType> = LOADTYPE_ALL,
         clearCache: Boolean = false,
         isCasting: Boolean = false,
+        retryOnEmpty: Boolean = false,
         work: suspend (CoroutineScope.(LinkLoadingResult) -> Unit)
     ) {
         currentLoadLinkJob?.cancel()
@@ -1085,7 +1086,8 @@ class ResultViewModel2 : ViewModel() {
                     isVisible = isVisible,
                     sourceTypes = sourceTypes,
                     clearCache = clearCache,
-                    isCasting = isCasting
+                    isCasting = isCasting,
+                    retryOnEmpty = retryOnEmpty
                 )
                 // Cancel child = skip link loading
                 // Cancel parent = dismiss dialog
@@ -1103,10 +1105,22 @@ class ResultViewModel2 : ViewModel() {
         sourceTypes: Set<ExtractorLinkType>,
         text: UiText,
         isCasting: Boolean = false,
+        retryOnEmpty: Boolean = false,
         callback: (Pair<LinkLoadingResult, Int>) -> Unit
     ) {
         // TODO Add skip loading here
-        loadLinks(result, isVisible = true, sourceTypes, isCasting = isCasting) { links ->
+        loadLinks(
+            result,
+            isVisible = true,
+            sourceTypes,
+            isCasting = isCasting,
+            retryOnEmpty = retryOnEmpty
+        ) { links ->
+            if (links.links.isEmpty()) {
+                // Never open an empty source picker; there is nothing to select.
+                showToast(R.string.no_links_found_toast, Toast.LENGTH_SHORT)
+                return@loadLinks
+            }
             // Could not find a better way to do this
             //val context = CloudStreamApp.context
             postPopup(
@@ -1147,7 +1161,8 @@ class ResultViewModel2 : ViewModel() {
         isVisible: Boolean,
         sourceTypes: Set<ExtractorLinkType> = LOADTYPE_ALL,
         clearCache: Boolean = false,
-        isCasting: Boolean = false
+        isCasting: Boolean = false,
+        retryOnEmpty: Boolean = false
     ): LinkLoadingResult {
         val tempGenerator = RepoLinkGenerator(listOf(result))
 
@@ -1184,9 +1199,26 @@ class ResultViewModel2 : ViewModel() {
             _loadedLinks.postValue(null)
         }
 
+        val loadedLinks = sortUrls(links)
+        val loadedSubs = sortSubs(subs)
+
+        // A first load can come back empty while a fresh one succeeds - this is the
+        // same thing "Reload links" fixes. Retry once with a cleared cache so
+        // actions like Share work on the first attempt.
+        if (retryOnEmpty && loadedLinks.isEmpty() && !clearCache) {
+            return loadLinks(
+                result = result,
+                isVisible = isVisible,
+                sourceTypes = sourceTypes,
+                clearCache = true,
+                isCasting = isCasting,
+                retryOnEmpty = false
+            )
+        }
+
         return LinkLoadingResult(
-            sortUrls(links),
-            sortSubs(subs),
+            loadedLinks,
+            loadedSubs,
             HashMap(currentResponse?.syncData ?: emptyMap())
         )
     }
@@ -1621,7 +1653,8 @@ class ResultViewModel2 : ViewModel() {
                     acquireSingleLink(
                         click.data,
                         action.sourceTypes,
-                        action.name
+                        action.name,
+                        retryOnEmpty = action.retryOnEmptyLinks
                     ) { (result, index) ->
                         action.runActionSafe(
                             activity,
@@ -2189,6 +2222,8 @@ class ResultViewModel2 : ViewModel() {
                                     runTime = i.runTime,
                                     seasonData = seasonData,
                                     sourcePlugin = currentSourcePlugin,
+                                    parentPoster = loadResponse.posterUrl,
+                                    parentPosterHeaders = loadResponse.posterHeaders,
                                 )
 
                             val season = eps.seasonIndex ?: 0
@@ -2247,6 +2282,8 @@ class ResultViewModel2 : ViewModel() {
                                 runTime = episode.runTime,
                                 seasonData = seasonData,
                                 sourcePlugin = currentSourcePlugin,
+                                parentPoster = loadResponse.posterUrl,
+                                parentPosterHeaders = loadResponse.posterHeaders,
                             )
 
                         val season = ep.seasonIndex ?: 0
@@ -2280,6 +2317,8 @@ class ResultViewModel2 : ViewModel() {
                         mainId,
                         null,
                         sourcePlugin = currentSourcePlugin,
+                        parentPoster = loadResponse.posterUrl,
+                        parentPosterHeaders = loadResponse.posterHeaders,
                     )
                 )
             }
@@ -2304,6 +2343,8 @@ class ResultViewModel2 : ViewModel() {
                         mainId,
                         null,
                         sourcePlugin = currentSourcePlugin,
+                        parentPoster = loadResponse.posterUrl,
+                        parentPosterHeaders = loadResponse.posterHeaders,
                     )
                 )
             }
@@ -2328,6 +2369,8 @@ class ResultViewModel2 : ViewModel() {
                         mainId,
                         null,
                         sourcePlugin = currentSourcePlugin,
+                        parentPoster = loadResponse.posterUrl,
+                        parentPosterHeaders = loadResponse.posterHeaders,
                     )
                 )
             }
