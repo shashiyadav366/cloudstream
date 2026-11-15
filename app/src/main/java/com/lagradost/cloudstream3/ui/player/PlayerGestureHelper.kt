@@ -220,6 +220,19 @@ class PlayerGestureHelper(private val playerView: PlayerView) {
             swipeVerticalEnabled = sm.getBoolean(context.getString(R.string.swipe_vertical_enabled_key), true)
             swipeHorizontalEnabled = sm.getBoolean(context.getString(R.string.swipe_enabled_key), true)
             extraBrightnessEnabled = sm.getBoolean(context.getString(R.string.extra_brightness_key), false)
+            // Remember the last brightness chosen in the player across the whole app.
+            val rememberBrightness = sm.getBoolean("remember_brightness_enabled_key", true)
+            val savedBrightness = if (rememberBrightness) sm.getFloat("player_brightness_level", -1f) else -1f
+            if (savedBrightness >= 0f) {
+                currentRequestedBrightness = savedBrightness
+                currentExtraBrightness =
+                    if (extraBrightnessEnabled && savedBrightness > 1.0f) savedBrightness - 1.0f else 0.0f
+                try {
+                    setBrightness(min(1.0f, currentRequestedBrightness))
+                    brightnessOverlay?.alpha = currentExtraBrightness
+                } catch (_: Exception) {
+                }
+            }
             speedupEnabled = sm.getBoolean(context.getString(R.string.speedup_key), false)
             doubleTapEnabled = sm.getBoolean(context.getString(R.string.double_tap_enabled_key), false)
             doubleTapPauseEnabled = sm.getBoolean(context.getString(R.string.double_tap_pause_enabled_key), false)
@@ -502,6 +515,16 @@ class PlayerGestureHelper(private val playerView: PlayerView) {
 
         currentRequestedBrightness = next
         if (lastBrightness != currentRequestedBrightness) setBrightness(currentRequestedBrightness)
+        // Persist the chosen brightness so it stays the same across the app.
+        try {
+            val sm = PreferenceManager.getDefaultSharedPreferences(context)
+            if (sm.getBoolean("remember_brightness_enabled_key", true)) {
+                sm.edit()
+                    .putFloat("player_brightness_level", currentRequestedBrightness)
+                    .apply()
+            }
+        } catch (_: Exception) {
+        }
 
         currentExtraBrightness = if (extraBrightnessEnabled && next > 1.0f) min(2.0f, next) - 1.0f else 0.0f
         brightnessOverlay?.alpha = currentExtraBrightness

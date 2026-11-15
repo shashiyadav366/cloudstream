@@ -10,6 +10,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
+import androidx.preference.PreferenceManager
 import androidx.lifecycle.viewModelScope
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.APIHolder.apis
@@ -19,6 +20,7 @@ import com.lagradost.cloudstream3.APIHolder.unixTimeMS
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.AnimeLoadResponse
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.CommonActivity.getCastSession
@@ -1100,6 +1102,21 @@ class ResultViewModel2 : ViewModel() {
     }
 
     private var currentLoadLinkJob: Job? = null
+    private fun isRememberStreamSourceEnabled(): Boolean {
+        val ctx = context ?: return true
+        return PreferenceManager.getDefaultSharedPreferences(ctx)
+            .getBoolean("remember_stream_source_enabled_key", true)
+    }
+
+    private fun streamSourceKey(result: ResultEpisode): String {
+        val sourcePlugin = result.sourcePlugin ?: currentSourcePlugin
+        return "stream_src_${result.id}_${sourcePlugin ?: ""}"
+    }
+
+    private fun linkSourceKey(link: ExtractorLink): String {
+        return link.url
+    }
+
     private fun acquireSingleLink(
         result: ResultEpisode,
         sourceTypes: Set<ExtractorLinkType>,
@@ -1121,6 +1138,19 @@ class ResultViewModel2 : ViewModel() {
                 showToast(R.string.no_links_found_toast, Toast.LENGTH_SHORT)
                 return@loadLinks
             }
+            val streamKey = streamSourceKey(result)
+            val rememberEnabled = isRememberStreamSourceEnabled()
+            val remembered = if (rememberEnabled) getKey<String>("remembered_stream_source", streamKey) else null
+            val rememberedIndex =
+                remembered?.let { key -> links.links.indexOfFirst { linkSourceKey(it) == key } }
+                    ?.takeIf { it >= 0 }
+
+            // If a source was chosen before for this stream, reuse it without asking again.
+            if (rememberEnabled && rememberedIndex != null) {
+                callback.invoke(links to rememberedIndex!!)
+                return@loadLinks
+            }
+
             // Could not find a better way to do this
             //val context = CloudStreamApp.context
             postPopup(
@@ -1130,8 +1160,19 @@ class ResultViewModel2 : ViewModel() {
                 val size =
                     it.getVideoSize()?.let { size -> " " + formatFileSize(context, size) } ?: ""
                 txt("${it.name} ${Qualities.getStringByInt(it.quality)}$size")
-                }*/) {
-                callback.invoke(links to (it ?: return@postPopup))
+                }*/) { selected ->
+                val index = selected ?: return@postPopup
+                // Remember the chosen source for this stream.
+                if (rememberEnabled) {
+                    links.links.getOrNull(index)?.let { chosen ->
+                        setKey(
+                            "remembered_stream_source",
+                            streamKey,
+                            linkSourceKey(chosen)
+                        )
+                    }
+                }
+                callback.invoke(links to index)
             }
         }
     }

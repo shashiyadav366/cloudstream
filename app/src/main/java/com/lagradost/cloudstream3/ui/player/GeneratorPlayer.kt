@@ -56,6 +56,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.CloudStreamApp
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.LoadResponse
@@ -205,6 +206,42 @@ class GeneratorPlayer : FullScreenPlayer() {
     private val prepareRetryPolicy = PrepareRetryPolicy()
     private var currentSelectedSubtitles: SubtitleData? = null
     private val currentMeta: Any? get() = viewModel.state.generatorState?.meta
+
+    /** Stable key identifying the stream currently being played. */
+    private fun currentStreamKey(): String? {
+        val meta = currentMeta ?: return null
+        return when (meta) {
+            is ResultEpisode -> "stream_ep_${meta.id}_${meta.sourcePlugin ?: ""}"
+            is ExtractorUri -> "stream_uri_${meta.id ?: meta.uri.hashCode()}_${meta.sourcePlugin ?: ""}"
+            else -> "stream_${meta.hashCode()}"
+        }
+    }
+
+    /** Stable key identifying a video link (mirror/source). */
+    private fun videoLinkKey(link: VideoLink?): String? {
+        if (link == null) return null
+        return link.first?.url ?: link.second?.uri?.toString()
+    }
+
+    private fun isRememberStreamSourceEnabled(): Boolean {
+        val ctx = context ?: CloudStreamApp.context ?: return true
+        return PreferenceManager.getDefaultSharedPreferences(ctx)
+            .getBoolean("remember_stream_source_enabled_key", true)
+    }
+
+    private fun rememberedSourceKey(): String? {
+        if (!isRememberStreamSourceEnabled()) return null
+        val streamKey = currentStreamKey() ?: return null
+        return CloudStreamApp.getKey<String>("remembered_stream_source", streamKey)
+    }
+
+    private fun rememberSource(link: VideoLink?) {
+        if (!isRememberStreamSourceEnabled()) return
+        val streamKey = currentStreamKey() ?: return
+        val key = videoLinkKey(link) ?: return
+        CloudStreamApp.setKey("remembered_stream_source", streamKey, key)
+    }
+
     private val nextMeta: Any? get() = viewModel.state.generatorState?.nextMeta
 
     private var isPlayerActive: AtomicBoolean = AtomicBoolean(false)
@@ -609,6 +646,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         // uiReset() // Removed due to UX
 
         currentSelectedLink = link
+        // Remember the source/mirror actually used for this stream so reopening it
+        // starts with the same source instead of re-running auto-selection.
+        rememberSource(link)
         // A new episode or a switch back to an online link is a fresh playback attempt.
         if (!sameEpisode || link.first != null) {
             offlineFallbackAttempted = false
@@ -1850,6 +1890,25 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun playerError(exception: Throwable) {
+        // If a remembered source itself fails to play, forget it and fall back to the
+        // default selection instead of reusing the broken source next time.
+        val remembered = rememberedSourceKey()
+        if (remembered != null && remembered == videoLinkKey(currentSelectedLink)) {
+            currentStreamKey()?.let { CloudStreamApp.removeKey("remembered_stream_source", it) }
+            val maxVideoHeight = context?.let { getMaxVideoHeight(it) } ?: Int.MAX_VALUE
+            val links = viewModel.state.sortLinks(currentQualityProfile, maxVideoHeight)
+            val usable = links.filter {
+                it.shouldUseLink && videoLinkKey(it.link) != videoLinkKey(currentSelectedLink)
+            }
+            val fallback = usable.firstOrNull { it.isWithinMaxVideoHeight(maxVideoHeight) }
+                ?: usable.firstOrNull()
+            if (fallback != null) {
+                Log.i(TAG, "remembered source failed, falling back to default source")
+                loadLink(fallback.link, true, forcePlay = true)
+                return
+            }
+        }
+
         val errorKind = StreamPlaybackErrors.classify(exception)
         val activeLink = currentSelectedLink?.first
         val offlineLink = currentSelectedLink?.takeIf { it.first == null && it.second != null }
@@ -2159,18 +2218,29 @@ class GeneratorPlayer : FullScreenPlayer() {
         val links = viewModel.state.sortLinks(currentQualityProfile, maxVideoHeight)
         val usableLinks = links.filter { it.shouldUseLink }
 
+        val remembered = rememberedSourceKey()
+        // If a source was chosen before for this stream, prefer it over auto-selection.
+        val rememberedLink =
+            remembered?.let { key -> usableLinks.firstOrNull { videoLinkKey(it.link) == key } }
+
         // "Automatic" means no limit, so the best link is taken as is. A configured maximum
         // video quality is preferred for automatic playback: links at or below it, or links
         // without a known resolution, win. The links are sorted highest priority first, so
         // this is the best link within the limit.
         val linkToPlay =
-            usableLinks.firstOrNull { it.isWithinMaxVideoHeight(maxVideoHeight) }
+            rememberedLink
+                ?: usableLinks.firstOrNull { it.isWithinMaxVideoHeight(maxVideoHeight) }
                 // Nothing within the limit was resolved: take the first source automatically
                 // instead of asking, but only once the provider is done resolving, so a link
                 // within the limit still gets the chance to win.
                 ?: usableLinks.firstOrNull()
                     ?.takeIf { viewModel.state.loading !is Resource.Loading }
 
+        // If a remembered source is expected but has not resolved yet, wait for it instead
+        // of starting with a different mirror.
+        if (remembered != null && rememberedLink == null && viewModel.state.loading is Resource.Loading) {
+            return
+        }
         if (linkToPlay == null) {
             if (usableLinks.isEmpty()) noLinksFound()
             // Otherwise links are still being resolved; the next link update calls
@@ -2977,7 +3047,10 @@ fun closePlayerForActivityDestroy() {
                         getLinkPriority(currentQualityProfile, link.first) >=
                                 QualityDataHelper.AUTO_SKIP_PRIORITY
                     }
-                    if (hasPreferredLink) {
+                    val hasRememberedLink = rememberedSourceKey()?.let { key ->
+                        viewModel.state.links.any { videoLinkKey(it) == key }
+                    } == true
+                    if (hasPreferredLink || hasRememberedLink) {
                         startPlayer()
                     } else {
                         // A normal 1080p link scores below AUTO_SKIP_PRIORITY, so waiting for

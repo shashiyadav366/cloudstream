@@ -217,6 +217,18 @@ object SettingsPlayerScreen : SearchableSettings {
                         icon = painterResource(R.drawable.light_mode_24px),
                     ),
                     Preference.PreferenceItem.SwitchPreference(
+                        preference = settings.player.rememberBrightnessEnabled,
+                        title = stringResource(R.string.remember_brightness_settings),
+                        subtitle = stringResource(R.string.remember_brightness_settings_des),
+                        icon = painterResource(R.drawable.light_mode_24px),
+                    ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        preference = settings.player.rememberStreamSourceEnabled,
+                        title = stringResource(R.string.remember_stream_source_settings),
+                        subtitle = stringResource(R.string.remember_stream_source_settings_des),
+                        icon = painterResource(R.drawable.light_mode_24px),
+                    ),
+                    Preference.PreferenceItem.SwitchPreference(
                         preference = settings.player.watchHistory,
                         title = stringResource(R.string.watch_history_settings),
                         subtitle = stringResource(R.string.watch_history_settings_des),

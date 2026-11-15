@@ -189,6 +189,8 @@ class PlayerPreferences(
     val previewBarEnabled = preferences.getBoolean("preview_seekbar_key", true)
     val softwareDecoding = preferences.getInt("software_decoding_key2", -1)
     val extraBrightnessEnabled = preferences.getBoolean("extra_brightness_key", false)
+    val rememberBrightnessEnabled = preferences.getBoolean("remember_brightness_enabled_key", true)
+    val rememberStreamSourceEnabled = preferences.getBoolean("remember_stream_source_enabled_key", true)
     val swipeHorizontalEnabled = preferences.getBoolean("swipe_enabled_key", true)
     val swipeVerticalEnabled = preferences.getBoolean("swipe_vertical_enabled_key", true)
     val doubleTapToSeekEnabled = preferences.getBoolean("double_tap_enabled_key", false)
