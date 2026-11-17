@@ -6,6 +6,12 @@ on:
       - master
   workflow_dispatch:
 
+# Every build deletes and recreates the single moving pre-release tag, so two
+# overlapping runs would race each other and can leave a half-created release.
+concurrency:
+  group: apk-release
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -77,19 +83,30 @@ jobs:
         run: gh release delete pre-release --yes --cleanup-tag || true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: pre-release
-          target_commitish: ${{ github.sha }}
-          name: CloudStream v${{ steps.assets.outputs.version }}
-          body: |
-            Automatic build of the latest code.
-            App version: ${{ steps.assets.outputs.version }}
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            dist/app-prerelease-release.apk
-            dist/${{ steps.assets.outputs.version }}.apk
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.assets.outputs.version }}
+        run: |
+          # Publish in a single POST on purpose. softprops/action-gh-release creates the
+          # release as a draft and then flips it with PATCH /releases/{id}, which this
+          # repository's workflow token cannot do ("Resource not accessible by
+          # integration"). That left every release a draft, and a draft is invisible to
+          # GET /releases/tags/<tag>, so the in-app updater failed with a 404.
+          gh release create pre-release \
+            --target "$GITHUB_SHA" \
+            --title "CloudStream v$VERSION" \
+            --notes "Automatic build of the latest code. App version: $VERSION" \
+            "dist/app-prerelease-release.apk" \
+            "dist/$VERSION.apk"
+
+      - name: Verify the release is published
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          draft=$(gh api "repos/${{ github.repository }}/releases/tags/pre-release" --jq .draft)
+          if [ "$draft" != "false" ]; then
+            echo "::error::pre-release is a draft; the in-app updater will get a 404 on /releases/tags/pre-release"
+            exit 1
+          fi
+          echo "pre-release is published and discoverable by tag"
           
