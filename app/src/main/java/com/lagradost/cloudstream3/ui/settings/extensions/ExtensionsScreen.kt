@@ -160,7 +160,9 @@ import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.ReloadRepository
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.Search
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SelectPlugin
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SelectRepository
+import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SetPluginNsfw
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SetRepositoryDialog
+import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SetRepositoryNsfw
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.UnignorePlugin
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.UpdateAllPlugins
 import com.lagradost.cloudstream4.viewmodels.ExtensionsEffect
@@ -356,6 +358,7 @@ object ExtensionsScreen : Screen {
         val clipboard = LocalClipboard.current
 
         var extraDialog by remember { mutableStateOf(false) }
+        var nsfwDialog by remember { mutableStateOf(false) }
         val selectedRepository = state.pluginFilter.repository
         val repositoryState = selectedRepository?.let { state.plugins.state.repositories[it] }
         if (selectedRepository != null && repositoryState != null) {
@@ -374,6 +377,28 @@ object ExtensionsScreen : Screen {
                 }
             }
         }
+        val repositoryPlugins = selectedRepository?.let { repository ->
+            state.plugins.data.values.filter { it.repository == repository }
+        }.orEmpty()
+        val allRepositoryPluginsNsfw = repositoryPlugins.isNotEmpty() && repositoryPlugins.all {
+            it.info.tvTypes.contains(TvType.NSFW)
+        }
+        if (selectedRepository != null && repositoryPlugins.isNotEmpty()) {
+            WhiteIconButton(onClick = {
+                nsfwDialog = true
+            }) {
+                Text(
+                    text = "18+",
+                    color = if (allRepositoryPluginsNsfw) {
+                        colorResource(R.color.adultColor)
+                    } else {
+                        MaterialTheme.colorScheme.onBackground
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+        }
+
         if (!state.searchPlugins) {
             if (isLayout(TV)) {
                 WhiteIconButton(
@@ -489,6 +514,32 @@ object ExtensionsScreen : Screen {
                     deleteDialog = false
                 },
                 confirmText = stringResource(R.string.delete),
+                dismissText = stringResource(R.string.cancel),
+            )
+        }
+
+        if (nsfwDialog && activeRepository != null) {
+            ActionDialog(
+                title = stringResource(
+                    if (allRepositoryPluginsNsfw) R.string.extension_unmark_all_nsfw
+                    else R.string.extension_mark_all_nsfw
+                ),
+                text = stringResource(
+                    if (allRepositoryPluginsNsfw) R.string.extension_unmark_all_nsfw_text
+                    else R.string.extension_mark_all_nsfw_text
+                ),
+                icon = painterResource(R.drawable.ic_baseline_extension_24),
+                dismiss = {
+                    nsfwDialog = false
+                },
+                confirm = {
+                    onAction(SetRepositoryNsfw(activeRepository, !allRepositoryPluginsNsfw))
+                    nsfwDialog = false
+                },
+                confirmText = stringResource(
+                    if (allRepositoryPluginsNsfw) R.string.extension_unmark_nsfw
+                    else R.string.extension_mark_nsfw
+                ),
                 dismissText = stringResource(R.string.cancel),
             )
         }
@@ -1087,6 +1138,16 @@ object ExtensionsScreen : Screen {
                                     getNameNextToFlagEmoji(language) ?: language
                                 } ?: stringResource(R.string.no_data))
                         }
+                        val isNsfw = plugin.info.tvTypes.contains(TvType.NSFW)
+                        WhiteButton(
+                            text = stringResource(
+                                if (isNsfw) R.string.extension_unmark_nsfw
+                                else R.string.extension_mark_nsfw
+                            ),
+                            onClick = {
+                                onAction(SetPluginNsfw(plugin.uuid, !isNsfw))
+                            }
+                        )
                     }
                 },
                 title = {

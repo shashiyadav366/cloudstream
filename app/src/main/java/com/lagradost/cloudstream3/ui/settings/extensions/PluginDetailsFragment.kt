@@ -7,6 +7,7 @@ import android.view.View
 import androidx.core.view.isVisible
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.openBrowser
 import com.lagradost.cloudstream3.databinding.FragmentPluginDetailsBinding
+import com.lagradost.cloudstream3.plugins.NsfwPluginStore
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.VotingApi.canVote
 import com.lagradost.cloudstream3.plugins.VotingApi.getVotes
@@ -74,8 +75,13 @@ class PluginDetailsFragment(val data: PluginViewData) : BaseBottomSheetDialogFra
                 )
             pluginStatus.text =
                 resources.getStringArray(R.array.extension_statuses)[metadata.status]
+            val effectiveTypes = NsfwPluginStore.applyStringOverride(
+                metadata.internalName,
+                metadata.url,
+                metadata.tvTypes ?: emptyList()
+            )
             pluginTypes.text =
-                if (metadata.tvTypes.isNullOrEmpty()) getString(R.string.no_data) else metadata.tvTypes.joinToString(
+                if (effectiveTypes.isEmpty()) getString(R.string.no_data) else effectiveTypes.joinToString(
                     ", "
                 )
             pluginLang.text = if (metadata.language == null)

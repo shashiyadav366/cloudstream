@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.mvvm.launchSafe
+import com.lagradost.cloudstream3.plugins.NsfwPluginStore
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.PluginManager.getPluginPath
@@ -358,8 +359,13 @@ class PluginsViewModel : ViewModel() {
         }
 
         val candidates = plugins.filter {
-            // Show all non-nsfw plugins or all if nsfw is enabled
-            it.plugin.tvTypes?.contains(TvType.NSFW.name) != true || isAdult
+            // Show all non-nsfw plugins or all if nsfw is enabled. Manual 18+ marks are
+            // treated exactly like the repository type.
+            !NsfwPluginStore.isNsfwPlugin(
+                it.plugin.internalName,
+                it.plugin.url,
+                it.plugin.tvTypes
+            ) || isAdult
         }.map { plugin ->
             PluginViewData(plugin, isDownloaded(context, plugin.plugin.internalName, plugin.repositoryData.url))
         }
@@ -388,9 +394,14 @@ class PluginsViewModel : ViewModel() {
     private fun List<PluginViewData>.filterTvTypes(): List<PluginViewData> {
         if (tvTypes.isEmpty()) return this
         return this.filter {
-            (it.pluginWrapper.plugin.tvTypes?.any { type -> tvTypes.contains(type) } == true) ||
-                    (tvTypes.contains(TvType.Others.name) && (it.pluginWrapper.plugin.tvTypes
-                        ?: emptyList()).isEmpty())
+            val plugin = it.pluginWrapper.plugin
+            val types = NsfwPluginStore.applyStringOverride(
+                plugin.internalName,
+                plugin.url,
+                plugin.tvTypes ?: emptyList()
+            )
+            types.any { type -> tvTypes.contains(type) } ||
+                    (tvTypes.contains(TvType.Others.name) && types.isEmpty())
         }
     }
 

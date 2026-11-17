@@ -30,6 +30,7 @@ import kotlinx.collections.immutable.mutate
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.puttingAll
+import kotlinx.collections.immutable.toPersistentList
 import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.collections.immutable.toPersistentSet
 import kotlinx.coroutines.Dispatchers
@@ -431,6 +432,12 @@ interface RepositoryManager {
     /** Whether the user marked the plugin as ignored, it is skipped by install and update. */
     fun isPluginIgnored(internalName: String, pluginUrl: String?): Boolean
 
+    /**
+     * Stores the user's manual 18+ mark for a plugin. This overrides the repository metadata:
+     * true forces 18+, false forces non-18+. It applies to install, update and provider filtering.
+     */
+    fun setPluginNsfw(internalName: String, pluginUrl: String?, isNsfw: Boolean)
+
     @Throws
     suspend fun deleteRepository(repository: RepositoryInfo)
 
@@ -452,6 +459,8 @@ sealed class ExtensionsAction {
     data class DownloadPlugin(val uuid: Uuid) : ExtensionsAction()
     data class IgnorePlugin(val uuid: Uuid) : ExtensionsAction()
     data class UnignorePlugin(val uuid: Uuid) : ExtensionsAction()
+    data class SetPluginNsfw(val uuid: Uuid, val isNsfw: Boolean) : ExtensionsAction()
+    data class SetRepositoryNsfw(val uuid: Uuid, val isNsfw: Boolean) : ExtensionsAction()
     data class DownloadAllPlugins(val uuid: Uuid) : ExtensionsAction()
 
     //data class DownloadRepository(val repository: RepositoryInfo) : ExtensionsAction()
@@ -666,6 +675,42 @@ class ExtensionsViewModel2(
                 }
             }
 
+            is ExtensionsAction.SetPluginNsfw -> {
+                val plugin = state.value.plugins[action.uuid] ?: return
+                manager.setPluginNsfw(
+                    plugin.info.internalName,
+                    plugin.source?.pluginUrl,
+                    action.isNsfw
+                )
+                updateState {
+                    copy(plugins = plugins.updating(plugin.uuid) {
+                        copy(info = info.withNsfw(action.isNsfw))
+                    })
+                }
+            }
+
+            is ExtensionsAction.SetRepositoryNsfw -> {
+                val repositoryPlugins = state.value.plugins.data.values.filter {
+                    it.repository == action.uuid
+                }
+                for (plugin in repositoryPlugins) {
+                    manager.setPluginNsfw(
+                        plugin.info.internalName,
+                        plugin.source?.pluginUrl,
+                        action.isNsfw
+                    )
+                }
+                updateState {
+                    var updated = plugins
+                    for (plugin in repositoryPlugins) {
+                        updated = updated.updating(plugin.uuid) {
+                            copy(info = info.withNsfw(action.isNsfw))
+                        }
+                    }
+                    copy(plugins = updated)
+                }
+            }
+
             is ExtensionsAction.DownloadAllPlugins -> {
                 viewModelScope.launch {
                     downloadAllPlugins(action.uuid)
@@ -710,6 +755,16 @@ class ExtensionsViewModel2(
                 }
             }
         }
+    }
+
+    /** Returns the plugin info with the manual 18+ mark reflected in its type list. */
+    private fun PluginInfo.withNsfw(isNsfw: Boolean): PluginInfo {
+        val types = if (isNsfw) {
+            if (tvTypes.contains(TvType.NSFW)) tvTypes else tvTypes + TvType.NSFW
+        } else {
+            tvTypes.filterNot { it == TvType.NSFW }
+        }
+        return copy(tvTypes = types.toPersistentList())
     }
 
     private suspend fun onRepositoryAdded(

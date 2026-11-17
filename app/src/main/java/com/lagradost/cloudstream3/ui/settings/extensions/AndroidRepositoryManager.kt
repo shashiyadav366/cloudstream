@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.cmap
 import com.lagradost.cloudstream3.plugins.PLUGIN_VERSION_NOT_SET
+import com.lagradost.cloudstream3.plugins.NsfwPluginStore
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.PluginManager.deletePlugin
@@ -117,15 +118,22 @@ object AndroidRepositoryManager : RepositoryManager {
                         repositoryUrl = url
                     )
                     val language = plugin.language?.trim()
+                    // Repository metadata stays authoritative unless the user manually marked
+                    // this plugin, in which case the manual mark wins.
+                    val repositoryTypes = plugin.tvTypes
+                        ?.mapNotNull { runCatching { TvType.valueOf(it) }.getOrNull() }
+                        ?: emptyList()
                     Plugin(
                         info = PluginInfo(
                             name = plugin.name,
                             status = plugin.status,
                             internalName = plugin.internalName,
                             version = plugin.version,
-                            tvTypes = plugin.tvTypes?.mapNotNull { runCatching { TvType.valueOf(it) }.getOrNull() }
-                                ?.toPersistentList()
-                                ?: persistentListOf(),
+                            tvTypes = NsfwPluginStore.applyOverride(
+                                internalName = plugin.internalName,
+                                pluginUrl = plugin.url,
+                                repositoryTypes = repositoryTypes,
+                            ).toPersistentList(),
                             authors = plugin.authors.toPersistentList(),
                             iconUrl = plugin.iconUrl,
                             language = if (language.isNullOrBlank()) {
@@ -253,7 +261,11 @@ object AndroidRepositoryManager : RepositoryManager {
                     name = plugin.internalName,
                     internalName = plugin.internalName,
                     version = plugin.version,
-                    tvTypes = persistentListOf(),
+                    tvTypes = NsfwPluginStore.applyOverride(
+                        internalName = plugin.internalName,
+                        pluginUrl = null,
+                        repositoryTypes = emptyList(),
+                    ).toPersistentList(),
                     authors = persistentListOf(),
                     status = 1,
                     iconUrl = null,
@@ -291,6 +303,10 @@ object AndroidRepositoryManager : RepositoryManager {
 
     override fun isPluginIgnored(internalName: String, pluginUrl: String?): Boolean {
         return PluginManager.isPluginIgnored(internalName, pluginUrl)
+    }
+
+    override fun setPluginNsfw(internalName: String, pluginUrl: String?, isNsfw: Boolean) {
+        NsfwPluginStore.setOverride(internalName, pluginUrl, isNsfw)
     }
 
     override suspend fun deleteRepository(repository: RepositoryInfo) {

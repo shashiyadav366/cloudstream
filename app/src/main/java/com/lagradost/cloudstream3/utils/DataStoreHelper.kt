@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SourcePluginAware
+import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.syncproviders.AccountManager
 import com.lagradost.cloudstream3.syncproviders.SyncAPI
@@ -89,6 +90,13 @@ class UserPreferenceDelegate<T : Any>(
 }
 
 object DataStoreHelper {
+    /**
+     * NSFW mode is a separate session: while it is enabled no watch-history card or
+     * playback position may be written at all. Normal history is left untouched and
+     * keeps working exactly as before once NSFW mode is turned off.
+     */
+    private fun isNsfwSession(): Boolean = MainAPI.settingsForProvider.enableAdult
+
     // be aware, don't change the index of these as Account uses the index for the art
     val profileImages = arrayOf(
         R.drawable.profile_bg_dark_blue,
@@ -124,6 +132,10 @@ object DataStoreHelper {
             searchPreferenceProvidersStrings = value
         }
 
+    /** True while the user has not explicitly picked search providers (default = all). */
+    val searchPreferenceProvidersIsDefault: Boolean
+        get() = searchPreferenceProvidersStrings.isEmpty()
+
     private var searchPreferenceTagsStrings: List<String> by UserPreferenceDelegate(
         "search_pref_tags",
         listOf(TvType.Movie, TvType.TvSeries).map { it.name })
@@ -132,6 +144,22 @@ object DataStoreHelper {
         get() = deserializeTv(searchPreferenceTagsStrings)
         set(value) {
             searchPreferenceTagsStrings = serializeTv(value)
+        }
+
+    private var searchTypesBeforeNsfwStrings: List<String> by UserPreferenceDelegate(
+        "search_types_before_nsfw",
+        listOf(TvType.Movie, TvType.TvSeries).map { it.name })
+
+    /**
+     * Normal (non-18+) type chips remembered while searching in NSFW mode. Leaving
+     * NSFW mode restores these instead of dropping the user back to an empty filter.
+     */
+    var searchTypesBeforeNsfw: List<TvType>
+        get() = deserializeTv(searchTypesBeforeNsfwStrings)
+            .filter { it != TvType.NSFW }
+            .ifEmpty { listOf(TvType.Movie, TvType.TvSeries) }
+        set(value) {
+            searchTypesBeforeNsfwStrings = serializeTv(value.filter { it != TvType.NSFW })
         }
 
     private var homePreferenceStrings: List<String> by UserPreferenceDelegate(
@@ -533,6 +561,7 @@ object DataStoreHelper {
         sourcePlugin: String? = null,
         episodeData: String? = null,
     ) {
+        if (isNsfwSession()) return
         if (parentId == null) return
         val scope = pluginProgressScope(sourcePlugin)
         setKey(
@@ -616,6 +645,7 @@ object DataStoreHelper {
     }
 
     fun setViewPos(id: Int?, pos: Long, dur: Long, sourcePlugin: String? = null) {
+        if (isNsfwSession()) return
         if (!isWatchHistoryEnabled()) return
         if (id == null) return
         if (dur < 30_000) return // too short
@@ -646,6 +676,7 @@ object DataStoreHelper {
         nextEpisode: Any?,
         sourcePlugin: String? = null,
     ) {
+        if (isNsfwSession()) return
         if (!isWatchHistoryEnabled()) return
 
         // Content opened from outside the app (a downloaded file picked in a file manager,

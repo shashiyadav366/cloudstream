@@ -33,6 +33,7 @@ data class ExpandableSearchList(
 )
 
 const val SEARCH_HISTORY_KEY = "search_history"
+const val NSFW_SEARCH_HISTORY_KEY = "search_history_nsfw"
 
 class SearchViewModel : ViewModel() {
     private val _searchResponse: MutableLiveData<Resource<ExpandableSearchList>> =
@@ -78,14 +79,19 @@ class SearchViewModel : ViewModel() {
         providersActive: Set<String> = setOf(),
         ignoreSettings: Boolean = false,
         isQuickSearch: Boolean = false,
+        isNsfw: Boolean = false,
     ) {
         currentSearchIndex++
         onGoingSearch?.cancel()
-        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch)
+        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch, isNsfw)
     }
 
-    fun updateHistory() = ioSafe {
-        val items = getKeys("$currentAccount/$SEARCH_HISTORY_KEY")?.mapNotNull {
+    /** Search history is kept separately so 18+ searches never mix with normal ones. */
+    fun getSearchHistoryKey(isNsfw: Boolean): String =
+        "$currentAccount/${if (isNsfw) NSFW_SEARCH_HISTORY_KEY else SEARCH_HISTORY_KEY}"
+
+    fun updateHistory(isNsfw: Boolean = false) = ioSafe {
+        val items = getKeys(getSearchHistoryKey(isNsfw))?.mapNotNull {
             getKey<SearchHistoryItem>(it)
         }?.sortedByDescending { it.searchedAt } ?: emptyList()
         _currentHistory.postValue(items)
@@ -204,6 +210,7 @@ class SearchViewModel : ViewModel() {
         providersActive: Set<String>,
         ignoreSettings: Boolean = false,
         isQuickSearch: Boolean = false,
+        isNsfw: Boolean = false,
     ) =
         viewModelScope.launchSafe {
             val currentIndex = currentSearchIndex
@@ -215,7 +222,7 @@ class SearchViewModel : ViewModel() {
             if (!isQuickSearch) {
                 val key = query.hashCode().toString()
                 setKey(
-                    "$currentAccount/$SEARCH_HISTORY_KEY",
+                    getSearchHistoryKey(isNsfw),
                     key,
                     SearchHistoryItem(
                         searchedAt = System.currentTimeMillis(),

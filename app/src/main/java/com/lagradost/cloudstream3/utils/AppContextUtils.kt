@@ -487,10 +487,16 @@ object AppContextUtils {
         val allApis =
             apis.filter { api -> (hasUniversal || langs.contains(api.lang)) && (api.hasMainPage || !hasHomePageIsRequired) }
         return if (currentPrefMedia.isEmpty()) {
-            allApis
+            // Never leak 18+ providers into global search lists. NSFW is a separate
+            // search mode and gets its provider list from NsfwPluginManager instead.
+            allApis.filter { api -> !api.supportedTypes.contains(TvType.NSFW) }
         } else {
-            // Filter API depending on preferred media type
-            allApis.filter { api -> api.supportedTypes.any { currentPrefMedia.contains(it.ordinal) } }
+            // Filter API depending on preferred media type. 18+ providers are
+            // deliberately excluded here: they are only searched in NSFW mode.
+            allApis.filter { api ->
+                !api.supportedTypes.contains(TvType.NSFW) &&
+                        api.supportedTypes.any { currentPrefMedia.contains(it.ordinal) }
+            }
         }
     }
 

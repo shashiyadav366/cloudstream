@@ -51,6 +51,7 @@ import com.lagradost.cloudstream3.TorrentLoadResponse
 import com.lagradost.cloudstream3.TrackerType
 import com.lagradost.cloudstream3.TrailerData
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.VPNStatus
 import com.lagradost.cloudstream3.actions.AlwaysAskAction
@@ -1325,7 +1326,12 @@ class ResultViewModel2 : ViewModel() {
                 if (activity?.let { DownloadButtonSetup.isDownloadComplete(it, click.data.id) } == true) {
                     options.add(txt(R.string.episode_action_play_from_source) to ACTION_PLAY_EPISODE_FROM_SOURCE)
                 }
-                if (DataStoreHelper.isWatchHistoryEnabled() && hasPlayableContent()) {
+                // NSFW is history-free: neither Continue Watching nor incognito playback
+                // makes sense for it, so don't show either option.
+                val isNsfw = MainAPI.settingsForProvider.enableAdult ||
+                        click.data.tvType == TvType.NSFW ||
+                        currentResponse?.type == TvType.NSFW
+                if (!isNsfw && DataStoreHelper.isWatchHistoryEnabled() && hasPlayableContent()) {
                     val sourcePlugin = click.data.sourcePlugin ?: currentSourcePlugin
                     val isInContinueWatching =
                         DataStoreHelper.getLastWatched(
@@ -1342,9 +1348,11 @@ class ResultViewModel2 : ViewModel() {
                         ) to ACTION_ADD_TO_CONTINUE_WATCHING
                     )
                 }
-                options.add(
-                    txt(R.string.episode_action_play_incognito) to ACTION_PLAY_EPISODE_IN_PLAYER_INCOGNITO
-                )
+                if (!isNsfw) {
+                    options.add(
+                        txt(R.string.episode_action_play_incognito) to ACTION_PLAY_EPISODE_IN_PLAYER_INCOGNITO
+                    )
+                }
                 // A downloaded live stream is only a snapshot of the current playlist, not
                 // a recording, so do not offer it as a download.
                 val isLive =
@@ -1665,9 +1673,14 @@ class ResultViewModel2 : ViewModel() {
 
                         // Add internal player option
                         options.add(txt(R.string.episode_action_play_in_app) to ACTION_PLAY_EPISODE_IN_PLAYER)
-                        options.add(
-                            txt(R.string.episode_action_play_incognito) to ACTION_PLAY_EPISODE_IN_PLAYER_INCOGNITO
-                        )
+                        val isNsfw = MainAPI.settingsForProvider.enableAdult ||
+                                click.data.tvType == TvType.NSFW ||
+                                currentResponse?.type == TvType.NSFW
+                        if (!isNsfw) {
+                            options.add(
+                                txt(R.string.episode_action_play_incognito) to ACTION_PLAY_EPISODE_IN_PLAYER_INCOGNITO
+                            )
+                        }
 
                         // Add external player options 
                         options.addAll(players.filter { it !is AlwaysAskAction }.map { player ->

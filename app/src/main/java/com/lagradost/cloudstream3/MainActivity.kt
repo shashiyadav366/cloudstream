@@ -1528,8 +1528,10 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         }
 
         fun setContinueWatchingButton() {
+            // NSFW never stores history or progress, so don't offer the action at all.
+            val isNsfw = MainAPI.settingsForProvider.enableAdult || lastPopup?.type == TvType.NSFW
             bottomPreviewBinding?.resultviewPreviewContinueWatching?.apply {
-                isVisible = viewModel.hasPlayableContent()
+                isVisible = viewModel.hasPlayableContent() && !isNsfw
                 if (!isVisible) return@apply
                 val isInContinueWatching = viewModel.isCurrentInContinueWatching()
                 setText(

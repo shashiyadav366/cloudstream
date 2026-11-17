@@ -29,6 +29,7 @@ import androidx.core.view.doOnLayout
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.AllLanguagesName
 import com.lagradost.cloudstream3.AnimeSearchResponse
@@ -47,6 +48,7 @@ import com.lagradost.cloudstream3.databinding.HomeSelectMainpageBinding
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.observe
+import com.lagradost.cloudstream3.plugins.NsfwPluginManager
 import com.lagradost.cloudstream3.plugins.RepositoryManager.getRepositoryAuthorForProvider
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.BaseAdapter
@@ -77,7 +79,6 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.setDefaultFocus
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.Coroutines.main
 import com.lagradost.cloudstream3.utils.DataStoreHelper
-import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.BackPressedCallbackHelper.attachBackPressedCallback
 import com.lagradost.cloudstream3.utils.BackPressedCallbackHelper.detachBackPressedCallback
@@ -85,6 +86,8 @@ import com.lagradost.cloudstream3.utils.UIHelper.dismissSafe
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
 import com.lagradost.cloudstream3.utils.UIHelper.getSpanCount
 import com.lagradost.cloudstream3.utils.UIHelper.hideKeyboard
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.locks.ReentrantLock
 
@@ -165,6 +168,19 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
     var selectedSearchTypes = mutableListOf<TvType>()
     var selectedApis = mutableSetOf<String>()
 
+    private fun isNsfwMode(): Boolean = selectedSearchTypes.contains(TvType.NSFW)
+
+    /** Increased for every NSFW operation so late/stale callbacks are ignored. */
+    private var nsfwOperationToken = 0
+
+    /**
+     * True while an NSFW mode switch is requested/being applied. Automatic searches are
+     * blocked during this time so the old 18+ query can never run as a global search.
+     */
+    private var nsfwModeChangeInProgress = false
+    /** Mode being switched to, so searches typed while enabling NSFW are still allowed. */
+    private var nsfwSwitchTargetEnabled = false
+
     /**
      * Will filter all providers by preferred media and selectedSearchTypes.
      * If that results in no available providers then only filter
@@ -185,24 +201,44 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
             val settings = ctx.getApiSettings()
 
+            // NSFW is its own search mode: when the NSFW chip is selected only 18+
+            // providers are searched, otherwise 18+ providers are skipped entirely.
+            val isNsfwSearch = selectedSearchTypes.contains(TvType.NSFW)
+
             val notFilteredBySelectedTypes = selectedApis.filter { name ->
                 settings.contains(name)
-            }.map { name ->
-                name to getApiFromNameNull(name)?.supportedTypes
-            }.filter { (_, types) ->
-                types?.any { preferredTypes.contains(it.ordinal) } == true
-            }.filter { (name, _) ->
+            }.mapNotNull { name ->
+                getApiFromNameNull(name)?.let { name to it }
+            }.filter { (_, api) ->
+                val types = api.supportedTypes
+                if (isNsfwSearch) {
+                    types.contains(TvType.NSFW)
+                } else {
+                    !types.contains(TvType.NSFW) && types.any {
+                        preferredTypes.contains(it.ordinal)
+                    }
+                }
+            }.filter { (_, api) ->
                 // Providers whose categories have all been hidden are not
                 // searched anymore.
-                val api = getApiFromNameNull(name)
-                api == null || !HomeCategorySettings.isProviderFullyHidden(ctx, api)
+                !HomeCategorySettings.isProviderFullyHidden(ctx, api)
+            }
+
+            val activeProviders = notFilteredBySelectedTypes.filter { (_, api) ->
+                api.supportedTypes.any { selectedSearchTypes.contains(it) }
+            }.ifEmpty { notFilteredBySelectedTypes }.map { it.first }.toSet()
+
+            // An empty provider set means "search everything". Never do that in NSFW
+            // mode: without installed 18+ extensions there is nothing to search.
+            if (isNsfwSearch && activeProviders.isEmpty()) {
+                searchViewModel.clearSearch()
+                return@let
             }
 
             searchViewModel.searchAndCancel(
                 query = query,
-                providersActive = notFilteredBySelectedTypes.filter { (_, types) ->
-                    types?.any { selectedSearchTypes.contains(it) } == true
-                }.ifEmpty { notFilteredBySelectedTypes }.map { it.first }.toSet()
+                providersActive = activeProviders,
+                isNsfw = isNsfwSearch
             )
         }
     }
@@ -216,15 +252,158 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
             bindChips(
                 binding?.tvtypesChipsScroll?.tvtypesChips,
                 selectedSearchTypes,
-                validAPIs.flatMap { api -> api.supportedTypes }.distinct()
+                (validAPIs.flatMap { api -> api.supportedTypes }.distinct() + TvType.NSFW).distinct()
             ) { list ->
                 if (selectedSearchTypes.toSet() != list.toSet()) {
+                    val nsfwWasEnabled = selectedSearchTypes.contains(TvType.NSFW)
+                    if (!nsfwWasEnabled && list.isNotEmpty() && !list.contains(TvType.NSFW)) {
+                        DataStoreHelper.searchTypesBeforeNsfw = list
+                    }
                     DataStoreHelper.searchPreferenceTags = list
                     selectedSearchTypes.clear()
                     selectedSearchTypes.addAll(list)
-                    search(binding?.mainSearch?.query?.toString())
+                    val nsfwIsEnabled = list.contains(TvType.NSFW)
+                    if (nsfwWasEnabled != nsfwIsEnabled) {
+                        // The mode switch itself clears the input and runs the follow-up
+                        // search once it is applied. Searching here would record the old
+                        // 18+ query in global history.
+                        handleNsfwModeChanged(nsfwIsEnabled)
+                    } else if (!nsfwModeChangeInProgress) {
+                        search(binding?.mainSearch?.query?.toString())
+                    }
                 }
             }
+        }
+    }
+
+    private fun nsfwProviderNames(): List<String> =
+        apis.filter { api -> api.supportedTypes.contains(TvType.NSFW) }.map { it.name }
+
+    /**
+     * Ticks (enabled) or unticks (disabled) every 18+ provider in the search filter.
+     */
+    private fun syncNsfwProvidersSelection(enabled: Boolean, knownNsfwNames: List<String>) {
+        val names = if (enabled) nsfwProviderNames() else knownNsfwNames
+        if (names.isEmpty()) return
+
+        val updated = selectedApis.toMutableSet()
+        if (enabled) {
+            updated.addAll(names)
+        } else {
+            updated.removeAll(names.toSet())
+        }
+
+        if (updated != selectedApis) {
+            selectedApis = updated
+            // Keep the "all providers" default untouched. Global search now excludes
+            // 18+ providers entirely, so the default only ever contains normal
+            // providers and persists to newly installed non-18+ extensions.
+            if (!DataStoreHelper.searchPreferenceProvidersIsDefault) {
+                DataStoreHelper.searchPreferenceProviders = updated.toList()
+            }
+        }
+    }
+
+    /**
+     * Enabling NSFW installs every available 18+ extension. Disabling it removes those
+     * extensions again so a normal search can never touch 18+ content.
+     */
+    private fun handleNsfwModeChanged(enabled: Boolean, onDone: (() -> Unit)? = null) {
+        val activity = activity ?: return
+        nsfwModeChangeInProgress = true
+        nsfwSwitchTargetEnabled = enabled
+
+        // Drop the 18+ query immediately so it can never become a global search.
+        binding?.mainSearch?.setQuery("", false)
+        searchViewModel.clearSuggestions()
+        searchViewModel.clearSearch()
+        searchViewModel.updateHistory(enabled)
+
+        applyNsfwModeChange(enabled, removeExtensions = !enabled, onDone = onDone)
+    }
+
+    private fun applyNsfwModeChange(
+        enabled: Boolean,
+        removeExtensions: Boolean,
+        onDone: (() -> Unit)? = null,
+    ) {
+        val activity = activity ?: run {
+            nsfwModeChangeInProgress = false
+            return
+        }
+        val token = ++nsfwOperationToken
+        nsfwModeChangeInProgress = true
+        val nsfwNames = nsfwProviderNames()
+
+        PreferenceManager.getDefaultSharedPreferences(activity)
+            .edit()
+            .putBoolean(activity.getString(R.string.enable_nsfw_on_providers_key), enabled)
+            .apply()
+        MainAPI.settingsForProvider.enableAdult = enabled
+
+        if (enabled) {
+            // Remember the normal filter before the NSFW chip replaces it.
+            val normalTypes = selectedSearchTypes.filter { it != TvType.NSFW }
+            if (normalTypes.isNotEmpty()) DataStoreHelper.searchTypesBeforeNsfw = normalTypes
+        } else {
+            // Leaving NSFW: restore the normal media chips and never carry the 18+
+            // query over into global search.
+            val normalTypes = selectedSearchTypes.filter { it != TvType.NSFW }
+                .ifEmpty { DataStoreHelper.searchTypesBeforeNsfw }
+            DataStoreHelper.searchTypesBeforeNsfw = normalTypes
+            selectedSearchTypes.clear()
+            selectedSearchTypes.addAll(normalTypes)
+            DataStoreHelper.searchPreferenceTags = normalTypes
+        }
+
+        // Either direction starts with an empty input and a fresh result screen.
+        // onQueryTextChange also swaps the visible history to the new mode.
+        binding?.mainSearch?.setQuery("", false)
+        searchViewModel.clearSuggestions()
+        searchViewModel.clearSearch()
+        // Show the history belonging to the new mode (normal or 18+).
+        searchViewModel.updateHistory(enabled)
+
+        val finished: (Int) -> Unit = finished@{ _ ->
+            // Ignore a result that belongs to an older enable/disable operation.
+            if (token != nsfwOperationToken) return@finished
+
+            // Wait until the freshly installed 18+ providers are registered, then
+            // run the search. Otherwise the search would start with no providers
+            // and could get stuck on an empty result screen.
+            ioSafe {
+                if (enabled && nsfwProviderNames().isEmpty()) {
+                    withTimeoutOrNull(8000) {
+                        while (nsfwProviderNames().isEmpty()) {
+                            delay(200)
+                        }
+                    }
+                }
+
+                main {
+                    if (token == nsfwOperationToken) {
+                        // Pick up the newly installed/removed providers before searching.
+                        searchViewModel.reloadRepos()
+                        syncNsfwProvidersSelection(enabled, nsfwNames)
+                        onDone?.invoke()
+                        reloadRepos()
+                        // The old query was cleared when the switch was requested. Only
+                        // search if the user typed something new in the meantime.
+                        binding?.mainSearch?.query?.toString()?.let { query ->
+                            if (query.length > 1) search(query)
+                        }
+
+                        nsfwModeChangeInProgress = false
+                    }
+                }
+            }
+        }
+
+        when {
+            enabled -> NsfwPluginManager.installAll(activity, finished)
+            removeExtensions -> NsfwPluginManager.uninstallAll(activity, finished)
+            // No extension change requested: just sync selection and leave the mode.
+            else -> finished(0)
         }
     }
 
@@ -294,7 +473,7 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
         binding.searchFilter.setOnClickListener { searchView ->
             searchView?.context?.let { ctx ->
-                val validAPIs = ctx.filterProviderByPreferredMedia(hasHomePageIsRequired = false)
+                var validAPIs = ctx.filterProviderByPreferredMedia(hasHomePageIsRequired = false)
                     // Plugins whose categories have all been hidden are unchecked
                     // and removed from the global search provider filter.
                     .filterNot { api -> HomeCategorySettings.isProviderFullyHidden(ctx, api) }
@@ -360,11 +539,22 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
                     fun updateList(types: List<TvType>) {
                         DataStoreHelper.searchPreferenceTags = types
+                        if (types.isNotEmpty() && !types.contains(TvType.NSFW)) {
+                            DataStoreHelper.searchTypesBeforeNsfw = types
+                        }
 
+                        // NSFW is searched separately: only 18+ providers when the
+                        // NSFW chip is selected, and no 18+ providers otherwise.
+                        val nsfwMode = types.contains(TvType.NSFW)
                         arrayAdapter.clear()
                         currentValidApis = validAPIs.filter { api ->
-                            api.supportedTypes.any {
-                                types.contains(it)
+                            val supportsNsfw = api.supportedTypes.contains(TvType.NSFW)
+                            if (nsfwMode) {
+                                supportsNsfw
+                            } else {
+                                !supportsNsfw && api.supportedTypes.any {
+                                    types.contains(it)
+                                }
                             }
                         }.sortedBy { it.name.lowercase() }
 
@@ -401,8 +591,10 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                     bindChips(
                         selectMainpageBinding.tvtypesChipsScroll.tvtypesChips,
                         selectedSearchTypes,
-                        validAPIs.flatMap { api -> api.supportedTypes }.distinct()
+                        (validAPIs.flatMap { api -> api.supportedTypes }.distinct() + TvType.NSFW).distinct()
                     ) { list ->
+                        val nsfwWasEnabled = selectedSearchTypes.contains(TvType.NSFW)
+                        val nsfwNamesBefore = nsfwProviderNames()
                         updateList(list)
 
                         // refresh selected chips in main chips
@@ -414,6 +606,31 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                                 selectedSearchTypes
                             )
 
+                            val nsfwIsEnabled = list.contains(TvType.NSFW)
+                            if (nsfwWasEnabled != nsfwIsEnabled) {
+                                handleNsfwModeChanged(nsfwIsEnabled) {
+                                    if (dialog.isShowing) {
+                                        validAPIs = ctx.filterProviderByPreferredMedia(
+                                            hasHomePageIsRequired = false
+                                        ).filterNot { api ->
+                                            HomeCategorySettings.isProviderFullyHidden(ctx, api)
+                                        }
+                                        // Keep the checkbox state in sync with the NSFW
+                                        // selection without discarding manual changes.
+                                        val nsfwNames = if (nsfwIsEnabled) {
+                                            nsfwProviderNames()
+                                        } else {
+                                            nsfwNamesBefore
+                                        }
+                                        if (nsfwIsEnabled) {
+                                            currentSelectedApis.addAll(nsfwNames)
+                                        } else {
+                                            currentSelectedApis.removeAll(nsfwNames.toSet())
+                                        }
+                                        updateList(selectedSearchTypes.toList())
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -438,8 +655,12 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                         selectedApis = currentSelectedApis
 
                         // run search when dialog is close
-                        if (previousSelectedApis != selectedApis.toSet() || previousSelectedSearchTypes != selectedSearchTypes.toSet()) {
-                            search(binding.mainSearch.query.toString())
+                        if (!nsfwModeChangeInProgress &&
+                            (previousSelectedApis != selectedApis.toSet() ||
+                                    previousSelectedSearchTypes != selectedSearchTypes.toSet())
+                        ) {
+                            val query = binding.mainSearch.query?.toString().orEmpty()
+                            if (query.length > 1) search(query)
                         }
                     }
                     // Live provider search
@@ -490,6 +711,8 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
         binding.mainSearch.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
             override fun onQueryTextSubmit(query: String): Boolean {
+                // While leaving NSFW the old query must never become a global search.
+                if (nsfwModeChangeInProgress && !nsfwSwitchTargetEnabled) return true
                 search(query)
                 searchViewModel.clearSuggestions()
 
@@ -505,7 +728,7 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                 val showHistory = newText.isBlank()
                 if (showHistory) {
                     searchViewModel.clearSearch()
-                    searchViewModel.updateHistory()
+                    searchViewModel.updateHistory(isNsfwMode())
                     searchViewModel.clearSuggestions()
                 } else {
                     // Fetch suggestions when user is typing (if enabled)
@@ -638,8 +861,11 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
                 SEARCH_HISTORY_REMOVE -> {
                     if (searchItem == null) return@SearchHistoryAdaptor
-                    removeKey("$currentAccount/$SEARCH_HISTORY_KEY", searchItem.key)
-                    searchViewModel.updateHistory()
+                    removeKey(
+                        searchViewModel.getSearchHistoryKey(isNsfwMode()),
+                        searchItem.key
+                    )
+                    searchViewModel.updateHistory(isNsfwMode())
                 }
 
                 SEARCH_HISTORY_CLEAR -> {
@@ -650,8 +876,10 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                             DialogInterface.OnClickListener { _, which ->
                                 when (which) {
                                     DialogInterface.BUTTON_POSITIVE -> {
-                                        removeKeys("$currentAccount/$SEARCH_HISTORY_KEY")
-                                        searchViewModel.updateHistory()
+                                        removeKeys(
+                                            searchViewModel.getSearchHistoryKey(isNsfwMode())
+                                        )
+                                        searchViewModel.updateHistory(isNsfwMode())
                                     }
 
                                     DialogInterface.BUTTON_NEGATIVE -> {
@@ -765,6 +993,6 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
             }
         }
 
-        searchViewModel.updateHistory()
+        searchViewModel.updateHistory(isNsfwMode())
     }
 }
