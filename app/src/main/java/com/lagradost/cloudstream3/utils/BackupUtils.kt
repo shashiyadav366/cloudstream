@@ -161,6 +161,11 @@ object BackupUtils {
 
         // One-shot UI flag, must neither be backed up nor restored
         RESTORE_CONFIRMATION_KEY,
+
+        // Restoring the app version used to fake a version change, which triggered an
+        // automatic backup right after a restore. Backups are manual only now, but the
+        // version should never be restored from another device.
+        "VERSION_NAME",
     )
 
     /** false if key should not be contained in backup */

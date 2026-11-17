@@ -269,7 +269,6 @@
     <string name="reset_app_title">Reset app</string>
     <string name="reset_app_summary">Delete all settings, plugins, accounts and data</string>
     <string name="reset_app_confirm_message">This will permanently delete all settings, plugins, accounts and data, then restart the app. This cannot be undone.</string>
-    <string name="backup_frequency">Backup frequency</string>
     <string name="restore_success">Data recovered from backup</string>
     <string name="restore_failed_format" formatted="true">Failed to restore data from file %s</string>
     <string name="backup_success">Data stored</string>

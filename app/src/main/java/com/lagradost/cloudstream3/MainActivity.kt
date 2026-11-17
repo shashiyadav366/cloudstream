@@ -140,7 +140,6 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.setDefaultFocus
 import com.lagradost.cloudstream3.utils.AppContextUtils.updateHasTrailers
 import com.lagradost.cloudstream3.utils.BackPressedCallbackHelper.attachBackPressedCallback
 import com.lagradost.cloudstream3.utils.BackPressedCallbackHelper.detachBackPressedCallback
-import com.lagradost.cloudstream3.utils.BackupUtils.backup
 import com.lagradost.cloudstream3.utils.BackupUtils.consumeRestoreConfirmation
 import com.lagradost.cloudstream3.utils.BackupUtils.setUpBackup
 import com.lagradost.cloudstream3.utils.BiometricAuthenticator.BiometricCallback
@@ -1311,17 +1310,15 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         updateTv()
 
-        // backup when we update the app, I don't trust myself to not boot lock users, might want to make this a setting?
+        // Backups are manual only. A version change still recompiles plugin oat files,
+        // but it must never upload a backup on its own.
         safe {
             val appVer = BuildConfig.VERSION_NAME
-            val lastAppAutoBackup: String = getKey<String>("VERSION_NAME") ?: ""
-            if (appVer != lastAppAutoBackup) {
-                setKey("VERSION_NAME", BuildConfig.VERSION_NAME)
-                if (lastAppAutoBackup.isEmpty()) return@safe
+            val lastAppVersion: String = getKey<String>("VERSION_NAME") ?: ""
+            if (appVer != lastAppVersion) {
+                setKey("VERSION_NAME", appVer)
+                if (lastAppVersion.isEmpty()) return@safe
 
-                safe {
-                    backup(this)
-                }
                 safe {
                     // Recompile oat on new version
                     PluginManager.deleteAllOatFiles(this)

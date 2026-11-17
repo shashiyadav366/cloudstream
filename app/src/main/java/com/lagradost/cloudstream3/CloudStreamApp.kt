@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3
 
 import android.app.Activity
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -13,6 +14,7 @@ import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.preference.PreferenceManager
+import androidx.work.WorkManager
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -128,6 +130,20 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
         // immediate worker here can load the same .cs3 files concurrently and make
         // their plugin load fail.
         LiveEventScheduleWorker.enqueuePeriodicWork(this)
+
+        // Automatic backups were removed in favour of manual backups only. Cancel any
+        // periodic backup an older version may still have scheduled.
+        runCatching { WorkManager.getInstance(this).cancelUniqueWork("work_backup") }
+
+        // Old versions used a dedicated "Backups" notification channel for background
+        // backups. Remove it so it no longer shows up in the system settings. The live
+        // event and download channels are different and are left untouched.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                    ?.deleteNotificationChannel("cloudstream3.backups")
+            }
+        }
     }
 
     override fun attachBaseContext(base: Context?) {

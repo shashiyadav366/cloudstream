@@ -39,7 +39,6 @@ import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivityScreen
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.logError
-import com.lagradost.cloudstream3.services.BackupWorkManager
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen.launchSafe
 import com.lagradost.cloudstream3.ui.setup.SetupFragmentExtensions
@@ -355,23 +354,6 @@ object SettingsUpdatesScreen : SearchableSettings {
                             )
                         )
                     }
-                    add(
-                        Preference.PreferenceItem.ListPreference(
-                            title = stringResource(R.string.backup_frequency),
-                            icon = painterResource(R.drawable.save_clock_24px),
-                            entries = integerArrayResource(R.array.periodic_work_values).zip(
-                                stringArrayResource(R.array.periodic_work_names)
-                            ).toMap(),
-                            preference = settings.backup.frequency,
-                            onValueChanged = { value ->
-                                BackupWorkManager.enqueuePeriodicWork(
-                                    CloudStreamApp.context,
-                                    value.toLong()
-                                )
-                                return@ListPreference true
-                            }
-                        )
-                    )
                     // The local folder picker only applies to the Local destination.
                     if (!isPathUrlDestination) {
                         add(

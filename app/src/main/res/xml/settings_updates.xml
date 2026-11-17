@@ -47,11 +47,6 @@
             android:title="@string/backup_settings" />
 
         <Preference
-            android:icon="@drawable/baseline_save_as_24"
-            android:key="@string/automatic_backup_key"
-            android:title="@string/backup_frequency" />
-
-        <Preference
             android:icon="@drawable/baseline_restore_page_24"
             android:key="@string/restore_key"
             android:title="@string/restore_settings" />

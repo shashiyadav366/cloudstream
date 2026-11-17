@@ -21,7 +21,6 @@ import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.network.initClient
 import com.lagradost.cloudstream3.plugins.PluginManager
-import com.lagradost.cloudstream3.services.BackupWorkManager
 import com.lagradost.cloudstream3.ui.BasePreferenceFragmentCompat
 import com.lagradost.cloudstream3.ui.setup.SetupFragmentExtensions
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
@@ -94,29 +93,6 @@ class SettingsUpdates : BasePreferenceFragmentCompat() {
 
         getPref(R.string.github_token_key)?.setOnPreferenceClickListener {
             promptForGitHubToken {}
-            return@setOnPreferenceClickListener true
-        }
-
-        getPref(R.string.automatic_backup_key)?.setOnPreferenceClickListener {
-            val prefNames = resources.getStringArray(R.array.periodic_work_names)
-            val prefValues = resources.getIntArray(R.array.periodic_work_values)
-            val current = settingsManager.getInt(getString(R.string.automatic_backup_key), 0)
-
-            activity?.showDialog(
-                prefNames.toList(),
-                prefValues.indexOf(current),
-                getString(R.string.backup_frequency),
-                true,
-                {}
-            ) { index ->
-                settingsManager.edit {
-                    putInt(getString(R.string.automatic_backup_key), prefValues[index])
-                }
-                BackupWorkManager.enqueuePeriodicWork(
-                    context ?: CloudStreamApp.context,
-                    prefValues[index].toLong()
-                )
-            }
             return@setOnPreferenceClickListener true
         }
 
