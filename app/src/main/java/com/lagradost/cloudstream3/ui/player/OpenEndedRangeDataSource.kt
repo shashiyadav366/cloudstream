@@ -8,6 +8,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import java.io.IOException
+import java.util.Locale
 import kotlin.math.min
 
 /**
@@ -36,9 +37,15 @@ internal class OpenEndedRangeDataSource(private val delegate: DataSource) : Data
         val isHttp = dataSpec.uri.scheme?.equals("http", ignoreCase = true) == true ||
             dataSpec.uri.scheme?.equals("https", ignoreCase = true) == true
         val bounded = isHttp && dataSpec.length != LENGTH_UNSET && dataSpec.length >= 0L
+        // MovieLinkBD's HLS worker only serves the exact byte ranges advertised in its
+        // playlists. An open-ended or missing Range gets 500/416, so finite DataSpecs for
+        // these hosts must keep their original bounded request.
+        val exactRangesRequired = bounded && EXACT_RANGE_HOSTS.contains(
+            dataSpec.uri.host?.lowercase(Locale.ROOT).orEmpty()
+        )
 
         remaining = if (bounded) dataSpec.length else LENGTH_UNSET
-        val upstreamSpec = if (bounded) {
+        val upstreamSpec = if (bounded && !exactRangesRequired) {
             val headers = LinkedHashMap(dataSpec.httpRequestHeaders)
             // Keep a suffix range (bytes=-N) at position 0: it cannot be expressed as an
             // open-ended range from a known start. All other Range headers are replaced.
@@ -95,6 +102,9 @@ internal class OpenEndedRangeDataSource(private val delegate: DataSource) : Data
     }
 
     private companion object {
+        /** CDNs that reject open-ended ranges and require the playlist's exact byte range. */
+        val EXACT_RANGE_HOSTS = setOf("watch.movielink.tv", "fsl.movielink.tv")
+
         /** [C.LENGTH_UNSET] is an Int in Media3, while DataSpec.length is a Long. */
         val LENGTH_UNSET = C.LENGTH_UNSET.toLong()
         val SUFFIX_RANGE = Regex("""bytes=-\d+""")
