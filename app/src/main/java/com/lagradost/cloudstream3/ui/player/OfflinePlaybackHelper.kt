@@ -41,7 +41,8 @@ import java.util.Locale
  * Feeds a browser-detected stream into CloudStream's own player.
  *
  * ClearKey streams need a DrmExtractorLink rather than the plain MinimalVideoLink path, so
- * browser playback and Continue Watching share this generator.
+ * every browser play path uses this generator. Browser videos are not written to the shared
+ * Continue Watching history.
  */
 class BrowserMediaLinkGenerator(
     private val url: String,

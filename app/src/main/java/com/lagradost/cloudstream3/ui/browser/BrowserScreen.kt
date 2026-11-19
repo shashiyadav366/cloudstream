@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.browser
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.background
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -66,6 +69,7 @@ import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.R
+import coil3.compose.AsyncImage
 import com.lagradost.cloudstream3.ui.player.OfflinePlaybackHelper
 import com.lagradost.cloudstream4.compose.BlackTextField
 import com.lagradost.cloudstream4.compose.RoundedShape
@@ -141,20 +145,30 @@ object BrowserScreen : Screen {
         var manualLinkBusy by remember { mutableStateOf(false) }
         var bookmarks by remember { mutableStateOf(BrowserBookmarks.getAll()) }
         var visits by remember { mutableStateOf(BrowserHistory.getAll()) }
-        var recent by remember { mutableStateOf(BrowserRecentMediaStore.getAll()) }
+        var recent by remember {
+            mutableStateOf(
+                if (BrowserSettings.saveRecentlyPlayed) BrowserRecentMediaStore.getAll()
+                else emptyList()
+            )
+        }
         var adBlockEnabled by remember { mutableStateOf(BrowserSettings.adBlockEnabled) }
         var filterListsEnabled by remember { mutableStateOf(BrowserSettings.useFilterLists) }
         var sponsorBlockEnabled by remember { mutableStateOf(BrowserSettings.sponsorBlockEnabled) }
         var desktopUserAgent by remember { mutableStateOf(BrowserSettings.desktopUserAgent) }
         var thirdPartyCookies by remember { mutableStateOf(BrowserSettings.thirdPartyCookiesEnabled) }
         var autoPlay by remember { mutableStateOf(BrowserSettings.autoPlayDetectedMedia) }
+        var saveRecent by remember { mutableStateOf(BrowserSettings.saveRecentlyPlayed) }
 
         val addressFocus = remember { FocusRequester() }
 
         fun refreshCollections() {
             bookmarks = BrowserBookmarks.getAll()
             visits = BrowserHistory.getAll()
-            recent = BrowserRecentMediaStore.getAll()
+            recent = if (BrowserSettings.saveRecentlyPlayed) {
+                BrowserRecentMediaStore.getAll()
+            } else {
+                emptyList()
+            }
         }
 
         fun navigateTo(input: String) {
@@ -227,6 +241,16 @@ object BrowserScreen : Screen {
             showToast(
                 if (autoPlay) R.string.browser_auto_play_enabled
                 else R.string.browser_auto_play_disabled
+            )
+        }
+
+        fun toggleSaveRecent() {
+            saveRecent = !saveRecent
+            BrowserSettings.saveRecentlyPlayed = saveRecent
+            refreshCollections()
+            showToast(
+                if (saveRecent) R.string.browser_recent_saving_enabled
+                else R.string.browser_recent_saving_disabled
             )
         }
 
@@ -447,11 +471,11 @@ object BrowserScreen : Screen {
                             add(CompanionAudio(url, effective.headers))
                         }
                     }.distinctBy { it.url }
-                    BrowserRecentMediaStore.add(effective, pageTitle)
-                    // Continue Watching is written by the player itself once real playback
-                    // reports a position, so a failed play never leaves a false history card.
+                    // Browser playback is remembered only inside the browser, never in the
+                    // app-wide Continue Watching row.
                     val thumbnail = effective.thumbnailUrl
                         ?: allMedia.mapNotNull { it.thumbnailUrl }.firstOrNull()
+                    BrowserRecentMediaStore.add(effective, pageTitle, thumbnail)
                     if (!OfflinePlaybackHelper.playBrowserMedia(
                             targetActivity, effective, pageTitle, companionAudio, thumbnail
                         )
@@ -897,19 +921,18 @@ object BrowserScreen : Screen {
             }
 
             BrowserSheet.RECENT -> BrowserBottomSheet(onDismiss = { sheet = null }) {
-                LinkListSheetContent(
-                    title = stringResource(R.string.browser_recent_media),
-                    items = recent.map {
-                        it.url to it.title.ifBlank { BrowserUrls.displayHost(it.url) }
-                    },
-                    emptyText = stringResource(R.string.browser_recent_media_empty),
+                RecentMediaSheetContent(
+                    items = recent,
                     isTv = isTv,
                     onDismiss = { sheet = null },
-                    onOpen = { url ->
-                        val stored = recent.firstOrNull { item -> item.url == url }
-                        val kind = stored?.kind?.let { runCatching { MediaKind.valueOf(it) }.getOrNull() }
+                    onOpen = { item ->
+                        val kind = item.kind.let { runCatching { MediaKind.valueOf(it) }.getOrNull() }
                             ?: MediaKind.VIDEO
-                        playMedia(DetectedMedia(url = url, kind = kind, pageUrl = currentUrl))
+                        playMedia(DetectedMedia(url = item.url, kind = kind, pageUrl = currentUrl))
+                    },
+                    onDelete = { item ->
+                        BrowserRecentMediaStore.remove(item.url)
+                        refreshCollections()
                     },
                     onClear = {
                         BrowserRecentMediaStore.clear()
@@ -928,6 +951,7 @@ object BrowserScreen : Screen {
                     desktopUserAgent = desktopUserAgent,
                     thirdPartyCookies = thirdPartyCookies,
                     autoPlay = autoPlay,
+                    saveRecent = saveRecent,
                     siteAllowed = currentUrl.isNotBlank() && BrowserSettings.isSiteAllowed(currentUrl),
                     onToggleAdBlock = ::toggleAdBlock,
                     onToggleFilterLists = ::toggleFilterLists,
@@ -935,6 +959,7 @@ object BrowserScreen : Screen {
                     onToggleDesktopUserAgent = ::toggleDesktopUserAgent,
                     onToggleThirdPartyCookies = ::toggleThirdPartyCookies,
                     onToggleAutoPlay = ::toggleAutoPlay,
+                    onToggleSaveRecent = ::toggleSaveRecent,
                     onToggleSite = {
                         manager.toggleCurrentSiteAdBlock()
                         manager.rescan()
@@ -1743,6 +1768,138 @@ private fun LinkListSheetContent(
 }
 
 @Composable
+private fun RecentMediaSheetContent(
+    items: List<BrowserRecentMedia>,
+    isTv: Boolean,
+    onDismiss: () -> Unit,
+    onOpen: (BrowserRecentMedia) -> Unit,
+    onDelete: (BrowserRecentMedia) -> Unit,
+    onClear: () -> Unit,
+) {
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        if (isTv) runCatching { firstFocus.requestFocus() }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SheetHeader(title = stringResource(R.string.browser_recent_media), onDismiss = onDismiss)
+        Spacer(Modifier.height(8.dp))
+        if (items.isEmpty()) {
+            Text(
+                text = stringResource(R.string.browser_recent_media_empty),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 24.dp),
+            )
+        } else {
+            WhiteButton(text = stringResource(R.string.browser_clear_list), onClick = onClear)
+            Spacer(Modifier.height(10.dp))
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(items, key = { it.url + it.playedAt }) { item ->
+                    RecentMediaCard(
+                        item = item,
+                        focusRequester = if (item == items.firstOrNull()) firstFocus else null,
+                        onOpen = { onOpen(item) },
+                        onDelete = { onDelete(item) },
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun RecentMediaCard(
+    item: BrowserRecentMedia,
+    focusRequester: FocusRequester?,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val kind = runCatching { MediaKind.valueOf(item.kind) }.getOrNull()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedShape())
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .focusOutline()
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clickable(onClick = onOpen)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(RoundedShape())
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (!item.poster.isNullOrBlank()) {
+                AsyncImage(
+                    model = item.poster,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    text = item.title.take(1).uppercase(),
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.title.ifBlank { BrowserUrls.displayHost(item.url) },
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = listOfNotNull(
+                    kind?.let { kindLabel(it) },
+                    BrowserUrls.displayHost(item.url),
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (item.duration > 0L) {
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { (item.position.toFloat() / item.duration.toFloat()).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                )
+                Text(
+                    text = "${DateUtils.formatElapsedTime(item.position / 1000L)} / " +
+                            DateUtils.formatElapsedTime(item.duration / 1000L),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        WhiteIconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+            Icon(
+                painter = painterResource(R.drawable.delete_24px),
+                contentDescription = stringResource(R.string.browser_delete_recent),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun SettingsSheetContent(
     isTv: Boolean,
     onDismiss: () -> Unit,
@@ -1752,6 +1909,7 @@ private fun SettingsSheetContent(
     desktopUserAgent: Boolean,
     thirdPartyCookies: Boolean,
     autoPlay: Boolean,
+    saveRecent: Boolean,
     siteAllowed: Boolean,
     onToggleAdBlock: () -> Unit,
     onToggleFilterLists: () -> Unit,
@@ -1759,6 +1917,7 @@ private fun SettingsSheetContent(
     onToggleDesktopUserAgent: () -> Unit,
     onToggleThirdPartyCookies: () -> Unit,
     onToggleAutoPlay: () -> Unit,
+    onToggleSaveRecent: () -> Unit,
     onToggleSite: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -1788,6 +1947,11 @@ private fun SettingsSheetContent(
             label = stringResource(R.string.browser_auto_play),
             checked = autoPlay,
             onCheckedChange = { onToggleAutoPlay() },
+        )
+        BrowserSwitchRow(
+            label = stringResource(R.string.browser_save_recent),
+            checked = saveRecent,
+            onCheckedChange = { onToggleSaveRecent() },
         )
         BrowserSwitchRow(
             label = stringResource(R.string.browser_filter_lists),

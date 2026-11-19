@@ -7,7 +7,6 @@ import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivity.Companion.afterPluginsLoadedEvent
 import com.lagradost.cloudstream3.PROVIDER_STATUS_DOWN
 import com.lagradost.cloudstream3.R
-import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.plugins.PluginManager.getPluginPath
 import com.lagradost.cloudstream3.plugins.RepositoryManager.PREBUILT_REPOSITORIES
@@ -23,6 +22,7 @@ import java.io.File
  *
  * This backs the NSFW toggle in global search: enabling it installs all available 18+
  * extensions, disabling it removes them again so a normal search never touches 18+ content.
+ * A manual [NsfwPluginStore] mark always wins over the repository's own 18+ metadata.
  */
 object NsfwPluginManager {
 
@@ -40,7 +40,11 @@ object NsfwPluginManager {
         }.flatten()
             .filter { wrapper ->
                 wrapper.plugin.url.isNotBlank() &&
-                        wrapper.plugin.tvTypes?.contains(TvType.NSFW.name) == true
+                        NsfwPluginStore.isNsfwPlugin(
+                            internalName = wrapper.plugin.internalName,
+                            pluginUrl = wrapper.plugin.url,
+                            repositoryTypes = wrapper.plugin.tvTypes,
+                        )
             }
             .distinctBy { it.plugin.url }
     }
@@ -135,12 +139,19 @@ object NsfwPluginManager {
     fun uninstallAll(activity: Activity, onFinished: (Int) -> Unit) = ioSafe {
         operationLock.withLock {
             val files = mutableSetOf<File>()
+            val installedOverrides = NsfwPluginStore.getInstalledOverrides()
 
-            // Providers currently loaded in this session (works offline).
-            apis.filter { api -> api.supportedTypes.contains(TvType.NSFW) }
+            // Providers currently loaded in this session (works offline). A manual 18+ mark
+            // wins here, so a manually unmarked provider is kept and a manually marked one
+            // is removed even when its repository metadata says otherwise.
+            apis.filter { api -> api.isNsfw(installedOverrides) }
                 .forEach { api ->
                     api.sourcePlugin?.let { source -> files.add(File(source)) }
                 }
+
+            // Explicitly marked installed plugins, including plugins with no repository entry.
+            NsfwPluginStore.getNsfwInstalledFiles(installedOverrides)
+                .mapTo(files) { File(it) }
 
             // Installed extensions that exist on disk but failed to load, matched by internal name.
             val nsfwInternalNames = getAvailableNsfwPlugins()

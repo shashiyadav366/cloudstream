@@ -84,6 +84,7 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSearch
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.subtitleProviders
+import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer.Companion.preferredAudioTrackLanguage
@@ -368,6 +369,13 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun getPos(): Long {
         // Incognito playback starts fresh and never resumes from saved history
         if (isIncognito) return 0L
+        // Browser videos resume from their own Recently Played position, never from the
+        // shared playback history used for Continue Watching.
+        if (viewModel.generator is BrowserMediaLinkGenerator) {
+            val link = currentSelectedLink
+            val url = link?.first?.url ?: link?.second?.uri?.toString() ?: return 0L
+            return BrowserRecentMediaStore.resumePosition(url)
+        }
         val state = viewModel.state.generatorState
         val durPos = getViewPos(state?.id, state?.sourcePlugin) ?: return 0L
         if (durPos.duration == 0L) return 0L
@@ -2380,20 +2388,29 @@ class GeneratorPlayer : FullScreenPlayer() {
 
             if (duration > 0L) {
                 if (currentMeta == null) {
-                    // No episode/file metadata means this is a direct stream opened by the
-                    // browser, a share intent or a raw link. Track it as its own Continue
-                    // Watching card using the id/link the player already resolved.
-                    val link = currentSelectedLink
-                    val url = link?.first?.url ?: link?.second?.uri?.toString()
-                    if (!url.isNullOrBlank()) {
-                        DataStoreHelper.setStandaloneLinkPosAndResume(
-                            id = viewModel.state.generatorState?.id,
-                            url = url,
-                            name = link?.first?.name ?: link?.second?.name,
-                            position = position,
-                            duration = duration,
-                            poster = link?.first?.posterUrl,
-                        )
+                    // Browser videos are tracked only by the browser's own Recently Played
+                    // list. They must never appear in the app-wide Continue Watching row.
+                    if (viewModel.generator is BrowserMediaLinkGenerator) {
+                        val link = currentSelectedLink
+                        val url = link?.first?.url ?: link?.second?.uri?.toString()
+                        if (!url.isNullOrBlank()) {
+                            BrowserRecentMediaStore.updateProgress(url, position, duration)
+                        }
+                    } else {
+                        // Share intents and raw links still get their own Continue Watching
+                        // card using the id/link the player already resolved.
+                        val link = currentSelectedLink
+                        val url = link?.first?.url ?: link?.second?.uri?.toString()
+                        if (!url.isNullOrBlank()) {
+                            DataStoreHelper.setStandaloneLinkPosAndResume(
+                                id = viewModel.state.generatorState?.id,
+                                url = url,
+                                name = link?.first?.name ?: link?.second?.name,
+                                position = position,
+                                duration = duration,
+                                poster = link?.first?.posterUrl,
+                            )
+                        }
                     }
                 } else {
                     DataStoreHelper.setViewPosAndResume(

@@ -111,6 +111,10 @@
     <string name="browser_history_empty">No browsing history yet.</string>
     <string name="browser_recent_media">Recently played</string>
     <string name="browser_recent_media_empty">No videos played from the browser yet.</string>
+    <string name="browser_save_recent">Save recently played videos</string>
+    <string name="browser_recent_saving_enabled">Recently played saving enabled</string>
+    <string name="browser_recent_saving_disabled">Recently played saving disabled</string>
+    <string name="browser_delete_recent">Remove from recently played</string>
     <string name="browser_clear_list">Clear list</string>
     <string name="browser_clear_address">Clear address</string>
     <string name="browser_open_google">Open Google</string>

@@ -36,6 +36,7 @@ import androidx.fragment.app.activityViewModels
 import androidx.preference.PreferenceManager
 import androidx.recyclerview.widget.RecyclerView
 import java.io.File
+import com.lagradost.cloudstream3.plugins.NsfwPluginStore
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getActivity
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
@@ -643,15 +644,20 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                     }
                     pinnedphashset = pinnedp.toHashSet()
                     arrayAdapter.clear()
+                    val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
                     val sortedApis = validAPIs
                         .filter {
                             val isPinned = DataStoreHelper.isProviderPinned(
                                 pinnedphashset, it.name, it.sourcePlugin
                             )
 
-                            // Hide pinned NSFW when NSFW not selected. NSFW is distracting when not chosen.
+                            // Hide pinned NSFW when NSFW not selected. A manual "not 18+"
+                            // mark removes the NSFW type, so such a provider stays visible.
                             if (isPinned && !preSelectedTypes.contains(TvType.NSFW)) {
-                                if (it.supportedTypes.all { type -> type == TvType.NSFW }) return@filter false
+                                val types = NsfwPluginStore.effectiveTypes(it, nsfwOverrides)
+                                if (types.isNotEmpty() && types.all { type -> type == TvType.NSFW }) {
+                                    return@filter false
+                                }
                             }
 
                             it.hasMainPage && (isPinned || it.supportedTypes.any(
@@ -782,7 +788,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                 bindChips(
                     binding.tvtypesChipsScroll.tvtypesChips,
                     preSelectedTypes,
-                    validAPIs.flatMap { it.supportedTypes }.distinct()
+                    validAPIs.flatMap { NsfwPluginStore.effectiveTypes(it) }.distinct()
                 ) { list ->
                     preSelectedTypes.clear()
                     preSelectedTypes.addAll(list)

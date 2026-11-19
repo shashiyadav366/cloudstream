@@ -17,6 +17,9 @@ data class BrowserRecentMedia(
     val title: String = "",
     val kind: String = "",
     val playedAt: Long = 0L,
+    val poster: String? = null,
+    val position: Long = 0L,
+    val duration: Long = 0L,
 )
 
 object BrowserHistory {
@@ -38,12 +41,19 @@ object BrowserHistory {
 object BrowserRecentMediaStore {
     private const val KEY = "browser_recent_media"
     private const val LIMIT = 100
+    private const val FINISHED_PERCENT = 95L
 
     fun getAll(): List<BrowserRecentMedia> = getKey<List<BrowserRecentMedia>>(KEY).orEmpty()
 
-    fun add(media: DetectedMedia, title: String) {
+    fun get(url: String): BrowserRecentMedia? =
+        getAll().firstOrNull { BrowserUrls.samePage(it.url, url) }
+
+    fun add(media: DetectedMedia, title: String, poster: String? = null) {
+        if (!BrowserSettings.saveRecentlyPlayed) return
         val clean = BrowserUrls.cleanNavigationUrl(media.url) ?: return
-        val existing = getAll().filterNot { BrowserUrls.samePage(it.url, clean) }.toMutableList()
+        val saved = getAll()
+        val previous = saved.firstOrNull { BrowserUrls.samePage(it.url, clean) }
+        val existing = saved.filterNot { BrowserUrls.samePage(it.url, clean) }.toMutableList()
         existing.add(
             0,
             BrowserRecentMedia(
@@ -51,9 +61,47 @@ object BrowserRecentMediaStore {
                 title = title.trim().ifBlank { media.name.orEmpty() },
                 kind = media.kind.name,
                 playedAt = System.currentTimeMillis(),
+                poster = poster?.takeIf { it.isNotBlank() } ?: previous?.poster,
+                // Replaying the same link must keep the saved position so it resumes.
+                position = previous?.position ?: 0L,
+                duration = previous?.duration ?: 0L,
             )
         )
         setKey(KEY, existing.take(LIMIT))
+    }
+
+    /** Keeps the exact position for this browser video so it can resume hours later. */
+    fun updateProgress(url: String, position: Long, duration: Long) {
+        if (!BrowserSettings.saveRecentlyPlayed) return
+        if (duration <= 0L || position < 0L) return
+        val all = getAll()
+        val index = all.indexOfFirst { BrowserUrls.samePage(it.url, url) }
+        if (index < 0) return
+
+        val updated = all.toMutableList()
+        if (position * 100L / duration >= FINISHED_PERCENT) {
+            updated.removeAt(index)
+        } else {
+            val item = updated[index]
+            updated[index] = item.copy(
+                position = position,
+                duration = duration,
+                playedAt = System.currentTimeMillis(),
+            )
+        }
+        setKey(KEY, updated)
+    }
+
+    fun resumePosition(url: String): Long {
+        if (!BrowserSettings.saveRecentlyPlayed) return 0L
+        val item = get(url) ?: return 0L
+        if (item.duration <= 0L || item.position <= 0L) return 0L
+        if (item.position * 100L / item.duration >= FINISHED_PERCENT) return 0L
+        return item.position
+    }
+
+    fun remove(url: String) {
+        setKey(KEY, getAll().filterNot { BrowserUrls.samePage(it.url, url) })
     }
 
     fun clear() = setKey(KEY, emptyList<BrowserRecentMedia>())
@@ -74,6 +122,7 @@ object BrowserSettings {
     private const val SPONSOR_BLOCK_KEY = "browser_sponsorblock_enabled"
     // New key makes the disabled default apply to existing installs as well as clean installs.
     private const val AUTO_PLAY_KEY = "browser_auto_play_media_v2"
+    private const val SAVE_RECENT_MEDIA_KEY = "browser_save_recent_media_v2"
     private const val OPEN_TABS_KEY = "browser_open_tabs"
     private const val ACTIVE_TAB_KEY = "browser_active_tab"
 
@@ -106,6 +155,11 @@ object BrowserSettings {
     var autoPlayDetectedMedia: Boolean
         get() = getKey(AUTO_PLAY_KEY, false) ?: false
         set(value) = setKey(AUTO_PLAY_KEY, value)
+
+    /** Recently played cards stay inside the browser. Turn this off to stop saving them. */
+    var saveRecentlyPlayed: Boolean
+        get() = getKey(SAVE_RECENT_MEDIA_KEY, true) ?: true
+        set(value) = setKey(SAVE_RECENT_MEDIA_KEY, value)
 
     fun allowedSites(): Set<String> = getKey<Set<String>>(ADBLOCK_ALLOWED_SITES_KEY).orEmpty()
 

@@ -69,7 +69,9 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isMovieType
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
+import com.lagradost.cloudstream3.plugins.NsfwPluginStore
 import com.lagradost.cloudstream3.plugins.RepositoryManager
+import com.lagradost.cloudstream3.plugins.isNsfw
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_RESUME_WATCHING
 import com.lagradost.cloudstream3.syncproviders.providers.Kitsu
 import com.lagradost.cloudstream3.ui.WebviewFragment
@@ -486,16 +488,18 @@ object AppContextUtils {
         val hasUniversal = langs.contains(AllLanguagesName)
         val allApis =
             apis.filter { api -> (hasUniversal || langs.contains(api.lang)) && (api.hasMainPage || !hasHomePageIsRequired) }
+        val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
         return if (currentPrefMedia.isEmpty()) {
-            // Never leak 18+ providers into global search lists. NSFW is a separate
-            // search mode and gets its provider list from NsfwPluginManager instead.
-            allApis.filter { api -> !api.supportedTypes.contains(TvType.NSFW) }
+            // Never leak 18+ providers into global search lists. A manual "not 18+" mark
+            // makes a provider normal here even if its extension still declares NSFW.
+            allApis.filterNot { it.isNsfw(nsfwOverrides) }
         } else {
-            // Filter API depending on preferred media type. 18+ providers are
-            // deliberately excluded here: they are only searched in NSFW mode.
+            // Filter API depending on the effective, manually corrected media types.
+            // 18+ providers are only searched in NSFW mode.
             allApis.filter { api ->
-                !api.supportedTypes.contains(TvType.NSFW) &&
-                        api.supportedTypes.any { currentPrefMedia.contains(it.ordinal) }
+                val types = NsfwPluginStore.effectiveTypes(api, nsfwOverrides)
+                !types.contains(TvType.NSFW) &&
+                        types.any { currentPrefMedia.contains(it.ordinal) }
             }
         }
     }

@@ -839,7 +839,8 @@ object DataStoreHelper {
 
     /**
      * Continue Watching for media that plays in CloudStream's own player without a provider
-     * result: browser-detected streams, direct links, share-sheet intents and magnets.
+     * result: direct links, share-sheet intents and magnets. Browser-detected streams are kept
+     * only in the browser's Recently Played list and never use this shared history.
      *
      * The player's id is derived from the media URL, so the same id and url are used when the card
      * reopens the stream through OfflinePlaybackHelper. Progress is refreshed on every player

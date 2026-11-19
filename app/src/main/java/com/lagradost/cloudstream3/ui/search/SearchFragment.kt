@@ -49,7 +49,9 @@ import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.observe
 import com.lagradost.cloudstream3.plugins.NsfwPluginManager
+import com.lagradost.cloudstream3.plugins.NsfwPluginStore
 import com.lagradost.cloudstream3.plugins.RepositoryManager.getRepositoryAuthorForProvider
+import com.lagradost.cloudstream3.plugins.isNsfw
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.BaseAdapter
 import com.lagradost.cloudstream3.ui.BaseFragment
@@ -203,14 +205,17 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
             // NSFW is its own search mode: when the NSFW chip is selected only 18+
             // providers are searched, otherwise 18+ providers are skipped entirely.
+            // Manual 18+ marks take priority over the extension's own type list.
             val isNsfwSearch = selectedSearchTypes.contains(TvType.NSFW)
+            val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
 
             val notFilteredBySelectedTypes = selectedApis.filter { name ->
                 settings.contains(name)
             }.mapNotNull { name ->
                 getApiFromNameNull(name)?.let { name to it }
-            }.filter { (_, api) ->
-                val types = api.supportedTypes
+            }.map { (name, api) ->
+                Triple(name, api, NsfwPluginStore.effectiveTypes(api, nsfwOverrides))
+            }.filter { (_, _, types) ->
                 if (isNsfwSearch) {
                     types.contains(TvType.NSFW)
                 } else {
@@ -218,14 +223,14 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                         preferredTypes.contains(it.ordinal)
                     }
                 }
-            }.filter { (_, api) ->
+            }.filter { (_, api, _) ->
                 // Providers whose categories have all been hidden are not
                 // searched anymore.
                 !HomeCategorySettings.isProviderFullyHidden(ctx, api)
             }
 
-            val activeProviders = notFilteredBySelectedTypes.filter { (_, api) ->
-                api.supportedTypes.any { selectedSearchTypes.contains(it) }
+            val activeProviders = notFilteredBySelectedTypes.filter { (_, _, types) ->
+                types.any(selectedSearchTypes::contains)
             }.ifEmpty { notFilteredBySelectedTypes }.map { it.first }.toSet()
 
             // An empty provider set means "search everything". Never do that in NSFW
@@ -249,10 +254,12 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
     private fun reloadRepos(success: Boolean = false) = main {
         searchViewModel.reloadRepos()
         context?.filterProviderByPreferredMedia()?.let { validAPIs ->
+            val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
             bindChips(
                 binding?.tvtypesChipsScroll?.tvtypesChips,
                 selectedSearchTypes,
-                (validAPIs.flatMap { api -> api.supportedTypes }.distinct() + TvType.NSFW).distinct()
+                (validAPIs.flatMap { api -> NsfwPluginStore.effectiveTypes(api, nsfwOverrides) }
+                    .distinct() + TvType.NSFW).distinct()
             ) { list ->
                 if (selectedSearchTypes.toSet() != list.toSet()) {
                     val nsfwWasEnabled = selectedSearchTypes.contains(TvType.NSFW)
@@ -276,8 +283,10 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
         }
     }
 
-    private fun nsfwProviderNames(): List<String> =
-        apis.filter { api -> api.supportedTypes.contains(TvType.NSFW) }.map { it.name }
+    private fun nsfwProviderNames(): List<String> {
+        val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
+        return apis.filter { it.isNsfw(nsfwOverrides) }.map { it.name }
+    }
 
     /**
      * Ticks (enabled) or unticks (disabled) every 18+ provider in the search filter.
@@ -545,16 +554,18 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
 
                         // NSFW is searched separately: only 18+ providers when the
                         // NSFW chip is selected, and no 18+ providers otherwise.
+                        // Manual 18+ marks win over the plugin's declared types.
                         val nsfwMode = types.contains(TvType.NSFW)
+                        val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
                         arrayAdapter.clear()
                         currentValidApis = validAPIs.filter { api ->
-                            val supportsNsfw = api.supportedTypes.contains(TvType.NSFW)
+                            val effectiveTypes =
+                                NsfwPluginStore.effectiveTypes(api, nsfwOverrides)
+                            val supportsNsfw = effectiveTypes.contains(TvType.NSFW)
                             if (nsfwMode) {
                                 supportsNsfw
                             } else {
-                                !supportsNsfw && api.supportedTypes.any {
-                                    types.contains(it)
-                                }
+                                !supportsNsfw && effectiveTypes.any(types::contains)
                             }
                         }.sortedBy { it.name.lowercase() }
 
@@ -591,7 +602,9 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                     bindChips(
                         selectMainpageBinding.tvtypesChipsScroll.tvtypesChips,
                         selectedSearchTypes,
-                        (validAPIs.flatMap { api -> api.supportedTypes }.distinct() + TvType.NSFW).distinct()
+                        (validAPIs.flatMap { api ->
+                            NsfwPluginStore.effectiveTypes(api)
+                        }.distinct() + TvType.NSFW).distinct()
                     ) { list ->
                         val nsfwWasEnabled = selectedSearchTypes.contains(TvType.NSFW)
                         val nsfwNamesBefore = nsfwProviderNames()

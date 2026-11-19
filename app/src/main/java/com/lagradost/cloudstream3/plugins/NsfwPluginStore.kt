@@ -132,10 +132,30 @@ object NsfwPluginStore {
     ): Set<String> {
         return overrides.filterValues { it }.keys
     }
+
+    /**
+     * The provider types after applying the user's manual 18+ mark. A `false` mark removes the
+     * NSFW type even when the plugin itself declares it, so the provider is treated as normal
+     * content everywhere (search, home and provider filters).
+     */
+    fun effectiveTypes(
+        api: MainAPI,
+        installedOverrides: Map<String, Boolean> = getInstalledOverrides(),
+    ): List<TvType> {
+        val manual = api.sourcePlugin?.let { installedOverrides[it] } ?: return api.supportedTypes
+        return if (manual) {
+            if (api.supportedTypes.contains(TvType.NSFW)) {
+                api.supportedTypes
+            } else {
+                api.supportedTypes + TvType.NSFW
+            }
+        } else {
+            api.supportedTypes.filterNot { it == TvType.NSFW }
+        }
+    }
 }
 
 /** Whether this loaded provider is 18+, taking the user's manual mark into account. */
-fun MainAPI.isNsfw(installedOverrides: Map<String, Boolean>): Boolean {
-    val manual = sourcePlugin?.let { installedOverrides[it] }
-    return manual ?: supportedTypes.contains(TvType.NSFW)
-}
+fun MainAPI.isNsfw(
+    installedOverrides: Map<String, Boolean> = NsfwPluginStore.getInstalledOverrides(),
+): Boolean = NsfwPluginStore.effectiveTypes(this, installedOverrides).contains(TvType.NSFW)

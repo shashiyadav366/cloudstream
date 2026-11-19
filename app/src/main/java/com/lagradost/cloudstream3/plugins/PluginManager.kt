@@ -35,7 +35,6 @@ import com.lagradost.cloudstream3.MainActivity.Companion.lastError
 import com.lagradost.cloudstream3.PROVIDER_STATUS_DOWN
 import com.lagradost.cloudstream3.PROVIDER_STATUS_OK
 import com.lagradost.cloudstream3.R
-import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.actions.VideoClickAction
 import com.lagradost.cloudstream3.actions.VideoClickActionHolder
 import com.lagradost.cloudstream3.amap
@@ -568,17 +567,20 @@ object PluginManager {
                 return@mapNotNull null
             }
 
+            // Manual 18+ marks take priority over repository metadata here as well.
+            val isNsfw = NsfwPluginStore.isNsfwPlugin(
+                internalName = sitePlugin.internalName,
+                pluginUrl = sitePlugin.url,
+                repositoryTypes = tvtypes,
+            )
+
             //Omit non-NSFW if mode is set to NSFW only
-            if (mode == AutoDownloadMode.NsfwOnly) {
-                if (!tvtypes.contains(TvType.NSFW.name)) {
-                    return@mapNotNull null
-                }
+            if (mode == AutoDownloadMode.NsfwOnly && !isNsfw) {
+                return@mapNotNull null
             }
             //Omit NSFW, if disabled
-            if (!settingsForProvider.enableAdult) {
-                if (tvtypes.contains(TvType.NSFW.name)) {
-                    return@mapNotNull null
-                }
+            if (!settingsForProvider.enableAdult && isNsfw) {
+                return@mapNotNull null
             }
 
             //Omit lang not selected on language setting
