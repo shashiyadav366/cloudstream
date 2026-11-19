@@ -190,6 +190,72 @@ class StreamRequestContextTest {
     }
 
     @Test
+    fun `inheritSignedQuery copies signed params onto same-stream playlist and segment urls`() {
+        val source =
+            "https://moon.goldenkite.top/vd/TOKEN/master.m3u8?s=s1.1795109216.4.signature"
+
+        assertEquals(
+            "https://moon.goldenkite.top/vd/TOKEN/sd/4/index.m3u8?s=s1.1795109216.4.signature",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "https://moon.goldenkite.top/vd/TOKEN/sd/4/index.m3u8",
+            )
+        )
+        assertEquals(
+            "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts?s=s1.1795109216.4.signature",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts",
+            )
+        )
+        assertEquals(
+            "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts?token=abc&s=s1.1795109216.4.signature",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts?token=abc",
+            )
+        )
+    }
+
+    @Test
+    fun `inheritSignedQuery keeps existing params and never attaches tokens to foreign urls`() {
+        val source = "https://cdn.example.com/live/master.m3u8?s=secret&e=123"
+
+        assertEquals(
+            "https://cdn.example.com/live/seg1.ts?s=custom",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "https://cdn.example.com/live/seg1.ts?s=custom",
+            )
+        )
+        assertEquals(
+            "https://other.example.com/live/seg1.ts",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "https://other.example.com/live/seg1.ts",
+            )
+        )
+        assertEquals(
+            "https://cdn.example.com/other/seg1.ts",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "https://cdn.example.com/other/seg1.ts",
+            )
+        )
+        assertEquals(
+            "http://cdn.example.com/live/seg1.ts",
+            StreamRequestContext.inheritSignedQuery(
+                source,
+                "http://cdn.example.com/live/seg1.ts",
+            )
+        )
+        assertEquals(
+            "not a url",
+            StreamRequestContext.inheritSignedQuery(source, "not a url")
+        )
+    }
+
+    @Test
     fun `moveUserInfoToBasicAuth treats user-info literally, not as a regex`() {
         // `+`, `.` and `()` are regex metacharacters: a regex-based replaceFirst would
         // either fail to strip the credentials or throw PatternSyntaxException.

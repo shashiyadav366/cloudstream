@@ -331,6 +331,48 @@ import com.lagradost.cloudstream3.extractors.Yuguaab
 import com.lagradost.cloudstream3.extractors.Zplayer
 import com.lagradost.cloudstream3.extractors.ZplayerV2
 import com.lagradost.cloudstream3.extractors.Ztreamhub
+import com.lagradost.cloudstream3.extractors.RapidGatorHost
+import com.lagradost.cloudstream3.extractors.TrbtHost
+import com.lagradost.cloudstream3.extractors.VikingFileHost
+import com.lagradost.cloudstream3.extractors.OneFichierHost
+import com.lagradost.cloudstream3.extractors.DailyUploadsHost
+import com.lagradost.cloudstream3.extractors.GDirectHost
+import com.lagradost.cloudstream3.extractors.GDirectDashHost
+import com.lagradost.cloudstream3.extractors.VgmLinksHost
+import com.lagradost.cloudstream3.extractors.GDriveShareHost
+import com.lagradost.cloudstream3.extractors.HubDriveHost
+import com.lagradost.cloudstream3.extractors.HubCdnHost
+import com.lagradost.cloudstream3.extractors.InstantDownloadHost
+import com.lagradost.cloudstream3.extractors.FslServerHost
+import com.lagradost.cloudstream3.extractors.PixelServerHost
+import com.lagradost.cloudstream3.extractors.ShortLink111477Host
+import com.lagradost.cloudstream3.extractors.GdFlixHost
+import com.lagradost.cloudstream3.extractors.SlowCloudHost
+import com.lagradost.cloudstream3.extractors.DriveNextHost
+import com.lagradost.cloudstream3.extractors.BuzzDownloadHost
+import com.lagradost.cloudstream3.extractors.MediatorPageHost
+import com.lagradost.cloudstream3.extractors.Direct10GbpsHost
+import com.lagradost.cloudstream3.extractors.SendspaceHost
+import com.lagradost.cloudstream3.extractors.KatfileHost
+import com.lagradost.cloudstream3.extractors.TurbobitHost
+import com.lagradost.cloudstream3.extractors.HitfileHost
+import com.lagradost.cloudstream3.extractors.Keep2ShareHost
+import com.lagradost.cloudstream3.extractors.NitroflareHost
+import com.lagradost.cloudstream3.extractors.UploadedHost
+import com.lagradost.cloudstream3.extractors.FilefactoryHost
+import com.lagradost.cloudstream3.extractors.DepositfilesHost
+import com.lagradost.cloudstream3.extractors.FilejokerHost
+import com.lagradost.cloudstream3.extractors.UptoboxHost
+import com.lagradost.cloudstream3.extractors.UploadhavenHost
+import com.lagradost.cloudstream3.extractors.SendcmHost
+import com.lagradost.cloudstream3.extractors.FourSharedHost
+import com.lagradost.cloudstream3.extractors.MegaNzHost
+import com.lagradost.cloudstream3.extractors.DropboxHost
+import com.lagradost.cloudstream3.extractors.WorkuploadHost
+import com.lagradost.cloudstream3.extractors.FilerioHost
+import com.lagradost.cloudstream3.extractors.BayfilesHost
+import com.lagradost.cloudstream3.extractors.MovieLinkBdHost
+import com.lagradost.cloudstream3.extractors.FreshLinksHost
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.Coroutines.atomicListOf
 import io.ktor.http.Url
@@ -709,6 +751,10 @@ constructor(
     @SerialName("type") open var type: ExtractorLinkType,
     /** List of separate audio tracks that can be merged with this video */
     @SerialName("audioTracks") open var audioTracks: List<AudioFile> = emptyList(),
+    /** Optional container MIME for progressive links (MKV/TS/WebM must not use the MP4 extractor). */
+    @SerialName("mimeType") open var mimeType: String? = null,
+    /** Optional image for standalone Continue Watching cards (browser-detected streams). */
+    @SerialName("posterUrl") open var posterUrl: String? = null,
 ) : IDownloadableMinimum {
     @get:JsonIgnore val isM3u8: Boolean get() = type == ExtractorLinkType.M3U8
     @get:JsonIgnore val isDash: Boolean get() = type == ExtractorLinkType.DASH
@@ -924,6 +970,15 @@ suspend fun loadExtractor(
 }
 
 
+private fun hostMatchesExtractor(currentUrl: String, mainUrl: String): Boolean {
+    val currentHost = runCatching { Url(currentUrl).host.lowercase().removePrefix("www.") }
+        .getOrDefault("")
+    val mainHost = runCatching { Url(mainUrl).host.lowercase().removePrefix("www.") }
+        .getOrDefault("")
+    return mainHost.isNotBlank() &&
+        (currentHost == mainHost || currentHost.endsWith(".$mainHost"))
+}
+
 /**
  * Tries to load the appropriate extractor based on link, returns true if any extractor is loaded.
  * */
@@ -943,7 +998,9 @@ suspend fun loadExtractor(
     // Iterate in reverse order so the new registered ExtractorApi takes priority
     for (index in extractorApis.lastIndex downTo 0) {
         val extractor = extractorApis[index]
-        if (compareUrl.startsWith(extractor.mainUrl.replace(schemaStripRegex, ""))) {
+        if (compareUrl.startsWith(extractor.mainUrl.replace(schemaStripRegex, "")) ||
+            hostMatchesExtractor(currentUrl, extractor.mainUrl)
+        ) {
             try {
                 extractor.getUrl(currentUrl, referer, subtitleCallback, callback)
             } catch (e: Exception) {
@@ -1342,6 +1399,48 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     Vids(),
     Playmate(),
     Hexload(),
+    RapidGatorHost(),
+    TrbtHost(),
+    VikingFileHost(),
+    OneFichierHost(),
+    DailyUploadsHost(),
+    GDirectHost(),
+    GDirectDashHost(),
+    VgmLinksHost(),
+    GDriveShareHost(),
+    HubDriveHost(),
+    HubCdnHost(),
+    InstantDownloadHost(),
+    FslServerHost(),
+    PixelServerHost(),
+    ShortLink111477Host(),
+    GdFlixHost(),
+    SlowCloudHost(),
+    DriveNextHost(),
+    BuzzDownloadHost(),
+    MediatorPageHost(),
+    Direct10GbpsHost(),
+    SendspaceHost(),
+    KatfileHost(),
+    TurbobitHost(),
+    HitfileHost(),
+    Keep2ShareHost(),
+    NitroflareHost(),
+    UploadedHost(),
+    FilefactoryHost(),
+    DepositfilesHost(),
+    FilejokerHost(),
+    UptoboxHost(),
+    UploadhavenHost(),
+    SendcmHost(),
+    FourSharedHost(),
+    MegaNzHost(),
+    DropboxHost(),
+    WorkuploadHost(),
+    FilerioHost(),
+    BayfilesHost(),
+    MovieLinkBdHost(),
+    FreshLinksHost(),
 )
 
 

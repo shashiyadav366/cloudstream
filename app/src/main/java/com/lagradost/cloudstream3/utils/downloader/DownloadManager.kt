@@ -952,8 +952,20 @@ object VideoDownloadManager {
         val hasRangeSupport = when (headRequest.headers["Accept-Ranges"]?.lowercase()?.trim()) {
             // server has stated it has no support
             "none" -> false
-            // server has stated it has support
-            "bytes" -> true
+            // server has stated it has support. Some signed workers advertise byte ranges but
+            // reject bounded ranges, which breaks every parallel chunk with a 404. Verify with
+            // a tiny bounded request before trusting the header.
+            "bytes" -> {
+                val probe = app.get(
+                    url,
+                    headers = headers + mapOf("Range" to "bytes=0-1"),
+                    referer = referer,
+                    verify = false
+                )
+                val supported = probe.code == 206
+                probe.body.close()
+                supported
+            }
             // if null or undefined (as bytes is the only range unit formally defined)
             // If the get request returns partial content we support range
             else -> {

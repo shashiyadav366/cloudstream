@@ -106,6 +106,7 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
 import com.lagradost.cloudstream3.utils.DrmExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
+import com.lagradost.cloudstream3.ui.browser.MediaSniffer
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.PLAYREADY_DRM_UUID
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
@@ -117,6 +118,7 @@ import okhttp3.Interceptor
 import org.chromium.net.CronetEngine
 import java.io.File
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
@@ -183,6 +185,8 @@ class CS3IPlayer : IPlayer {
     private var lastMuteVolume: Float = 1.0f
 
     private var currentLink: ExtractorLink? = null
+    /** One-shot recovery for CDNs that disguise raw MPEG-TS as an HLS `.js` playlist. */
+    private var manifestFallbackTriedFor: String? = null
     private var currentDownloadedFile: ExtractorUri? = null
     private var hasUsedFirstRender = false
 
@@ -350,6 +354,7 @@ class CS3IPlayer : IPlayer {
         }
 
         if (link != null) {
+            manifestFallbackTriedFor = null
             // only video support atm
             (imageGenerator as? PreviewGenerator)?.let { gen ->
                 if (preview) {
@@ -973,7 +978,13 @@ class CS3IPlayer : IPlayer {
             // lifecycle makes (playlists, refreshes, segments, keys) so provider headers
             // survive redirect and playlist-derived DataSpecs instead of only covering
             // the initial request. Per-DataSpec headers still win over this context.
-            return ResolvingDataSource.Factory(source, createStreamRequestResolver(requestContext))
+            val resolving = ResolvingDataSource.Factory(
+                source,
+                createStreamRequestResolver(requestContext),
+            )
+            // CDN workers that accept only open-ended ranges must still work with Media3's
+            // finite-length DataSpecs (used by the cache and some extractors).
+            return OpenEndedRangeDataSource.Factory(resolving)
         }
 
         private fun Context.createOfflineSource(): DataSource.Factory {
@@ -1903,18 +1914,46 @@ return exoPlayerBuilder.build().apply {
             exoPlayer?.prepare()
         }
 
-        else -> {
-    // Broken / non-playable video.
-    hasFatalPlaybackError = true
-    PlayerPipHelper.updatePIPModeActions(
-        activity = activity,
-        status = CSPlayerLoading.IsPaused,
-        pipEnabled = false,
-        aspectRatio = null
-    )
+        // Some CDNs (furiosamedia / PlayDrive) serve raw MPEG-TS as `.js`. A browser link or
+        // Continue Watching card created before the stream was inspected can still carry the
+        // HLS type, and ExoPlayer then reports 3002 while parsing TS bytes as a manifest.
+        // Retry exactly once as progressive TS; real HLS playlists are unaffected.
+        error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED &&
+                currentLink?.let { candidate ->
+                    candidate.type == ExtractorLinkType.M3U8 &&
+                            MediaSniffer.isAmbiguousCdnStream(candidate.url) &&
+                            manifestFallbackTriedFor != candidate.url
+                } == true -> {
+            val link = currentLink ?: return
+            manifestFallbackTriedFor = link.url
+            ioSafe {
+                val isTs = runCatching {
+                    val headers = StreamRequestContext.from(link).headers.toMutableMap()
+                    headers["Range"] = "bytes=0-"
+                    if (headers.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                        MediaSniffer.refererFor(link.url, null)?.let { headers["Referer"] = it }
+                    }
+                    val response = app.get(link.url, headers = headers)
+                    if (!response.isSuccessful) return@runCatching false
+                    response.okhttpResponse.body.source().use {
+                        MediaSniffer.looksLikeMpegTs(it.readByteArray(128 * 1024L))
+                    }
+                }.getOrDefault(false)
+                Handler(Looper.getMainLooper()).post {
+                    if (isTs) {
+                        link.type = ExtractorLinkType.VIDEO
+                        link.mimeType = "video/mp2t"
+                        releasePlayer(false)
+                        activity?.let { loadOnlinePlayer(it, link, retry = true) }
+                    } else {
+                        reportFatalPlayerError(error)
+                    }
+                }
+            }
+            return
+        }
 
-    event(ErrorEvent(error))
-}
+        else -> reportFatalPlayerError(error)
     }
 
     super.onPlayerError(error)
@@ -2140,6 +2179,42 @@ return exoPlayerBuilder.build().apply {
         }
     }
 
+    /** Progressive links must carry the real container MIME or ExoPlayer picks the MP4 extractor
+     * for MKV/TS/WebM files and fails with a parser error (error 3002). Browser-detected links
+     * carry the CDN Content-Type; URL extensions are only a fallback. */
+    private fun videoMimeTypeFor(url: String, linkMimeType: String? = null): String {
+        val reported = linkMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (reported.isNotBlank()) {
+            return when (reported) {
+                "video/mkv", "video/x-matroska", "application/x-matroska" ->
+                    MimeTypes.VIDEO_MATROSKA
+                "video/mp2t", "video/mpegts", "video/mp2ts" -> "video/mp2t"
+                "video/webm" -> MimeTypes.VIDEO_WEBM
+                else -> if (reported.startsWith("video/")) reported else MimeTypes.VIDEO_MP4
+            }
+        }
+        val name = url.substringBefore('?').substringBefore('#')
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return when (extension) {
+            "mkv", "mk3d" -> MimeTypes.VIDEO_MATROSKA
+            "webm" -> MimeTypes.VIDEO_WEBM
+            "ts", "m2ts", "mts", "mpegts" -> "video/mp2t"
+            else -> MimeTypes.VIDEO_MP4
+        }
+    }
+
+    /** Shared fatal-error path for unrecoverable playback failures, including failed recovery. */
+    private fun reportFatalPlayerError(error: PlaybackException) {
+        hasFatalPlaybackError = true
+        PlayerPipHelper.updatePIPModeActions(
+            activity = activity,
+            status = CSPlayerLoading.IsPaused,
+            pipEnabled = false,
+            aspectRatio = null
+        )
+        event(ErrorEvent(error))
+    }
+
     @SuppressLint("UnsafeOptInUsageError")
     @MainThread
     private fun loadOnlinePlayer(context: Context, link: ExtractorLink, retry: Boolean = false) {
@@ -2148,7 +2223,7 @@ return exoPlayerBuilder.build().apply {
             val mime = when (link.type) {
                 ExtractorLinkType.M3U8 -> MimeTypes.APPLICATION_M3U8
                 ExtractorLinkType.DASH -> MimeTypes.APPLICATION_MPD
-                ExtractorLinkType.VIDEO -> MimeTypes.VIDEO_MP4
+                ExtractorLinkType.VIDEO -> videoMimeTypeFor(link.url, link.mimeType)
                 ExtractorLinkType.TORRENT, ExtractorLinkType.MAGNET -> {
                     // we check settings first, todo cleanup
                     val default = TvType.entries.toTypedArray()

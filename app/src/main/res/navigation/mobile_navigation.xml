@@ -244,6 +244,15 @@
         app:popExitAnim="@anim/exit_anim" />
 
     <fragment
+        android:id="@+id/navigation_browser"
+        android:name="com.lagradost.cloudstream3.ui.browser.BrowserFragment"
+        android:label="@string/browser"
+        app:enterAnim="@anim/enter_anim"
+        app:exitAnim="@anim/exit_anim"
+        app:popEnterAnim="@anim/enter_anim"
+        app:popExitAnim="@anim/exit_anim" />
+
+    <fragment
         android:id="@+id/navigation_settings_general"
         android:name="com.lagradost.cloudstream3.ui.settings.SettingsGeneral2"
         android:label="@string/title_settings"

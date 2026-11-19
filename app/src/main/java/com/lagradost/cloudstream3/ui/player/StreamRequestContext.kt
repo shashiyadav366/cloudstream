@@ -43,22 +43,30 @@ data class StreamRequestContext(
      * Applies this context to [dataSpec] without clobbering headers already set on it.
      * Additionally performs the reference player's per-request credential rewrite: URI
      * user-info (`scheme://user:pass@host/...`) is moved to an `Authorization: Basic`
-     * header and stripped from the URI. Returns the same instance when nothing changes.
+     * header and stripped from the URI. Signed HLS query parameters are re-attached to
+     * relative playlist/segment/key requests in the same stream directory. Returns the same
+     * instance when nothing changes.
      */
     fun applyTo(dataSpec: DataSpec): DataSpec {
         val existing = dataSpec.httpRequestHeaders
         val merged = mergedRequestHeaders(existing)
-        val rawUri = dataSpec.uri.toString()
-        val userInfo = userInfoFrom(rawUri)
+        val originalUri = dataSpec.uri.toString()
+        // Signed HLS CDNs often put the token only on the playlist URL. Media3 drops the query
+        // when resolving relative segment/key URLs, so re-attach it to same-stream requests.
+        val signedUri = inheritSignedQuery(uri, originalUri)
+        val userInfo = userInfoFrom(signedUri)
         if (userInfo != null) {
-            val (cleanedUri, withAuth) = moveUserInfoToBasicAuth(rawUri, userInfo, merged)
+            val (cleanedUri, withAuth) = moveUserInfoToBasicAuth(signedUri, userInfo, merged)
             return dataSpec.buildUpon()
                 .setUri(Uri.parse(cleanedUri))
                 .setHttpRequestHeaders(withAuth)
                 .build()
         }
-        if (merged == existing) return dataSpec
-        return dataSpec.buildUpon().setHttpRequestHeaders(merged).build()
+        if (merged == existing && signedUri == originalUri) return dataSpec
+        return dataSpec.buildUpon()
+            .setUri(if (signedUri == originalUri) dataSpec.uri else Uri.parse(signedUri))
+            .setHttpRequestHeaders(merged)
+            .build()
     }
 
     companion object {
@@ -142,6 +150,87 @@ data class StreamRequestContext(
             if (at <= 0) return null
             return authority.substring(0, at)
         }
+
+        /**
+         * Copies signed query parameters from the stream's original URL onto a related request
+         * that lost them during playlist resolution. Only same-scheme/same-origin paths under
+         * the stream's own directory are touched, and parameters already present on the target win.
+         */
+        internal fun inheritSignedQuery(sourceUri: String, targetUri: String): String {
+            val sourcePath = splitUri(sourceUri) ?: return targetUri
+            val targetPath = splitUri(targetUri) ?: return targetUri
+            if (!sourcePath.authority.equals(targetPath.authority, ignoreCase = true)) {
+                return targetUri
+            }
+            if (!sourcePath.scheme.equals(targetPath.scheme, ignoreCase = true)) return targetUri
+
+            val sourceParams = parseQuery(sourcePath.query)
+            if (sourceParams.isEmpty()) return targetUri
+            val targetParams = parseQuery(targetPath.query)
+            val missing = sourceParams.filter { (key, _) ->
+                targetParams.none { (targetKey, _) -> targetKey == key }
+            }
+            if (missing.isEmpty()) return targetUri
+
+            // Keep the token inside the stream's own directory tree. This prevents signed
+            // parameters from being attached to a different stream on the same host.
+            val sourceDir = sourcePath.path.substringBeforeLast('/', "")
+            if (sourceDir.isBlank()) return targetUri
+            val targetInTree = targetPath.path == sourceDir ||
+                targetPath.path.startsWith("$sourceDir/")
+            if (!targetInTree) return targetUri
+
+            val suffix = buildString {
+                append(if (targetPath.query.isNullOrBlank()) "?" else "&")
+                missing.forEachIndexed { index, (key, value) ->
+                    if (index > 0) append('&')
+                    append(key)
+                    if (value.isNotEmpty()) append("=$value")
+                }
+            }
+            return targetUri.substringBefore('#') + suffix +
+                targetUri.substringAfter('#', "").let { if (it.isEmpty()) "" else "#$it" }
+        }
+
+        private data class UriParts(
+            val scheme: String,
+            val authority: String,
+            val path: String,
+            val query: String?,
+        )
+
+        private fun splitUri(rawUri: String): UriParts? {
+            val schemeEnd = rawUri.indexOf("://")
+            if (schemeEnd <= 0) return null
+            val authorityStart = schemeEnd + 3
+            var authorityEnd = authorityStart
+            while (authorityEnd < rawUri.length) {
+                val c = rawUri[authorityEnd]
+                if (c == '/' || c == '?' || c == '#') break
+                authorityEnd++
+            }
+            if (authorityEnd <= authorityStart) return null
+            val rest = rawUri.substring(authorityEnd)
+            val fragment = rest.substringBefore('#', "")
+            val path = fragment.substringBefore('?')
+            val query = if ('?' in fragment) fragment.substringAfter('?') else null
+            return UriParts(
+                scheme = rawUri.substring(0, schemeEnd),
+                authority = rawUri.substring(authorityStart, authorityEnd),
+                path = path,
+                query = query,
+            )
+        }
+
+        /**
+         * Splits a query into its raw name=value pairs. Values are deliberately not decoded:
+         * signed tokens are already URL-safe, and decoding/re-encoding can corrupt them.
+         */
+        private fun parseQuery(query: String?): List<Pair<String, String>> =
+            query?.split('&')
+                ?.map { part -> part.substringBefore('=') to part.substringAfter('=', "") }
+                ?.filter { it.first.isNotEmpty() }
+                ?: emptyList()
 
         /**
          * Reference player's per-request credential rewrite ("Enigma2 intercept"):

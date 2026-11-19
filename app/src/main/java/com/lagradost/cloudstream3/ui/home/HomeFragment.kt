@@ -1559,6 +1559,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             R.id.navigation_downloads,
             R.id.navigation_home,
             R.id.navigation_search,
+            R.id.navigation_browser,
             R.id.navigation_library,
             R.id.navigation_settings,
         )) {

@@ -2377,6 +2377,35 @@ class GeneratorPlayer : FullScreenPlayer() {
                 )
                 return
             }
+
+            if (duration > 0L) {
+                if (currentMeta == null) {
+                    // No episode/file metadata means this is a direct stream opened by the
+                    // browser, a share intent or a raw link. Track it as its own Continue
+                    // Watching card using the id/link the player already resolved.
+                    val link = currentSelectedLink
+                    val url = link?.first?.url ?: link?.second?.uri?.toString()
+                    if (!url.isNullOrBlank()) {
+                        DataStoreHelper.setStandaloneLinkPosAndResume(
+                            id = viewModel.state.generatorState?.id,
+                            url = url,
+                            name = link?.first?.name ?: link?.second?.name,
+                            position = position,
+                            duration = duration,
+                            poster = link?.first?.posterUrl,
+                        )
+                    }
+                } else {
+                    DataStoreHelper.setViewPosAndResume(
+                        viewModel.state.generatorState?.id,
+                        position,
+                        duration,
+                        currentMeta,
+                        nextMeta,
+                        sourcePlugin = viewModel.state.generatorState?.sourcePlugin,
+                    )
+                }
+            }
         }
 
         if (duration <= 0L) return // idk how you achieved this, but div by zero crash
@@ -2395,17 +2424,8 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         val percentage = position * 100L / duration
 
-        // Incognito playback must not record any watch history
-        if (!isIncognito) {
-            DataStoreHelper.setViewPosAndResume(
-                viewModel.state.generatorState?.id,
-                position,
-                duration,
-                currentMeta,
-                nextMeta,
-                sourcePlugin = viewModel.state.generatorState?.sourcePlugin,
-            )
-        }
+        // Watch history is written above, before the UI work: browser/direct streams use the
+        // standalone path, normal episodes use setViewPosAndResume.
 
         var isOpVisible = false
         when (val meta = currentMeta) {

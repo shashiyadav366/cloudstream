@@ -1,0 +1,76 @@
+package com.lagradost.cloudstream3.ui.browser
+
+import java.net.URI
+
+object HostedLinkResolver {
+    private val genericHosts = setOf(
+        "vimeo.com", "dailymotion.com", "twitch.tv", "rumble.com", "odysee.com",
+        "streamable.com", "bilibili.com", "facebook.com", "instagram.com", "tiktok.com",
+        "twitter.com", "x.com"
+    )
+
+    private val fileHostTokens = listOf(
+        "mixdrop", "rapidgator", "trbt", "vikingfile", "1fichier", "dailyuploads", "gofile",
+        "gdirect", "g-direct", "vgmlinks", "drive.google.com", "docs.google.com", "r2.dev",
+        "hubcloud", "hubdrive", "hubcdn", "instant", "mediator", "fsl", "pixelserver",
+        "111477", "gdflix", "slowcloud", "drivenext", "buzzdownload", "10gbps",
+        "sendspace", "katfile", "turbobit", "hitfile", "keep2share", "nitroflare",
+        "uploaded", "filefactory", "depositfiles", "filejoker", "uptobox", "uploadhaven",
+        "sendcm", "4shared", "mega.nz", "dropbox", "workupload", "filerio", "bayfiles",
+        "movielinkbd", "movielink.tv", "freshlink"
+    )
+
+    private val directMediaExtensions = setOf(
+        "mp4", "m4v", "mkv", "webm", "avi", "mov", "mpg", "mpeg",
+        "ts", "m2ts", "mts", "mpegts", "m3u8", "m3u", "mpd",
+    )
+
+    // MovieLink's bare HLS/MP4 endpoints have no file extension. They are streams, not share
+    // pages, and must stay on the browser's direct-playback path (with the page's headers).
+    private val directStreamPaths = listOf(
+        "watch.movielink.tv" to "/m/",
+        "fsl.movielink.tv" to "/p/",
+    )
+
+    /** True for URLs that already point at a playable file rather than a hosted share page. */
+    fun isDirectStreamUrl(rawUrl: String): Boolean {
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase()?.removePrefix("www.")?.trimEnd('.') ?: return false
+        val path = uri.path.orEmpty().lowercase()
+        if (directStreamPaths.any { (streamHost, prefix) ->
+                host == streamHost && path.startsWith(prefix)
+            }
+        ) return true
+        val extension = path.trimEnd('/').substringAfterLast('/', "").substringAfterLast('.', "")
+        return extension in directMediaExtensions
+    }
+
+    fun youtubeId(url: String): String? = Regex(
+        "(?:youtu\\.be/|youtube(?:-nocookie)?\\.com/(?:.*v=|v/|u/\\w/|embed/|shorts/|live/))([\\w-]{11})",
+        RegexOption.IGNORE_CASE,
+    ).find(url)?.groupValues?.getOrNull(1)
+
+    fun isHostedMediaUrl(rawUrl: String): Boolean {
+        if (isDirectStreamUrl(rawUrl)) return false
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return false
+        val path = uri.path.orEmpty().lowercase()
+        val query = uri.query.orEmpty().lowercase()
+        if (fileHostTokens.any(host::contains)) return true
+        return when (host) {
+            "youtu.be" -> path.trim('/').isNotBlank()
+            "youtube.com", "youtube-nocookie.com", "m.youtube.com", "music.youtube.com" ->
+                youtubeId(rawUrl) != null
+            "vimeo.com" -> path.trim('/').firstOrNull()?.isDigit() == true || path.startsWith("/video/")
+            "player.vimeo.com" -> path.startsWith("/video/")
+            "dailymotion.com" -> path.startsWith("/video/") || Regex("(?:^|&)video=[\\w]+").containsMatchIn(query)
+            "twitch.tv" -> path.trim('/').isNotBlank()
+            else -> host in genericHosts && path.trim('/').isNotBlank()
+        }
+    }
+
+    fun thumbnailFor(url: String): String? =
+        youtubeId(url)?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+
+    fun displayNameFor(url: String): String? = youtubeId(url)?.let { "YouTube: $it" }
+}

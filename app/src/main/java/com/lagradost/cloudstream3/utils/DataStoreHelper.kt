@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.utils
 
 import android.content.Context
+import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.preference.PreferenceManager
 import com.fasterxml.jackson.annotation.JsonIgnore
@@ -834,6 +835,74 @@ object DataStoreHelper {
             season = null,
             isFromDownload = false,
         )
+    }
+
+    /**
+     * Continue Watching for media that plays in CloudStream's own player without a provider
+     * result: browser-detected streams, direct links, share-sheet intents and magnets.
+     *
+     * The player's id is derived from the media URL, so the same id and url are used when the card
+     * reopens the stream through OfflinePlaybackHelper. Progress is refreshed on every player
+     * update, and the card is removed once the video has been watched to the end.
+     */
+    fun setStandaloneLinkPosAndResume(
+        id: Int?,
+        url: String?,
+        name: String?,
+        position: Long,
+        duration: Long,
+        poster: String? = null,
+    ) {
+        if (isNsfwSession()) return
+        if (!isWatchHistoryEnabled()) return
+        if (id == null || url.isNullOrBlank()) return
+
+        setViewPos(id, position, duration)
+        if (duration <= 0L) return
+
+        val percentage = position * 100L / duration
+        if (percentage >= NEXT_WATCH_EPISODE_PERCENTAGE) {
+            removeLastWatched(id)
+            removeViewPos(id)
+            return
+        }
+
+        val headerKey = headerCacheKey(id, null)
+        val existing =
+            getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE, headerKey)
+                ?: getKey<DownloadObjects.DownloadHeaderCached>(
+                    DOWNLOAD_HEADER_CACHE_BACKUP,
+                    headerKey
+                )
+        // Never replace a real provider card with a direct link.
+        if (existing != null && existing.apiName != STANDALONE_MEDIA_API_NAME) return
+
+        val title = name?.trim()?.takeIf { it.isNotBlank() }
+            ?: runCatching { Uri.parse(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: url
+        val created = existing == null
+        setKey(
+            DOWNLOAD_HEADER_CACHE,
+            headerKey,
+            DownloadObjects.DownloadHeaderCached(
+                apiName = STANDALONE_MEDIA_API_NAME,
+                url = url,
+                type = TvType.Movie,
+                name = title,
+                poster = poster?.takeIf { it.isNotBlank() },
+                cacheTime = System.currentTimeMillis(),
+                id = id,
+            )
+        )
+        setLastWatched(
+            parentId = id,
+            episodeId = id,
+            episode = null,
+            season = null,
+            isFromDownload = false,
+            updateTime = System.currentTimeMillis(),
+        )
+        if (created) MainActivity.reloadStoredEvent(true)
     }
 
     fun getViewPos(id: Int?, sourcePlugin: String? = null): PosDur? {

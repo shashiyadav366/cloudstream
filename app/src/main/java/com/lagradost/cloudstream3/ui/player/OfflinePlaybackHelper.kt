@@ -3,15 +3,175 @@ package com.lagradost.cloudstream3.ui.player
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.util.Base64
+import android.webkit.CookieManager
 import androidx.core.content.ContextCompat.getString
 import androidx.core.net.toUri
 import androidx.navigation.NavOptions
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.actions.temp.CloudStreamPackage
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.newAudioFile
+import com.lagradost.cloudstream3.ui.browser.CompanionAudio
+import com.lagradost.cloudstream3.ui.browser.DetectedMedia
+import com.lagradost.cloudstream3.ui.browser.MediaKind
+import com.lagradost.cloudstream3.ui.browser.MediaSniffer
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
+import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
+import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.evalJs
+import com.lagradost.cloudstream3.utils.newDrmExtractorLink
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.cloudstream3.utils.LinkBlocker
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
+import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.safefile.SafeFile
+import kotlinx.serialization.Serializable
+import org.json.JSONObject
+import java.net.URLDecoder
+import java.util.Locale
+
+/**
+ * Feeds a browser-detected stream into CloudStream's own player.
+ *
+ * ClearKey streams need a DrmExtractorLink rather than the plain MinimalVideoLink path, so
+ * browser playback and Continue Watching share this generator.
+ */
+class BrowserMediaLinkGenerator(
+    private val url: String,
+    private val name: String,
+    private val kind: MediaKind,
+    private val mimeType: String,
+    private val headers: Map<String, String>,
+    private val quality: Int,
+    private val drmKey: String?,
+    private val drmLicenseUrl: String? = null,
+    private val drmLicenseHeaders: Map<String, String> = emptyMap(),
+    private val audioTracks: List<CompanionAudio> = emptyList(),
+    private val posterUrl: String? = null,
+    /** Browser page that exposed this stream, used to renew short-lived signed URLs. */
+    private val sourcePageUrl: String? = null,
+    id: Int?,
+) : NoVideoGenerator(id) {
+    override suspend fun generateLinks(
+        clearCache: Boolean,
+        sourceTypes: Set<ExtractorLinkType>,
+        callback: (Pair<ExtractorLink?, ExtractorUri?>) -> Unit,
+        subtitleCallback: (SubtitleData) -> Unit,
+        offset: Int,
+        isCasting: Boolean
+    ): Boolean {
+        val type = when (kind) {
+            MediaKind.HLS -> ExtractorLinkType.M3U8
+            MediaKind.DASH -> ExtractorLinkType.DASH
+            else -> ExtractorLinkType.VIDEO
+        }
+        // Re-resolution after HTTP 403 asks this generator for fresh links. Provider generators
+        // re-run their extractor; a browser link has no extractor, but its source page usually
+        // contains a renewed signed URL, so read that instead of replaying the dead token.
+        val (playableUrl, playableHeaders) = if (clearCache && !sourcePageUrl.isNullOrBlank()) {
+            OfflinePlaybackHelper.refreshSignedMedia(url, sourcePageUrl, headers)
+                ?: (url to headers)
+        } else url to headers
+        val referer = playableHeaders.entries.firstOrNull {
+            it.key.equals("Referer", ignoreCase = true)
+        }?.value.orEmpty()
+        val parts = drmKey?.split(':', limit = 2)?.map { it.trim().removePrefix("0x") }
+
+        // A video-only HLS/DASH variant has no audio track of its own. CloudStream's player
+        // already merges ExtractorLink.audioTracks into the video, exactly like YouTube's
+        // separate audio streams, so attach the URLs captured by the browser here.
+        val videoHeaders = playableHeaders
+        val audioFiles = audioTracks.mapNotNull { track ->
+            runCatching {
+                newAudioFile(track.url) {
+                    headers = videoHeaders + track.headers
+                }
+            }.getOrNull()
+        }
+
+        val clearKey = if (parts?.size == 2) {
+            runCatching { hexToBase64Url(parts[0]) to hexToBase64Url(parts[1]) }.getOrNull()
+        } else null
+
+        if (clearKey != null) {
+            callback(
+                newDrmExtractorLink(
+                    source = "Browser",
+                    name = name,
+                    url = playableUrl,
+                    type = type,
+                    uuid = CLEARKEY_DRM_UUID,
+                ) {
+                    this.headers = playableHeaders
+                    this.quality = quality
+                    this.referer = referer
+                    this.audioTracks = audioFiles
+                    this.mimeType = mimeType
+                    this.posterUrl = posterUrl
+                    this.kid = clearKey.first
+                    this.key = clearKey.second
+                    this.kty = "oct"
+                } to null
+            )
+        } else if (!drmLicenseUrl.isNullOrBlank()) {
+            // Widevine/PlayReady streams need the license endpoint the source site used. The
+            // browser captures it from the page's own player request and caches it with the media.
+            callback(
+                newDrmExtractorLink(
+                    source = "Browser",
+                    name = name,
+                    url = playableUrl,
+                    type = type,
+                    uuid = WIDEVINE_DRM_UUID,
+                ) {
+                    this.headers = playableHeaders
+                    this.quality = quality
+                    this.referer = referer
+                    this.audioTracks = audioFiles
+                    this.mimeType = mimeType
+                    this.posterUrl = posterUrl
+                    this.licenseUrl = drmLicenseUrl
+                    this.keyRequestParameters = HashMap(drmLicenseHeaders)
+                } to null
+            )
+        } else {
+            callback(
+                newExtractorLink(
+                    source = "Browser",
+                    name = name,
+                    url = playableUrl,
+                    type = type,
+                ) {
+                    this.headers = playableHeaders
+                    this.quality = quality
+                    this.referer = referer
+                    this.audioTracks = audioFiles
+                    this.mimeType = mimeType
+                    this.posterUrl = posterUrl
+                } to null
+            )
+        }
+        return true
+    }
+
+    private fun hexToBase64Url(value: String): String {
+        require(value.length % 2 == 0 && value.isNotBlank())
+        val bytes = ByteArray(value.length / 2) { index ->
+            value.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+        return Base64.encodeToString(
+            bytes,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+    }
+}
 
 object OfflinePlaybackHelper {
     /**
@@ -23,13 +183,365 @@ object OfflinePlaybackHelper {
         .setPopUpTo(R.id.navigation_player, inclusive = true, saveState = false)
         .build()
 
-    fun playLink(activity: Activity, url: String) {
+    fun playLink(activity: Activity, url: String) = playLink(activity, url, null, null)
+
+    fun playLink(activity: Activity, url: String, referer: String?, name: String?) {
         activity.navigate(
             R.id.global_to_navigation_player, GeneratorPlayer.newInstance(
                 LinkGenerator(
                     listOf(
-                        BasicLink(url)
-                    ), id = url.hashCode()
+                        BasicLink(url, name)
+                    ),
+                    refererUrl = referer,
+                    id = url.hashCode()
+                ), 0
+            ),
+            replacePlayerNavOptions
+        )
+    }
+
+    @Serializable
+    private data class StandaloneMediaCache(
+        val url: String,
+        val name: String,
+        val mimeType: String,
+        val headers: Map<String, String>,
+        val quality: Int,
+        val drmKey: String? = null,
+        val drmLicenseUrl: String? = null,
+        val drmLicenseHeaders: Map<String, String> = emptyMap(),
+        /** Companion audio must be cached too, or Continue Watching reopens a silent video. */
+        val audioTracks: List<CompanionAudio> = emptyList(),
+        /** Page image used by the standalone Continue Watching card. */
+        val thumbnailUrl: String? = null,
+        /** Source page used to renew signed URLs when the token expires. */
+        val sourcePageUrl: String? = null,
+    )
+
+    private const val BROWSER_MEDIA_CACHE_PREFIX = "browser_standalone_media_"
+
+    /**
+     * Opens media found by the in-app browser in CloudStream's own player.
+     *
+     * Headers, cookies, Referer and User-Agent are passed through the existing MinimalLinkGenerator
+     * contract, so no separate ExoPlayer implementation is needed. The same details are cached so
+     * reopening the Continue Watching card keeps working.
+     */
+    fun playBrowserMedia(
+        activity: Activity,
+        media: DetectedMedia,
+        title: String,
+        audioTracks: List<CompanionAudio> = emptyList(),
+        thumbnailUrl: String? = null,
+    ): Boolean {
+        if (LinkBlocker.isBlocked(media.url)) return false
+        val headers = browserHeaders(media)
+        val quality = getQualityFromName(media.quality)
+        val name = title.trim().ifBlank { media.name ?: media.url }
+        val mimeType = MediaSniffer.mimeTypeFor(media.kind)
+        val companionAudio = audioTracks.asSequence()
+            .filter { it.url != media.url && it.url.isNotBlank() }
+            .filterNot { LinkBlocker.isBlocked(it.url) }
+            .distinctBy { it.url }
+            .take(4)
+            .toList()
+
+        setKey(
+            BROWSER_MEDIA_CACHE_PREFIX + media.url.hashCode(),
+            StandaloneMediaCache(
+                url = media.url,
+                name = name,
+                mimeType = mimeType,
+                headers = headers,
+                quality = quality,
+                drmKey = media.drmKey,
+                drmLicenseUrl = media.drmLicenseUrl,
+                drmLicenseHeaders = media.drmLicenseHeaders,
+                audioTracks = companionAudio,
+                thumbnailUrl = thumbnailUrl,
+                sourcePageUrl = media.pageUrl,
+            )
+        )
+
+        activity.navigate(
+            R.id.global_to_navigation_player, GeneratorPlayer.newInstance(
+                BrowserMediaLinkGenerator(
+                    url = media.url,
+                    name = name,
+                    kind = media.kind,
+                    mimeType = mimeType,
+                    headers = headers,
+                    quality = quality,
+                    drmKey = media.drmKey,
+                    drmLicenseUrl = media.drmLicenseUrl,
+                    drmLicenseHeaders = media.drmLicenseHeaders,
+                    audioTracks = companionAudio,
+                    posterUrl = thumbnailUrl,
+                    sourcePageUrl = media.pageUrl,
+                    id = media.url.hashCode(),
+                ), 0
+            ),
+            replacePlayerNavOptions
+        )
+        return true
+    }
+
+    private fun browserHeaders(media: DetectedMedia): Map<String, String> {
+        // Never replay a Range captured from the site's player: the player and downloader choose
+        // their own byte ranges, and bounded ranges are rejected by some signed workers.
+        val headers = media.headers.toMutableMap().also { result ->
+            result.keys.removeAll { name -> name.equals("Range", ignoreCase = true) }
+        }
+        if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+            headers["User-Agent"] = USER_AGENT
+        }
+        MediaSniffer.refererFor(media.url, media.pageUrl)?.takeIf { it.isNotBlank() }
+            ?.let { referer ->
+                if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                    headers["Referer"] = referer
+                }
+            }
+        // Signed googlevideo URLs are bound to the browser origin that requested them.
+        val host = runCatching { Uri.parse(media.url).host }.getOrNull().orEmpty()
+        if (host.endsWith("googlevideo.com", ignoreCase = true)) {
+            headers.putIfAbsent("Origin", "https://www.youtube.com")
+            if (!headers.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                headers["Referer"] = "https://www.youtube.com/"
+            }
+            headers["User-Agent"] = USER_AGENT
+        }
+        return headers
+    }
+
+    /**
+     * Renews a `?md5=...&expires=...` signed media URL from the page that discovered it.
+     *
+     * nginx secure-link URLs are short lived. Provider generators re-run their extractor on
+     * HTTP 403; browser links have no extractor, so the source page is the only place with a
+     * fresh token. Hosts may change between tokens (gosexpod serves e2c/e7c/ef2c), so the URL
+     * is matched by path instead of host.
+     */
+    suspend fun refreshSignedMedia(
+        currentUrl: String,
+        sourcePageUrl: String?,
+        currentHeaders: Map<String, String>,
+    ): Pair<String, Map<String, String>>? {
+        val page = sourcePageUrl?.takeIf(MediaSniffer::isHttpUrl) ?: return null
+        if (page.equals(currentUrl, ignoreCase = true)) return null
+        val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
+        val currentMd5 = current.getQueryParameter("md5") ?: return null
+        val currentExpires = current.getQueryParameter("expires")?.toLongOrNull() ?: return null
+        val currentPath = current.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty()
+        if (currentPath.isBlank() || currentPath == "/") return null
+
+        val pageHeaders = buildMap {
+            put(
+                "User-Agent",
+                currentHeaders.entries.firstOrNull {
+                    it.key.equals("User-Agent", ignoreCase = true)
+                }?.value?.takeIf { it.isNotBlank() } ?: USER_AGENT
+            )
+            put("Referer", page)
+            runCatching { CookieManager.getInstance().getCookie(page) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { put("Cookie", it) }
+        }
+        val html = runCatching { app.get(page, headers = pageHeaders).text }.getOrNull()
+            ?: return null
+        // Inline player configs and HTML attributes both embed these URLs. Decode the common
+        // escaping forms before matching so a fresh token is not missed.
+        val decoded = html.replace("\\/", "/")
+            .replace("&amp;", "&")
+            .replace("&#38;", "&")
+            .replace("&#x26;", "&", ignoreCase = true)
+
+        val fresh = Regex("""(?:https?:)?//[^\s"'<>\\]+""")
+            .findAll(decoded)
+            .mapNotNull { match ->
+                val raw = match.value.trimEnd(')', ']', '}', ',', ';')
+                val absolute = when {
+                    raw.startsWith("http://", ignoreCase = true) ||
+                            raw.startsWith("https://", ignoreCase = true) -> raw
+                    raw.startsWith("//") -> "https:$raw"
+                    else -> return@mapNotNull null
+                }
+                val uri = runCatching { Uri.parse(absolute) }.getOrNull() ?: return@mapNotNull null
+                if (uri.scheme?.equals("http", ignoreCase = true) != true &&
+                    uri.scheme?.equals("https", ignoreCase = true) != true
+                ) return@mapNotNull null
+                if (uri.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty() != currentPath) {
+                    return@mapNotNull null
+                }
+                val md5 = uri.getQueryParameter("md5") ?: return@mapNotNull null
+                val expires = uri.getQueryParameter("expires")?.toLongOrNull()
+                    ?: return@mapNotNull null
+                if (expires <= currentExpires && md5.equals(currentMd5, ignoreCase = true)) {
+                    return@mapNotNull null
+                }
+                Triple(expires, absolute, md5)
+            }
+            .maxByOrNull { it.first } ?: return null
+
+        val freshUrl = fresh.second
+        if (freshUrl == currentUrl) return null
+        val freshHeaders = currentHeaders.toMutableMap().apply {
+            put("Referer", page)
+            if (none { it.key.equals("User-Agent", ignoreCase = true) }) {
+                put("User-Agent", pageHeaders.getValue("User-Agent"))
+            }
+        }
+        // Continue Watching still points at the old URL. Cache the renewed details under both
+        // keys so replaying that card does not send the expired token back to the player.
+        val oldCacheKey = BROWSER_MEDIA_CACHE_PREFIX + currentUrl.hashCode()
+        getKey<StandaloneMediaCache>(oldCacheKey)?.let { cached ->
+            val updated = cached.copy(url = freshUrl, headers = freshHeaders)
+            setKey(oldCacheKey, updated)
+            setKey(BROWSER_MEDIA_CACHE_PREFIX + freshUrl.hashCode(), updated)
+        }
+        return freshUrl to freshHeaders
+    }
+
+    /**
+     * Gofile download URLs redirect to the share page unless the request carries the site's
+     * guest account token. Without this, ExoPlayer receives HTML and reports 3003. Resolve the
+     * file through the same public API the website uses, then hand the real link to the player.
+     * Non-Gofile links are returned untouched.
+     */
+    suspend fun resolveGofileMedia(media: DetectedMedia): DetectedMedia {
+        val id = gofileContentId(media.url) ?: return media
+        val token = gofileAccountToken() ?: return media
+        val wt = gofileWebsiteToken(token) ?: return media
+
+        val response = runCatching {
+            app.get(
+                "https://api.gofile.io/contents/$id?page=1&pageSize=1000&sortField=name&sortDirection=1",
+                headers = mapOf(
+                    "Authorization" to "Bearer $token",
+                    "X-Website-Token" to wt,
+                    "X-BL" to "en-US",
+                ),
+            )
+        }.getOrNull() ?: return media
+        val root = runCatching { JSONObject(response.text) }.getOrNull() ?: return media
+        if (root.optString("status") != "ok") return media
+        val children = root.optJSONObject("data")?.optJSONObject("children") ?: return media
+
+        val wantedName = runCatching {
+            URLDecoder.decode(media.url.substringAfterLast('/'), "UTF-8")
+        }.getOrDefault(media.name.orEmpty())
+        val files = children.keys().asSequence()
+            .mapNotNull { key -> children.optJSONObject(key) }
+            .filter { it.optString("type") == "file" && it.optString("link").isNotBlank() }
+            .toList()
+        val file = files.firstOrNull {
+            normalizeGofileName(it.optString("name")) == normalizeGofileName(wantedName)
+        } ?: files.firstOrNull { looksLikeVideoFile(it.optString("name")) } ?: return media
+
+        val resolvedUrl = file.optString("link")
+        val resolvedName = file.optString("name").ifBlank { wantedName }
+        val headers = media.headers.toMutableMap().apply {
+            put("Cookie", "accountToken=$token")
+            putIfAbsent("Referer", "https://gofile.io/")
+            put("User-Agent", USER_AGENT)
+        }
+        val pageUrl = "https://gofile.io/d/$id"
+        val resolvedKind = MediaSniffer.detect(resolvedUrl, pageUrl = pageUrl)?.kind ?: media.kind
+        return media.copy(
+            url = resolvedUrl,
+            name = resolvedName.ifBlank { media.name },
+            kind = resolvedKind,
+            headers = headers,
+            pageUrl = pageUrl,
+        )
+    }
+
+    private fun gofileContentId(url: String): String? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
+        if (host != "gofile.io" && host != "www.gofile.io" && !host.endsWith(".gofile.io")) {
+            return null
+        }
+        Regex("/(?:d|download/web)/([\\w-]+)").find(uri.path.orEmpty())
+            ?.groupValues?.getOrNull(1)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        return uri.getQueryParameter("c")?.takeIf { it.matches(Regex("[\\w-]+")) }
+    }
+
+    private suspend fun gofileAccountToken(): String? {
+        val fromCookie = runCatching {
+            CookieManager.getInstance().getCookie("https://gofile.io/")
+        }.getOrNull()
+            ?.split(';')
+            ?.map { it.trim() }
+            ?.firstOrNull { it.startsWith("accountToken=", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.takeIf { it.isNotBlank() }
+        if (fromCookie != null) return fromCookie
+
+        val body = runCatching { app.post("https://api.gofile.io/accounts").text }.getOrNull()
+            ?: return null
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        if (root.optString("status") != "ok") return null
+        return root.optJSONObject("data")?.optString("token")?.takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun gofileWebsiteToken(token: String): String? {
+        val script = runCatching { app.get("https://gofile.io/js/wt.obf.js").text }.getOrNull()
+            ?: return null
+        // The obfuscated helper uses Date.now(), which the lightweight JS evaluator does not
+        // provide. Feed it the device's real time so the signed token stays within the server's
+        // time window instead of relying on a fake constant.
+        val js = """
+            var navigator = { userAgent: "Mozilla/5.0", language: "en-US" };
+            var document = {};
+            var Date = { now: function () { return ${System.currentTimeMillis()}; } };
+            ${script}
+            var __csGofileWt = generateWT('$token');
+        """.trimIndent()
+        return runCatching {
+            evalJs(js, "__csGofileWt")?.toString()?.takeIf { it.length in 16..256 }
+        }.getOrNull()
+    }
+
+    private fun normalizeGofileName(name: String): String =
+        name.replace('_', ' ').replace(Regex("\\s+"), " ").trim().lowercase(Locale.ROOT)
+
+    private fun looksLikeVideoFile(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext in setOf(
+            "mp4", "m4v", "mkv", "webm", "mov", "avi", "ts", "m2ts", "mts", "mpeg", "mpg", "3gp"
+        )
+    }
+
+    private fun playCachedMedia(activity: Activity, cached: StandaloneMediaCache) {
+        val kind = when {
+            cached.mimeType.contains("mpegurl", ignoreCase = true) -> MediaKind.HLS
+            cached.mimeType.contains("dash", ignoreCase = true) -> MediaKind.DASH
+            cached.mimeType.contains("matroska", ignoreCase = true) ||
+                    cached.mimeType.contains("mkv", ignoreCase = true) -> MediaKind.MKV
+            cached.mimeType.contains("mp2t", ignoreCase = true) ||
+                    cached.mimeType.contains("mpegts", ignoreCase = true) -> MediaKind.MPEGTS
+            cached.mimeType.contains("webm", ignoreCase = true) -> MediaKind.WEBM
+            else -> MediaKind.MP4
+        }
+        activity.navigate(
+            R.id.global_to_navigation_player, GeneratorPlayer.newInstance(
+                BrowserMediaLinkGenerator(
+                    url = cached.url,
+                    name = cached.name,
+                    kind = kind,
+                    mimeType = cached.mimeType,
+                    headers = cached.headers,
+                    quality = cached.quality,
+                    drmKey = cached.drmKey,
+                    drmLicenseUrl = cached.drmLicenseUrl,
+                    drmLicenseHeaders = cached.drmLicenseHeaders,
+                    audioTracks = cached.audioTracks,
+                    posterUrl = cached.thumbnailUrl,
+                    sourcePageUrl = cached.sourcePageUrl,
+                    id = cached.url.hashCode(),
                 ), 0
             ),
             replacePlayerNavOptions
@@ -113,9 +625,16 @@ object OfflinePlaybackHelper {
         if (location.isBlank()) return false
         if (location.startsWith("content://") || location.startsWith("file://")) {
             playUri(activity, location.toUri())
-        } else {
-            playLink(activity, location)
+            return true
         }
+
+        val cached = getKey<StandaloneMediaCache>(BROWSER_MEDIA_CACHE_PREFIX + location.hashCode())
+        if (cached != null && !LinkBlocker.isBlocked(cached.url)) {
+            playCachedMedia(activity, cached)
+            return true
+        }
+        if (LinkBlocker.isBlocked(location)) return false
+        playLink(activity, location)
         return true
     }
 }
