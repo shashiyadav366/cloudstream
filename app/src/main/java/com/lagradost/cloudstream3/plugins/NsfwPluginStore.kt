@@ -142,15 +142,16 @@ object NsfwPluginStore {
         api: MainAPI,
         installedOverrides: Map<String, Boolean> = getInstalledOverrides(),
     ): List<TvType> {
-        val manual = api.sourcePlugin?.let { installedOverrides[it] } ?: return api.supportedTypes
+        val types = api.supportedTypes.toList()
+        val manual = api.sourcePlugin?.let { installedOverrides[it] } ?: return types
         return if (manual) {
-            if (api.supportedTypes.contains(TvType.NSFW)) {
-                api.supportedTypes
+            if (types.contains(TvType.NSFW)) {
+                types
             } else {
-                api.supportedTypes + TvType.NSFW
+                types + TvType.NSFW
             }
         } else {
-            api.supportedTypes.filterNot { it == TvType.NSFW }
+            types.filterNot { it == TvType.NSFW }
         }
     }
 }
