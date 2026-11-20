@@ -9,7 +9,7 @@ import android.webkit.WebViewClient
 import androidx.fragment.app.FragmentActivity
 import androidx.navigation.fragment.findNavController
 import com.lagradost.cloudstream3.MainActivity
-import com.lagradost.cloudstream3.USER_AGENT
+import com.lagradost.cloudstream3.network.DeviceIdentity
 import com.lagradost.cloudstream3.databinding.FragmentWebviewBinding
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadRepository
@@ -46,7 +46,7 @@ class WebviewFragment : BaseFragment<FragmentWebviewBinding>(
 
             addJavascriptInterface(RepoApi(activity), "RepoApi")
             settings.javaScriptEnabled = true
-            settings.userAgentString = USER_AGENT
+            settings.userAgentString = DeviceIdentity.userAgent
             settings.domStorageEnabled = true
 
             loadUrl(url)

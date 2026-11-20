@@ -706,6 +706,8 @@ object BrowserScreen : Screen {
         }
 
         LaunchedEffect(Unit) {
+            // Re-apply identity on (re)entry: the setting may have changed while we were away.
+            manager.applySettings()
             if (BrowserSettings.useFilterLists && BrowserFilterLists.rules().isEmpty) {
                 BrowserFilterLists.refresh()
                 manager.applySettings()

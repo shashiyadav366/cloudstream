@@ -22,6 +22,7 @@ import com.lagradost.api.setContext
 import com.lagradost.cloudstream3.BuildConfig
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeAsync
+import com.lagradost.cloudstream3.network.PhoneIdentitySettings
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
 import com.lagradost.cloudstream3.ui.home.LIVE_CRICKET_EVENTS_PREF_KEY
@@ -110,6 +111,9 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        // Publish the persisted device identity before any client, WebView or extension can
+        // read it. The shared networking interceptors read this snapshot on every request.
+        PhoneIdentitySettings.apply(this)
         // If we want to initialize Coil as early as possible, maybe when
         // loading an image or GIF in a splash screen activity.
         // buildImageLoader(applicationContext)

@@ -37,6 +37,7 @@ import com.lagradost.cloudstream3.UnsafeSSL
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.insecureApp
 import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.network.PhoneIdentitySettings
 import com.lagradost.cloudstream3.network.initClient
 import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen.launchSafe
 import com.lagradost.cloudstream3.ui.settings.SettingsProvidersScreen.toStringRes
@@ -295,6 +296,25 @@ object SettingsGeneralScreen : SearchableSettings {
                         },
                         icon = painterResource(R.drawable.ic_baseline_block_24),
                         onClick = { isBlockedLinksShown = true }
+                    ),
+                )
+            ),
+
+            Preference.PreferenceGroup(
+                title = stringResource(R.string.device_identity_category),
+                preferenceItems = persistentListOf(
+                    Preference.PreferenceItem.SwitchPreference(
+                        title = stringResource(R.string.force_phone_identity),
+                        subtitle = stringResource(R.string.force_phone_identity_summary),
+                        icon = painterResource(R.drawable.ic_outline_settings_24),
+                        preference = settings.general.forcePhoneIdentity,
+                        onValueChanged = { enabled ->
+                            // The store is written *after* this callback, so publish the new
+                            // value explicitly. Interceptors and WebViews read DeviceIdentity
+                            // at request time; no HTTP client has to be rebuilt here.
+                            PhoneIdentitySettings.apply(context, enabled)
+                            true
+                        },
                     ),
                 )
             ),

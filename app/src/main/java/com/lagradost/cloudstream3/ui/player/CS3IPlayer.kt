@@ -85,11 +85,11 @@ import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.MainActivity.Companion.deleteFileOnExit
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.debugAssert
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
+import com.lagradost.cloudstream3.network.DeviceIdentity
 import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.fixSubtitleAlignment
 import com.lagradost.cloudstream3.ui.player.live.LiveHelper
 import com.lagradost.cloudstream3.ui.player.live.PREFERRED_LIVE_OFFSET
@@ -881,7 +881,7 @@ class CS3IPlayer : IPlayer {
                     .addInterceptor(interceptor)
                     .build()
             }
-            val source = OkHttpDataSource.Factory(client).setUserAgent(USER_AGENT)
+            val source = OkHttpDataSource.Factory(client).setUserAgent(DeviceIdentity.userAgent)
 
             if (!headers.isNullOrEmpty()) {
                 source.setDefaultRequestProperties(headers)
@@ -941,7 +941,9 @@ class CS3IPlayer : IPlayer {
             interceptor: Interceptor?,
         ): DataSource.Factory {
             val requestContext = StreamRequestContext.from(link)
-            val userAgent = requestContext.userAgent ?: USER_AGENT
+            // Provider-supplied UA always wins. Otherwise use the configured identity; Cronet
+            // requests bypass OkHttp interceptors, so this also covers that data source.
+            val userAgent = requestContext.userAgent ?: DeviceIdentity.userAgent
 
             val source: HttpDataSource.Factory = if (interceptor == null) {
                 if (engine == null) {
@@ -971,8 +973,17 @@ class CS3IPlayer : IPlayer {
 
             // Provider-supplied defaults for plain loads (e.g. subtitles go through
             // createOnlineSource, this factory is only used for the media stream).
-            // Adds the headers from the provider, e.g Authorization.
-            source.setDefaultRequestProperties(requestContext.headers)
+            // Adds the headers from the provider, e.g Authorization. Never overwrite them.
+            val defaultProperties = requestContext.headers.toMutableMap()
+            if (DeviceIdentity.forcePhoneIdentity) {
+                if (defaultProperties.keys.none { it.equals("Sec-CH-UA-Mobile", ignoreCase = true) }) {
+                    defaultProperties["Sec-CH-UA-Mobile"] = DeviceIdentity.SEC_CH_UA_MOBILE
+                }
+                if (defaultProperties.keys.none { it.equals("Sec-CH-UA-Platform", ignoreCase = true) }) {
+                    defaultProperties["Sec-CH-UA-Platform"] = DeviceIdentity.SEC_CH_UA_PLATFORM
+                }
+            }
+            source.setDefaultRequestProperties(defaultProperties)
 
             // Stream-scoped request context: applied to every request the Media3 HLS
             // lifecycle makes (playlists, refreshes, segments, keys) so provider headers
@@ -990,7 +1001,7 @@ class CS3IPlayer : IPlayer {
         private fun Context.createOfflineSource(): DataSource.Factory {
             return DefaultDataSource.Factory(
                 this,
-                DefaultHttpDataSource.Factory().setUserAgent(USER_AGENT)
+                DefaultHttpDataSource.Factory().setUserAgent(DeviceIdentity.userAgent)
             )
         }
 
