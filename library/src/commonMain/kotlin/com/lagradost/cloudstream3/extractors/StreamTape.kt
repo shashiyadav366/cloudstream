@@ -15,6 +15,10 @@ class StreamTapeNet : StreamTape() {
     override var mainUrl = "https://streamtape.net"
 }
 
+class StreamTapeTo : StreamTape() {
+    override var mainUrl = "https://streamtape.to"
+}
+
 class StreamTapeXyz : StreamTape() {
     override var mainUrl = "https://streamtape.xyz"
 }

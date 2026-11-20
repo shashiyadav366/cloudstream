@@ -1,12 +1,14 @@
 package com.lagradost.cloudstream3.ui.browser
 
 import android.content.Context
+import android.graphics.Color
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
@@ -64,6 +66,7 @@ class BrowserTabManager(context: Context) {
     private val views = mutableMapOf<Long, BrowserWebView>()
     private var nextId = System.currentTimeMillis()
     private var container: FrameLayout? = null
+    private var refreshLayout: SwipeRefreshLayout? = null
     private var lastSponsorVideoId: String? = null
 
     val tabs = mutableStateListOf<BrowserTabState>()
@@ -99,12 +102,38 @@ class BrowserTabManager(context: Context) {
 
     /** Creates (or replaces) the native container used by Compose. */
     fun createContainer(context: Context): FrameLayout {
+        // Pull down from the top of a page to reload it on every screen size, tablets included.
+        // The WebView keeps its opaque background and scroll-settle redraw so the wrapper does
+        // not leave unpainted tiles after scrolling back up.
+        val swipe = SwipeRefreshLayout(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setColorSchemeColors(Color.WHITE)
+            setProgressBackgroundColorSchemeColor(Color.parseColor("#2B2B2B"))
+            setOnRefreshListener {
+                if (activeTab?.url.isNullOrBlank()) {
+                    isRefreshing = false
+                    return@setOnRefreshListener
+                }
+                reload()
+            }
+        }
         val frame = FrameLayout(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            addView(
+                swipe,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            )
         }
+        refreshLayout = swipe
         container = frame
         attachActiveView()
         return frame
@@ -133,6 +162,31 @@ class BrowserTabManager(context: Context) {
         return true
     }
 
+    /**
+     * History and bookmarks are saved web pages. Opening them must always render the page, never
+     * take the direct/hosted-media shortcut used by the address bar for pasted video links.
+     */
+    fun loadWebPage(input: String): Boolean {
+        val url = BrowserUrls.cleanNavigationUrl(BrowserUrls.normalizeInput(input)) ?: return false
+        if (LinkBlocker.isBlocked(url)) {
+            lastError = "Link blocked"
+            return false
+        }
+
+        val tab = activeTab ?: return false
+        prepareTab(tab, url)
+        viewFor(tab).loadPage(url)
+        saveTabs()
+        return true
+    }
+
+    /**
+     * Browser cookies and User-Agent for a URL the user pasted into the address bar. Signed CDNs
+     * reject the same link when it is probed without the session the WebView already has.
+     */
+    fun headersFor(url: String): Map<String, String> =
+        views[activeTab?.id]?.headersForUrl(url) ?: mapOf("User-Agent" to USER_AGENT)
+
     private fun prepareTab(tab: BrowserTabState, url: String) {
         tab.addressText = url
         tab.url = url
@@ -153,8 +207,15 @@ class BrowserTabManager(context: Context) {
      * starts the site's own player. Keep them as a detected item so the user still presses Play.
      */
     private fun prepareDirectMedia(tab: BrowserTabState, url: String): Boolean {
-        MediaSniffer.detect(url, pageUrl = url)?.let { media ->
+        val headers = viewFor(tab).headersForUrl(url)
+        MediaSniffer.detect(url, pageUrl = url, headers = headers)?.let { media ->
             applyDirectMedia(tab, url, media)
+            return true
+        }
+        if (MediaSniffer.isIndividualTsSegment(url)) {
+            tab.isDirectMedia = true
+            viewFor(tab).showDirectMediaPlaceholder()
+            lastError = appContext.getString(R.string.browser_media_segment_unsupported)
             return true
         }
         if (MediaSniffer.isInitSegment(url)) {
@@ -190,12 +251,13 @@ class BrowserTabManager(context: Context) {
      */
     private fun probeDirectMediaHost(tab: BrowserTabState, url: String): Boolean {
         if (!MediaSniffer.isDirectMediaDownloadHost(url)) return false
+        val headers = viewFor(tab).headersForUrl(url)
         scope.launch {
             val response = withContext(Dispatchers.IO) {
                 runCatching {
                     app.head(
                         url,
-                        headers = mapOf("User-Agent" to USER_AGENT),
+                        headers = headers,
                         timeout = 5L,
                     )
                 }.getOrNull()
@@ -209,7 +271,7 @@ class BrowserTabManager(context: Context) {
                 contentType = headerValue("Content-Type"),
                 contentDisposition = headerValue("Content-Disposition"),
                 pageUrl = url,
-                headers = mapOf("User-Agent" to USER_AGENT),
+                headers = headers,
             )
             if (media == null) {
                 viewFor(tab).loadPage(url)
@@ -230,6 +292,7 @@ class BrowserTabManager(context: Context) {
         )
         tabs.add(tab)
         activeIndex = tabs.lastIndex
+        refreshLayout?.isRefreshing = false
         if (clean != null) {
             prepareTab(tab, clean)
             if (!prepareDirectMedia(tab, clean) && !probeDirectMediaHost(tab, clean)) {
@@ -256,6 +319,7 @@ class BrowserTabManager(context: Context) {
             safeIndex < tabs.size -> safeIndex
             else -> tabs.lastIndex
         }.coerceIn(0, tabs.lastIndex)
+        refreshLayout?.isRefreshing = false
         attachActiveView()
         saveTabs()
     }
@@ -264,6 +328,7 @@ class BrowserTabManager(context: Context) {
         if (index !in tabs.indices || index == activeIndex) return
         views[activeTab?.id]?.pauseBrowser()
         activeIndex = index
+        refreshLayout?.isRefreshing = false
         attachActiveView()
         views[activeTab?.id]?.resumeBrowser()
         saveTabs()
@@ -273,8 +338,39 @@ class BrowserTabManager(context: Context) {
     /** Final back/swipe-back target: always the browser's own start page. */
     fun goHome() = activeTab?.let { viewFor(it).goHome() }
     fun goForward() = activeTab?.let { viewFor(it).goForward() }
-    fun reload() = activeTab?.let { viewFor(it).reload() }
-    fun stopLoading() = activeTab?.let { viewFor(it).stopLoading() }
+
+    /** Gives the rendered page keyboard focus so d-pad navigation can reach its links. */
+    fun requestPageFocus() {
+        val view = views[activeTab?.id] ?: return
+        view.post {
+            view.isFocusable = true
+            view.isFocusableInTouchMode = true
+            view.requestFocus()
+        }
+    }
+
+    /** TV page scrolling. Direction is -1 for up and 1 for down. */
+    fun scrollPage(direction: Int) {
+        val view = views[activeTab?.id] ?: return
+        view.post {
+            val step = (view.measuredHeight * 0.8f).toInt().coerceAtLeast(240)
+            view.scrollBy(0, step * direction)
+        }
+    }
+
+    fun reload() = activeTab?.let { tab ->
+        refreshLayout?.isRefreshing = true
+        viewFor(tab).reload()
+        // A page can finish without firing WebView callbacks (blank/home state). Never leave
+        // the swipe indicator spinning forever in that case.
+        refreshLayout?.postDelayed({
+            if (!tab.isLoading) refreshLayout?.isRefreshing = false
+        }, 800L)
+    }
+    fun stopLoading() = activeTab?.let { tab ->
+        viewFor(tab).stopLoading()
+        refreshLayout?.isRefreshing = false
+    }
     fun rescan() = activeTab?.let { viewFor(it).rescanPage() }
     fun exitFullscreen() = activeTab?.let { viewFor(it).exitFullscreen() }
 
@@ -297,6 +393,18 @@ class BrowserTabManager(context: Context) {
         val allowed = BrowserSettings.toggleSiteAllowed(url)
         applySettings()
         return allowed
+    }
+
+    /** Clears an anti-adblock wall's saved state and reloads, even when AdBlock is off. */
+    fun toggleAntiAdblockBypass(): Boolean {
+        val tab = activeTab ?: return false
+        val url = tab.url
+        if (url.isBlank()) return false
+        val enabled = BrowserSettings.toggleAntiAdblockBypass(url)
+        viewFor(tab).clearSiteData(url)
+        applySettings()
+        reload()
+        return enabled
     }
 
     fun injectSponsorSegments(videoId: String, script: String) {
@@ -334,6 +442,7 @@ class BrowserTabManager(context: Context) {
     fun destroy() {
         scope.cancel()
         container = null
+        refreshLayout = null
         views.values.forEach { view ->
             (view.parent as? ViewGroup)?.removeView(view)
             view.destroyBrowser()
@@ -359,13 +468,14 @@ class BrowserTabManager(context: Context) {
         val frame = container ?: return
         val tab = activeTab ?: return
         val view = viewFor(tab)
+        val host: ViewGroup = refreshLayout ?: frame
 
         views.forEach { (id, other) ->
-            if (id != tab.id && other.parent === frame) frame.removeView(other)
+            if (id != tab.id && other.parent === host) host.removeView(other)
         }
-        if (view.parent !== frame) {
+        if (view.parent !== host) {
             (view.parent as? ViewGroup)?.removeView(view)
-            frame.addView(
+            host.addView(
                 view,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -451,10 +561,12 @@ class BrowserTabManager(context: Context) {
             }
             addHistory(tab, url, title.ifBlank { tab.title })
             saveTabs()
+            if (activeTab?.id == tab.id) refreshLayout?.isRefreshing = false
         }
 
         override fun onHome() {
             resetTabToHome(tab)
+            if (activeTab?.id == tab.id) refreshLayout?.isRefreshing = false
         }
 
         override fun onUrlChanged(url: String) {
@@ -576,6 +688,7 @@ class BrowserTabManager(context: Context) {
 
         override fun onError(message: String) {
             if (message.isNotBlank()) lastError = message
+            if (activeTab?.id == tab.id) refreshLayout?.isRefreshing = false
         }
 
         override fun onFullscreenChanged(isFullscreen: Boolean) {

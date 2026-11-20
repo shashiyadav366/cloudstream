@@ -133,6 +133,7 @@ object MediaSniffer {
         // look extensionless, so the browser would never offer it to CloudStream's player.
         val extension = path.trimEnd('/').substringAfterLast('/', "").substringAfterLast('.', "")
         if (extension in ignoredExtensions) return null
+        if (isIndividualTsSegment(url)) return null
 
         // An init segment only contains the MP4 `moov` box. ExoPlayer cannot render it without
         // the matching media segments, so offering it as a video produces a black screen.
@@ -159,7 +160,9 @@ object MediaSniffer {
 
             extension == "m3u8" || extension == "m3u" || path.contains(".m3u8") ||
                     query.contains("m3u8") || query.contains("format=m3u8") ||
-                    path.contains("/hls/") -> MediaKind.HLS
+                    // A raw TS file can live under /hls/. The extension is stronger evidence than
+                    // the directory name; treating it as a playlist caused intermittent 3002.
+                    (path.contains("/hls/") && !isTsMediaUrl(url)) -> MediaKind.HLS
 
             extension == "mpd" || path.contains(".mpd") ||
                     query.contains("format=dash") || path.contains("/dash/") -> MediaKind.DASH
@@ -237,6 +240,102 @@ object MediaSniffer {
     fun isHttpUrl(url: String): Boolean =
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
 
+    private val tsExtensions = setOf("ts", "m2ts", "mts", "mpegts")
+
+    /** True for URLs whose final path component is a raw MPEG-TS file. */
+    fun isTsMediaUrl(url: String): Boolean {
+        val path = runCatching { Uri.parse(url).path }.getOrNull()
+            ?.lowercase(Locale.ROOT).orEmpty()
+        val name = path.trimEnd('/').substringAfterLast('/', "")
+        return name.substringAfterLast('.', "") in tsExtensions
+    }
+
+    /**
+     * HLS playlists split a stream into numbered TS pieces. A bare piece is not a complete video:
+     * it either fails with error 3002 or plays only a few seconds. Hotstar pieces carry CMCD data
+     * such as `d=4000` and `nor="segment-9.ts"`, so they are rejected before the player sees them.
+     */
+    fun isIndividualTsSegment(url: String): Boolean {
+        if (!isTsMediaUrl(url)) return false
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
+        val name = path.trimEnd('/').substringAfterLast('/', "").substringBeforeLast('.')
+        val decodedQuery = runCatching { URLDecoder.decode(uri.query.orEmpty(), "UTF-8") }
+            .getOrDefault(uri.query.orEmpty())
+            .lowercase(Locale.ROOT)
+        val cmcdDuration = Regex("(?:^|,)d\\s*=\\s*\"?(\\d{1,6})\"?")
+            .find(decodedQuery)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val cmcdNextSegment = Regex("(?:^|,)nor\\s*=").containsMatchIn(decodedQuery)
+        val cmcdSegment = decodedQuery.contains("cmcd=") &&
+                (cmcdNextSegment || (cmcdDuration != null && cmcdDuration <= 10_000))
+        val numberedName = Regex(
+            "(^|[-_.])(segments?|segs?|chunks?|parts?|pieces?|slices?)?[-_.]?\\d+([-_.]\\d+)*\\z"
+        ).matches(name)
+        val numberedDirectory = Regex(
+            "(?:^|/)(media|segments?|segs?|chunks?|parts?|pieces?|slices?)[-_]?\\d+(?:/|\\z)"
+        ).containsMatchIn(path)
+        return cmcdSegment || numberedName || numberedDirectory
+    }
+
+    /** Hotstar's signed CDN requests expect the site's own Origin and Referer. */
+    fun isHotstarUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host }.getOrNull()
+            ?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        return host == "hotstar.com" || host.endsWith(".hotstar.com")
+    }
+
+    /**
+     * True for live/DVR HLS streams, whose duration is only the rolling window. Their playhead
+     * always sits near 100%, so they must never be treated as "finished" and removed from
+     * Recently played. A `/live/` path (Hotstar, most broadcasters) or an explicit LIVE media
+     * playlist type are strong signals; a VOD marker wins over both.
+     */
+    fun isLiveHls(url: String, playlistHead: String = ""): Boolean {
+        val path = runCatching { Uri.parse(url).path }.getOrNull().orEmpty()
+        if (path.contains("/live/", ignoreCase = true)) return true
+        if (playlistHead.contains("#EXT-X-PLAYLIST-TYPE:LIVE", ignoreCase = true)) return true
+        if (playlistHead.contains("#EXT-X-PLAYLIST-TYPE:VOD", ignoreCase = true)) return false
+        return false
+    }
+
+    /** AIV/Akamai DASH CDNs use short-lived `hdntl`/`hdnts` session cookies or headers. */
+    fun isAivCdnUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
+        val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
+        return host == "aiv-cdn.net" || host.endsWith(".aiv-cdn.net") ||
+                (host.endsWith(".akamaihd.net") &&
+                        (path.contains("/dash/") || path.endsWith(".mpd")))
+    }
+
+    /**
+     * Some CENC DASH manifests carry the Widevine license endpoint inline. Capturing it here lets
+     * a pasted `.mpd` play with the same license the site would have used; a DRM-protected stream
+     * still needs a valid license from the provider.
+     */
+    fun licenseUrlFromDash(manifest: String, manifestUrl: String): String? {
+        if (!looksLikeDash(manifest)) return null
+        val decoded = manifest.replace("&quot;", "\"").replace("&amp;", "&")
+        val patterns = listOf(
+            Regex("""dashif:laurl\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<[^>]*laurl[^>]*>\s*([^<\s]+)\s*</[^>]+>""", RegexOption.IGNORE_CASE),
+            Regex("""<[^>]*licenseurl[^>]*>\s*([^<\s]+)\s*</[^>]+>""", RegexOption.IGNORE_CASE),
+            Regex("""["']license[_-]?url["']\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+        )
+        var raw: String? = null
+        for (pattern in patterns) {
+            raw = pattern.find(decoded)?.groupValues?.getOrNull(1)
+            if (!raw.isNullOrBlank()) break
+        }
+        val value = raw?.takeIf { it.isNotBlank() } ?: return null
+        val resolved = runCatching {
+            val base = URI(manifestUrl)
+            val candidate = URI(value)
+            if (candidate.isAbsolute) candidate.toString() else base.resolve(candidate).toString()
+        }.getOrNull() ?: value
+        return resolved.takeIf(::isHttpUrl)
+    }
+
     /**
      * Opaque CDN download URLs have no usable file extension. These hosts are known to serve
      * direct media files, so their metadata is probed with HEAD before loading the WebView.
@@ -258,6 +357,14 @@ object MediaSniffer {
         val host = runCatching { Uri.parse(url).host }.getOrNull()
             ?.lowercase(Locale.ROOT).orEmpty()
         if (host.contains("furiosamedia")) return "https://playdrive.vip/"
+        if (isHotstarUrl(url)) {
+            val sourceHost = runCatching { Uri.parse(pageUrl.orEmpty()).host }.getOrNull()
+                ?.lowercase(Locale.ROOT).orEmpty()
+            // Only use the current tab when it is actually a Hotstar page. A browser start page
+            // or another site is not a valid Referer for CloudFront's signed requests.
+            return pageUrl?.takeIf { isHttpUrl(it) && isHotstarUrl(it) && sourceHost.isNotBlank() }
+                ?: "https://www.hotstar.com/"
+        }
         return pageUrl?.takeIf(::isHttpUrl)
     }
 
@@ -370,7 +477,10 @@ object MediaSniffer {
     fun isInitSegment(url: String): Boolean {
         val name = runCatching { Uri.parse(url).lastPathSegment }.getOrNull()
             ?.substringBefore('?')?.lowercase(Locale.ROOT).orEmpty()
-        return initSegmentName.matches(name)
+        // Real files use names such as `video_4_0_init.mp4`; the init marker is a suffix, not the
+        // start of the name. matches() only accepted names beginning with `init`, letting these
+        // fragmented-MP4 headers reach the player as complete videos (error 3002).
+        return initSegmentName.containsMatchIn(name)
     }
 
     private val initSegmentName = Regex(
@@ -461,6 +571,8 @@ object MediaSniffer {
         val playable = sort(media).filterNot { candidate ->
             candidate.kind == MediaKind.AUDIO ||
                     isProbablyAudioOnly(candidate) ||
+                    isIndividualTsSegment(candidate.url) ||
+                    isInitSegment(candidate.url) ||
                     candidate.isFallback ||
                     isLikelyAd(candidate, pageUrl)
         }
@@ -469,6 +581,8 @@ object MediaSniffer {
         val visible = playable.ifEmpty {
             sort(media).filterNot { candidate ->
                 candidate.kind == MediaKind.AUDIO ||
+                        isIndividualTsSegment(candidate.url) ||
+                        isInitSegment(candidate.url) ||
                         candidate.isFallback ||
                         isLikelyAd(candidate, pageUrl)
             }

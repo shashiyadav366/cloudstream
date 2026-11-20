@@ -4703,6 +4703,12 @@ public final class com/lagradost/cloudstream3/extractors/StreamTapeNet : com/lag
 	public fun setMainUrl (Ljava/lang/String;)V
 }
 
+public final class com/lagradost/cloudstream3/extractors/StreamTapeTo : com/lagradost/cloudstream3/extractors/StreamTape {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public final class com/lagradost/cloudstream3/extractors/StreamTapeXyz : com/lagradost/cloudstream3/extractors/StreamTape {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;

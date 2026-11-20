@@ -265,8 +265,13 @@ object AdBlockEngine {
         if (hostMatchesAny(host, rules.allowedDomains)) return false
 
         // A real media URL must never be dropped by an over-broad filter rule. Ads are still
-        // handled by the request/domain rules below when they are not media files.
-        if (MediaSniffer.detect(url) != null) return false
+        // handled by the request/domain rules below when they are not media files. Individual
+        // HLS segments are intentionally not playable candidates, but they are still media
+        // requests and must never be blocked while a page is streaming video.
+        if (MediaSniffer.detect(url) != null ||
+            MediaSniffer.isTsMediaUrl(url) ||
+            MediaSniffer.isInitSegment(url)
+        ) return false
 
         if (hostMatchesAny(host, blockedHostSuffixes) ||
             hostMatchesAny(host, blockedDomains) ||
@@ -337,6 +342,15 @@ object AdBlockEngine {
 
         val rules = if (BrowserSettings.useFilterLists) BrowserFilterLists.rules() else Rules()
         if (hostMatchesAny(host, rules.allowedDomains)) return false
+
+        // The main blocker already keeps real media unblocked. This early check must match it,
+        // otherwise a filter rule can drop a live HLS manifest or its numbered .ts segments before
+        // ExoPlayer sees them, which surfaces as error 3003.
+        if (MediaSniffer.detect(url) != null ||
+            MediaSniffer.isTsMediaUrl(url) ||
+            MediaSniffer.isInitSegment(url)
+        ) return false
+
         if (hostMatchesAny(host, blockedDomains) ||
             hostMatchesAny(host, blockedHostSuffixes) ||
             hostMatchesAny(host, rules.blockedDomains)

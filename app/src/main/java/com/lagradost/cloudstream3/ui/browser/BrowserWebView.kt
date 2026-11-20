@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.view.GestureDetector
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -51,6 +52,9 @@ import kotlin.math.abs
  * callbacks that the app explicitly requested, which keeps the native surface minimal.
  */
 class BrowserWebView(context: Context) : WebView(context.applicationContext) {
+
+    /** Tablets need the wide layout even when Desktop site is off, or pages render half-width. */
+    private val largeScreen = context.resources.configuration.smallestScreenWidthDp >= 600
 
     interface Listener {
         fun onStateChanged(
@@ -110,8 +114,13 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
     /** Defers WebView.onPause until the page's own media has been explicitly stopped. */
     private var pendingPauseCallback: (() -> Unit)? = null
     private val pauseNotified = AtomicBoolean(false)
+    /** True only after WebView.onPause actually ran, so resume never fires an unmatched onResume. */
+    private var nativePaused = false
     private val suspendWebViewRunnable = Runnable {
-        if (!pageActive) runCatching { onPause() }
+        if (!pageActive && !nativePaused) {
+            runCatching { onPause() }
+            nativePaused = true
+        }
         if (pauseNotified.compareAndSet(false, true)) {
             pendingPauseCallback?.invoke()
             pendingPauseCallback = null
@@ -143,7 +152,39 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         get() = adBlockEnabled && !siteAllowed
 
     init {
-        setBackgroundColor(Color.TRANSPARENT)
+        // A transparent WebView surface leaves unpainted tiles black when a large page scrolls
+        // back up on tablets. Give it an opaque, theme-matched background so those areas repaint.
+        val backgroundAttrs = context.obtainStyledAttributes(
+            intArrayOf(R.attr.primaryBlackBackground)
+        )
+        val webBackground = try {
+            backgroundAttrs.getColor(0, Color.rgb(17, 17, 17))
+        } finally {
+            backgroundAttrs.recycle()
+        }
+        setBackgroundColor(webBackground)
+
+        // Tablets use the wide layout from the first frame. Set the scale once here; calling it
+        // again during a scroll resets the WebView zoom and leaves a half-repainted page.
+        if (largeScreen) {
+            setInitialScale(0)
+            // A large WebView can leave a stale tile after a fling. Request one redraw on the next
+            // animation frame once scrolling settles. This keeps hardware acceleration on, so the
+            // page stays smooth instead of dropping to slow software rendering.
+            var settleRedraw: Runnable? = null
+            setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                if (scrollY == oldScrollY) return@setOnScrollChangeListener
+                settleRedraw?.let { mainHandler.removeCallbacks(it) }
+                val runnable = Runnable { postInvalidateOnAnimation() }
+                settleRedraw = runnable
+                mainHandler.postDelayed(runnable, 90L)
+            }
+        }
+
+        // TV navigation needs the WebView itself to own focus before a d-pad can reach page links.
+        // Touch focus is enabled as well so a tap does not silently drop an existing d-pad focus.
+        isFocusable = true
+        isFocusableInTouchMode = true
 
         settings.apply {
             javaScriptEnabled = true
@@ -221,6 +262,35 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         val historyDetector = GestureDetector(context, historyFling)
         setOnTouchListener { _, event -> historyDetector.onTouchEvent(event) }
 
+        // Page keys are handled here instead of relying on the WebView default, which varies by
+        // Android version. D-pad up/down are deliberately left alone so page links keep focus.
+        setOnKeyListener { _, keyCode, event ->
+            if (event.action != KeyEvent.ACTION_DOWN) {
+                false
+            } else {
+                val page = if (measuredHeight > 0) measuredHeight * 3 / 4 else 480
+                when (keyCode) {
+                    KeyEvent.KEYCODE_PAGE_UP -> {
+                        scrollBy(0, -page)
+                        true
+                    }
+                    KeyEvent.KEYCODE_PAGE_DOWN -> {
+                        scrollBy(0, page)
+                        true
+                    }
+                    KeyEvent.KEYCODE_MOVE_HOME -> {
+                        scrollTo(0, 0)
+                        true
+                    }
+                    KeyEvent.KEYCODE_MOVE_END -> {
+                        scrollTo(0, Int.MAX_VALUE)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             installServiceWorkerBlocking()
         }
@@ -234,12 +304,45 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
     ) {
         this.adBlockEnabled = adBlockEnabled
         this.siteAllowed = siteAllowed
-        settings.userAgentString = if (desktopUserAgent) USER_AGENT else MOBILE_USER_AGENT
+        val agent = if (desktopUserAgent) USER_AGENT else MOBILE_USER_AGENT
+        if (settings.userAgentString != agent) settings.userAgentString = agent
         cachedUserAgent = settings.userAgentString.orEmpty().ifBlank { USER_AGENT }
-        settings.useWideViewPort = desktopUserAgent
-        settings.loadWithOverviewMode = desktopUserAgent
+        // On a tablet the narrow phone viewport makes some sites render at half width and reflow
+        // after the first scroll. Keep the wide viewport stable; reapplying it (or the scale) on
+        // every recomposition resets the WebView mid-scroll and leaves half the page unpainted.
+        val wideViewport = desktopUserAgent || largeScreen
+        if (settings.useWideViewPort != wideViewport) settings.useWideViewPort = wideViewport
+        if (settings.loadWithOverviewMode != wideViewport) {
+            settings.loadWithOverviewMode = wideViewport
+        }
         this.thirdPartyCookiesEnabled = thirdPartyCookiesEnabled
         updateThirdPartyCookiesForUrl(currentPageUrl ?: lastPageUrl)
+    }
+
+    /** Clears cookies and storage a site uses to remember an "adblock detected" state. */
+    fun clearSiteData(url: String) {
+        val host = runCatching { Uri.parse(url).host }.getOrNull()
+            ?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return
+        runCatching {
+            val manager = CookieManager.getInstance()
+            val expired = "Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            manager.getCookie(url).orEmpty()
+                .split(';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .forEach { cookie ->
+                    val name = cookie.substringBefore('=').trim()
+                    if (name.isEmpty()) return@forEach
+                    manager.setCookie(url, "$name=; $expired; Path=/")
+                    manager.setCookie(url, "$name=; $expired; Path=/; Domain=$host")
+                    manager.setCookie("https://$host/", "$name=; $expired; Path=/; Domain=$host")
+                }
+            manager.flush()
+        }
+        runCatching {
+            evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(e){}", null)
+        }
+        runCatching { clearCache(true) }
     }
 
     /**
@@ -279,10 +382,16 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         val clean = BrowserUrls.cleanNavigationUrl(url) ?: return
         stopSnapshots()
         pageActive = true
+        ensureNativeResumed()
         lastPageUrl = clean
         currentPageUrl = clean
         resetPlaybackState()
         updateThirdPartyCookiesForUrl(clean)
+        // Errors can arrive before onPageStarted. Mark the tab as loading here so a genuine
+        // navigation failure is reported, while late ad/pop-up failures after page load are not.
+        loading = true
+        progress = 0
+        notifyState()
         loadUrl(clean)
     }
 
@@ -368,16 +477,24 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         if (pageActive) post { scheduleSnapshots() }
     }
 
+    /** Resumes a genuinely paused WebView once and forces a full repaint so no stale tiles remain. */
+    private fun ensureNativeResumed() {
+        if (!nativePaused) return
+        runCatching { onResume() }
+        nativePaused = false
+        post { postInvalidateOnAnimation() }
+    }
+
     fun resumeBrowser() {
         // Compose can call this on every recomposition. Repeating onResume()/invalidate() while a
         // live page is already running causes WebView repaint holes while the user scrolls.
         val wasActive = pageActive
-        if (wasActive && snapshotsScheduled) return
+        if (wasActive && snapshotsScheduled && !nativePaused) return
         mainHandler.removeCallbacks(suspendWebViewRunnable)
         pauseNotified.set(true)
         pendingPauseCallback = null
         pageActive = true
-        if (!wasActive) onResume()
+        ensureNativeResumed()
         if (currentPageUrl != null && isAttachedToWindow) scheduleSnapshots()
     }
 
@@ -387,6 +504,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         mainHandler.removeCallbacksAndMessages(null)
         pauseNotified.set(true)
         pendingPauseCallback = null
+        nativePaused = false
         listener = null
         destroy()
     }
@@ -429,9 +547,35 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         return host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be"
     }
 
+    /** Compares a WebView error URL with the page this tab is actually trying to display. */
+    private fun isCurrentPage(errorUrl: String?): Boolean {
+        val page = currentPageUrl ?: lastPageUrl ?: return false
+        val candidate = errorUrl?.takeIf { it.isNotBlank() } ?: return false
+        return candidate.trimEnd('/').equals(page.trimEnd('/'), ignoreCase = true)
+    }
+
+    /** Browser session headers for a URL that was pasted or reopened outside a page request. */
+    fun headersForUrl(url: String): Map<String, String> =
+        headersFor(url, currentPageUrl ?: lastPageUrl)
+
     private fun headersFor(url: String, pageUrl: String?): Map<String, String> = buildMap {
         put("User-Agent", cachedUserAgent)
-        pageUrl?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
+        // Never copy a self-referer onto a direct link, and never send a non-Hotstar page as the
+        // Referer of a signed Hotstar CDN request. Both make signed workers reject the replay.
+        pageUrl?.takeIf { source ->
+            source.isNotBlank() &&
+                    !source.equals(url, ignoreCase = true) &&
+                    (!MediaSniffer.isHotstarUrl(url) || MediaSniffer.isHotstarUrl(source))
+        }?.let { source ->
+            put("Referer", source)
+            if (MediaSniffer.isAivCdnUrl(url) && MediaSniffer.isHttpUrl(source)) {
+                runCatching {
+                    val uri = Uri.parse(source)
+                    val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                    "${uri.scheme}://$host"
+                }.getOrNull()?.let { putIfAbsent("Origin", it) }
+            }
+        }
         runCatching { CookieManager.getInstance().getCookie(url) }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -675,9 +819,16 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             request: WebResourceRequest?,
             error: WebResourceError?,
         ) {
-            if (request?.isForMainFrame == true) {
-                listener?.onError(error?.description?.toString().orEmpty())
-            }
+            // Ad/pop-up scripts often start a main-frame navigation that dies with
+            // ERR_CONNECTION_REFUSED while the real page is already loaded and being scanned.
+            // Reporting those as page errors looks like the browser failed to detect the video.
+            if (request?.isForMainFrame != true || !pageActive || !loading ||
+                !isCurrentPage(request.url?.toString())
+            ) return
+            loading = false
+            progress = 100
+            notifyState()
+            listener?.onError(error?.description?.toString().orEmpty())
         }
 
         @RequiresApi(Build.VERSION_CODES.O)

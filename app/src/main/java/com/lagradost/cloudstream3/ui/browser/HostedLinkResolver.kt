@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.ui.browser
 
+import com.lagradost.cloudstream3.utils.extractorApis
 import java.net.URI
 
 object HostedLinkResolver {
@@ -11,13 +12,14 @@ object HostedLinkResolver {
 
     private val fileHostTokens = listOf(
         "mixdrop", "rapidgator", "trbt", "vikingfile", "1fichier", "dailyuploads", "gofile",
-        "gdirect", "g-direct", "vgmlinks", "drive.google.com", "docs.google.com", "r2.dev",
-        "hubcloud", "hubdrive", "hubcdn", "instant", "mediator", "fsl", "pixelserver",
+        "gdirect", "g-direct", "fast-dl.one", "vgmlinks", "drive.google.com", "docs.google.com",
+        "r2.dev", "hubcloud", "hubdrive", "hubcdn", "instant", "mediator", "fsl", "pixelserver",
         "111477", "gdflix", "slowcloud", "drivenext", "buzzdownload", "10gbps",
         "sendspace", "katfile", "turbobit", "hitfile", "keep2share", "nitroflare",
         "uploaded", "filefactory", "depositfiles", "filejoker", "uptobox", "uploadhaven",
         "sendcm", "4shared", "mega.nz", "dropbox", "workupload", "filerio", "bayfiles",
-        "movielinkbd", "movielink.tv", "freshlink"
+        "movielinkbd", "movielink.tv", "freshlink", "streamtape", "vcloud", "v-drive",
+        "vegadrive", "filepress", "filebee"
     )
 
     private val directMediaExtensions = setOf(
@@ -50,13 +52,33 @@ object HostedLinkResolver {
         RegexOption.IGNORE_CASE,
     ).find(url)?.groupValues?.getOrNull(1)
 
+    /** True when a registered CloudStream extractor owns this host, including its subdomains. */
+    private fun isRegisteredExtractorHost(host: String): Boolean {
+        val normalized = host.lowercase().removePrefix("www.").trimEnd('.')
+        if (normalized.isBlank()) return false
+        // Plugin installs/uninstalls mutate this list on another thread while WebView workers
+        // sniff requests. The list iterator is not synchronized, so hold the lock for the scan.
+        return extractorApis.withLock {
+            extractorApis.any { api ->
+                val mainHost = runCatching { URI(api.mainUrl).host }
+                    .getOrNull()
+                    ?.lowercase()
+                    ?.removePrefix("www.")
+                    ?.trimEnd('.')
+                !mainHost.isNullOrBlank() &&
+                    (normalized == mainHost || normalized.endsWith(".$mainHost"))
+            }
+        }
+    }
+
     fun isHostedMediaUrl(rawUrl: String): Boolean {
         if (isDirectStreamUrl(rawUrl)) return false
         val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return false
-        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return false
+        val host = uri.host?.lowercase()?.removePrefix("www.")?.trimEnd('.') ?: return false
         val path = uri.path.orEmpty().lowercase()
         val query = uri.query.orEmpty().lowercase()
         if (fileHostTokens.any(host::contains)) return true
+        if (isRegisteredExtractorHost(host)) return true
         return when (host) {
             "youtu.be" -> path.trim('/').isNotBlank()
             "youtube.com", "youtube-nocookie.com", "m.youtube.com", "music.youtube.com" ->

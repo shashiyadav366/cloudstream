@@ -136,7 +136,8 @@ open class UniversalFileHostExtractor(
             "mixdrop", "gofile", "pixeldrain", "hubcloud", "streamtape", "doodstream",
             "dood.", "fembed", "vcdn", "m3u8", ".mpd", "youtube", "youtu.be", "fsl",
             "movielinkbd", "freshlink", "hubdrive", "hubcdn", "gdirect", "drive.google",
-            "dropbox", "r2.dev"
+            "dropbox", "r2.dev", "fast-dl.one", "vcloud", "v-drive", "vegadrive",
+            "filepress", "filebee"
         ).any(lower::contains)
     }
 
@@ -179,6 +180,11 @@ class OneFichierHost : UniversalFileHostExtractor("1Fichier", "https://1fichier"
 class DailyUploadsHost : UniversalFileHostExtractor("DailyUploads", "https://dailyuploads")
 class GDirectHost : UniversalFileHostExtractor("G-Direct", "https://gdirect")
 class GDirectDashHost : UniversalFileHostExtractor("G-Direct", "https://g-direct")
+class FastDlHost : UniversalFileHostExtractor("G-Direct", "https://fast-dl.one")
+class VCloudHost : UniversalFileHostExtractor("V-Cloud", "https://vcloud")
+class VDriveHost : UniversalFileHostExtractor("V-Drive", "https://vegadrive.app")
+class FilePressHost : UniversalFileHostExtractor("FilePress", "https://filepress")
+class FileBeeHost : UniversalFileHostExtractor("FilePress", "https://filebee")
 class VgmLinksHost : UniversalFileHostExtractor("VGMLinks", "https://vgmlinks")
 class GDriveShareHost : UniversalFileHostExtractor("GDrive", "https://drive.google.com")
 class HubDriveHost : UniversalFileHostExtractor("HubDrive", "https://hubdrive")

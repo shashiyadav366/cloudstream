@@ -371,10 +371,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (isIncognito) return 0L
         // Browser videos resume from their own Recently Played position, never from the
         // shared playback history used for Continue Watching.
-        if (viewModel.generator is BrowserMediaLinkGenerator) {
-            val link = currentSelectedLink
-            val url = link?.first?.url ?: link?.second?.uri?.toString() ?: return 0L
-            return BrowserRecentMediaStore.resumePosition(url)
+        val browserUrl = (viewModel.generator as? BrowserMediaLinkGenerator)?.browserHistoryUrl
+        if (browserUrl != null) {
+            return BrowserRecentMediaStore.resumePosition(browserUrl)
         }
         val state = viewModel.state.generatorState
         val durPos = getViewPos(state?.id, state?.sourcePlugin) ?: return 0L
@@ -2390,12 +2389,10 @@ class GeneratorPlayer : FullScreenPlayer() {
                 if (currentMeta == null) {
                     // Browser videos are tracked only by the browser's own Recently Played
                     // list. They must never appear in the app-wide Continue Watching row.
-                    if (viewModel.generator is BrowserMediaLinkGenerator) {
-                        val link = currentSelectedLink
-                        val url = link?.first?.url ?: link?.second?.uri?.toString()
-                        if (!url.isNullOrBlank()) {
-                            BrowserRecentMediaStore.updateProgress(url, position, duration)
-                        }
+                    val browserUrl =
+                        (viewModel.generator as? BrowserMediaLinkGenerator)?.browserHistoryUrl
+                    if (browserUrl != null) {
+                        BrowserRecentMediaStore.updateProgress(browserUrl, position, duration)
                     } else {
                         // Share intents and raw links still get their own Continue Watching
                         // card using the id/link the player already resolved.

@@ -3,11 +3,13 @@ package com.lagradost.cloudstream3.ui.browser
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,6 +71,8 @@ import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.utils.BackupUtils.refreshBrowserSessionFromBackup
+import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_PLAYER
 import coil3.compose.AsyncImage
 import com.lagradost.cloudstream3.ui.player.OfflinePlaybackHelper
 import com.lagradost.cloudstream4.compose.BlackTextField
@@ -83,6 +87,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.URLDecoder
 
 private enum class BrowserSheet {
     MEDIA,
@@ -99,6 +104,9 @@ object BrowserScreen : Screen {
 
     fun prepare(context: Context) {
         if (retainedManager == null) retainedManager = BrowserTabManager(context)
+        // Old builds wrote some browser links to the shared Continue Watching row. Drop those
+        // cards before the home screen reads them; new browser playback never writes them.
+        OfflinePlaybackHelper.cleanupBrowserStandaloneHistory()
     }
 
     fun pause() = retainedManager?.pause()
@@ -122,7 +130,7 @@ object BrowserScreen : Screen {
         val keyboard = LocalSoftwareKeyboardController.current
         val scope = rememberCoroutineScope()
         val isTv = isLayout(TV)
-        val isTablet = LocalConfiguration.current.screenWidthDp >= 600
+        val isTablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
 
         val tab = manager.activeTab
         val currentUrl = tab?.url.orEmpty()
@@ -144,6 +152,8 @@ object BrowserScreen : Screen {
         var manualLinkText by remember { mutableStateOf("") }
         var manualLinkBusy by remember { mutableStateOf(false) }
         var bookmarks by remember { mutableStateOf(BrowserBookmarks.getAll()) }
+        val bookmarked = currentUrl.isNotBlank() &&
+            bookmarks.any { BrowserUrls.samePage(it.url, currentUrl) }
         var visits by remember { mutableStateOf(BrowserHistory.getAll()) }
         var recent by remember {
             mutableStateOf(
@@ -158,6 +168,7 @@ object BrowserScreen : Screen {
         var thirdPartyCookies by remember { mutableStateOf(BrowserSettings.thirdPartyCookiesEnabled) }
         var autoPlay by remember { mutableStateOf(BrowserSettings.autoPlayDetectedMedia) }
         var saveRecent by remember { mutableStateOf(BrowserSettings.saveRecentlyPlayed) }
+        var autoRefreshSession by remember { mutableStateOf(BrowserSettings.autoRefreshSession) }
 
         val addressFocus = remember { FocusRequester() }
 
@@ -173,6 +184,14 @@ object BrowserScreen : Screen {
 
         fun navigateTo(input: String) {
             if (!manager.load(input)) return
+            focusManager.clearFocus()
+            keyboard?.hide()
+            sheet = null
+        }
+
+        /** Opens a saved page as a page, not as a direct/hosted video shortcut. */
+        fun navigateToPage(input: String) {
+            if (!manager.loadWebPage(input)) return
             focusManager.clearFocus()
             keyboard?.hide()
             sheet = null
@@ -254,9 +273,46 @@ object BrowserScreen : Screen {
             )
         }
 
-        manager.onAppLink = { url ->
-            // CloudStream scheme links can open the in-house player. Silence the page before
-            // leaving it, and only restore it when the link was not actually handled.
+        fun toggleAutoRefreshSession() {
+            autoRefreshSession = !autoRefreshSession
+            BrowserSettings.autoRefreshSession = autoRefreshSession
+            if (autoRefreshSession) {
+                context.refreshBrowserSessionFromBackup(silent = true) { refreshCollections() }
+            }
+        }
+
+        manager.onAppLink = onAppLink@ { url ->
+            // CloudStream player links clicked inside the browser stay in browser history.
+            // Other app links (repos, login, search) keep the normal app handling.
+            val linkActivity = activity
+            val playerUri = runCatching { Uri.parse(url) }.getOrNull()
+            if (linkActivity != null &&
+                playerUri?.scheme?.equals(APP_STRING_PLAYER, ignoreCase = true) == true
+            ) {
+                val playerUrl = runCatching {
+                    URLDecoder.decode(playerUri.authority.orEmpty(), "UTF-8")
+                }.getOrDefault("")
+                if (MediaSniffer.isHttpUrl(playerUrl)) {
+                    manager.pause {
+                        val title = playerUri.getQueryParameter("name").takeIf { !it.isNullOrBlank() }
+                            ?: HostedLinkResolver.displayNameFor(playerUrl)
+                            ?: BrowserUrls.displayHost(playerUrl)
+                        if (!OfflinePlaybackHelper.playBrowserHostedLink(
+                                linkActivity,
+                                playerUrl,
+                                title,
+                                currentUrl.takeIf(MediaSniffer::isHttpUrl),
+                            )
+                        ) {
+                            manager.resume()
+                            showToast(R.string.browser_link_blocked)
+                        } else {
+                            sheet = null
+                        }
+                    }
+                    return@onAppLink
+                }
+            }
             manager.pause {
                 if (!MainActivity.handleAppIntentUrl(activity as? FragmentActivity, url, true)) {
                     manager.resume()
@@ -274,19 +330,38 @@ object BrowserScreen : Screen {
 
         fun playMedia(media: DetectedMedia) {
             val targetActivity = activity ?: return
+            // Old recent/history entries can still point at a manifest piece. Reject those here
+            // as well so replaying them never sends a fragment to the player as a full video.
+            if (MediaSniffer.isIndividualTsSegment(media.url)) {
+                showToast(R.string.browser_media_segment_unsupported)
+                return
+            }
+            if (MediaSniffer.isInitSegment(media.url)) {
+                showToast(R.string.browser_media_init_segment)
+                return
+            }
             // Only share/embed pages go through extractors. They are plain VIDEO candidates with
             // no request headers; anything the site's player requested carries headers and a real
             // stream type, so it must keep using the direct playback path. Re-checking the raw URL
             // here used to misclassify MovieLink's bare HLS/MP4 endpoints.
             if (media.hosted && media.kind == MediaKind.VIDEO && media.headers.isEmpty()) {
                 manager.pause {
-                    OfflinePlaybackHelper.playLink(
-                        targetActivity,
-                        media.url,
-                        media.pageUrl ?: currentUrl,
-                        media.name ?: pageTitle,
-                    )
-                    sheet = null
+                    val title = media.name?.takeIf { it.isNotBlank() } ?: pageTitle
+                    val thumbnail = media.thumbnailUrl
+                        ?: HostedLinkResolver.thumbnailFor(media.url)
+                    if (!OfflinePlaybackHelper.playBrowserHostedLink(
+                            targetActivity,
+                            media.url,
+                            title,
+                            media.pageUrl ?: currentUrl,
+                            thumbnail,
+                        )
+                    ) {
+                        manager.resume()
+                        showToast(R.string.browser_link_blocked)
+                    } else {
+                        sheet = null
+                    }
                 }
                 return
             }
@@ -300,18 +375,29 @@ object BrowserScreen : Screen {
                     // CDNs ignore Range and a VOD manifest can be several megabytes.
                     var headContentType = ""
                     var headContentLength: Long? = null
-                    suspend fun probeHead(candidate: DetectedMedia): Triple<Boolean, String, ByteArray> {
+                    suspend fun probeHead(
+                        candidate: DetectedMedia,
+                        useRange: Boolean = true,
+                    ): Triple<Boolean, String, ByteArray> {
                         headContentType = ""
                         headContentLength = null
                         val headers = candidate.headers.toMutableMap().apply {
                             // Open-ended only: some signed workers return 404 for bounded
-                            // ranges such as bytes=0-65535. We read just the first bytes and
-                            // close the response, so the missing upper bound is harmless.
-                            put("Range", "bytes=0-")
+                            // ranges such as bytes=0-65535. A few DASH CDNs reject even that,
+                            // so the caller retries manifests once with no Range at all.
+                            if (useRange) put("Range", "bytes=0-") else remove("Range")
                             // Some CDNs redirect bare range requests but accept the
                             // same request with the page that discovered the stream.
                             MediaSniffer.refererFor(candidate.url, candidate.pageUrl)
-                                ?.let { putIfAbsent("Referer", it) }
+                                ?.let { referer ->
+                                    // Old history entries may carry a Referer from another site.
+                                    // Hotstar's signed CDN needs the site's own value instead.
+                                    if (MediaSniffer.isHotstarUrl(candidate.url)) {
+                                        put("Referer", referer)
+                                    } else {
+                                        putIfAbsent("Referer", referer)
+                                    }
+                                }
                         }
                         val response = withContext(Dispatchers.IO) {
                             runCatching {
@@ -389,13 +475,47 @@ object BrowserScreen : Screen {
                                 probe = probeHead(effective)
                             }
                         }
+                        // Some signed DASH CDNs (AIV/Akamai, CloudFront) reject Range requests.
+                        // A full GET is still small for a manifest and avoids the opaque 3002 that
+                        // appears when an empty/range response reaches ExoPlayer's MPD parser.
+                        if (!probe.first && effective.kind == MediaKind.DASH) {
+                            probe = probeHead(effective, useRange = false)
+                        }
+                        // Live edges and signed CDNs intermittently reject the first request.
+                        // Retry once with the same browser session instead of error 3002/3003.
+                        if (!probe.first) {
+                            delay(400)
+                            probe = probeHead(effective, useRange = effective.kind != MediaKind.DASH)
+                        }
                         if (!probe.first) {
                             manager.resume()
-                            showToast(R.string.browser_media_unavailable)
+                            showToast(
+                                if (MediaSniffer.isHotstarUrl(effective.url)) {
+                                    R.string.browser_media_hotstar_session_required
+                                } else {
+                                    R.string.browser_media_unavailable
+                                }
+                            )
                             return@launch
                         }
                         bodyHead = probe.second
                         bodyBytes = probe.third
+
+                        // A DASH URL must actually return an MPD. Empty or error bodies are what
+                        // ExoPlayer reports as 3002, so never hand them to the manifest parser.
+                        if (effective.kind == MediaKind.DASH &&
+                            !MediaSniffer.looksLikeDash(bodyHead)
+                        ) {
+                            val full = probeHead(effective, useRange = false)
+                            if (full.first && MediaSniffer.looksLikeDash(full.second)) {
+                                bodyHead = full.second
+                                bodyBytes = full.third
+                            } else {
+                                manager.resume()
+                                showToast(R.string.browser_media_unavailable)
+                                return@launch
+                            }
+                        }
                     }
 
                     // YouTube's newer SABR/UMP videoplayback responses are not playable by
@@ -414,7 +534,9 @@ object BrowserScreen : Screen {
                     // parse binary TS as an HLS manifest (error 3002). Do this for every candidate,
                     // even one detected as progressive video, so stale Continue Watching cards and
                     // page snapshots cannot keep the wrong stream type.
-                    if (MediaSniffer.looksLikeMpegTs(bodyBytes)) {
+                    if (MediaSniffer.looksLikeMpegTs(bodyBytes) ||
+                        MediaSniffer.isTsMediaUrl(effective.url)
+                    ) {
                         effective = effective.copy(kind = MediaKind.MPEGTS)
                     } else if (!MediaSniffer.looksLikeHls(bodyHead) && effective.kind == MediaKind.HLS &&
                         MediaSniffer.isAmbiguousCdnStream(effective.url)
@@ -437,7 +559,7 @@ object BrowserScreen : Screen {
                         }
                     }
 
-                    // Only reject a clearly HTML/JSON error body. Many CDNs serve valid manifests
+                    // Only reject a clearly HTML/JSON/XML error body. Many CDNs serve valid manifests
                     // with unusual leading bytes, compressed wrappers, or an empty range response,
                     // so requiring #EXTM3U/<MPD here would block working streams. Let the player
                     // decide in those cases; it already reports parse failures clearly.
@@ -446,10 +568,24 @@ object BrowserScreen : Screen {
                             trimmedHead.startsWith("<html", ignoreCase = true)
                     val looksLikeJsonError = trimmedHead.startsWith("{") &&
                             bodyHead.contains("\"error\"", ignoreCase = true)
-                    if (looksLikeHtmlError || looksLikeJsonError) {
+                    val looksLikeXmlError = trimmedHead.startsWith("<?xml", ignoreCase = true) &&
+                            bodyHead.contains("<Error", ignoreCase = true)
+                    if (looksLikeHtmlError || looksLikeJsonError || looksLikeXmlError) {
                         manager.resume()
                         showToast(R.string.browser_media_unavailable)
                         return@launch
+                    }
+
+                    if (effective.kind == MediaKind.DASH && effective.drmKey == null &&
+                        effective.drmLicenseUrl == null
+                    ) {
+                        MediaSniffer.licenseUrlFromDash(bodyHead, effective.url)?.let { license ->
+                            effective = effective.copy(
+                                drmLicenseUrl = license,
+                                drmLicenseHeaders = effective.drmLicenseHeaders
+                                    .ifEmpty { effective.headers },
+                            )
+                        }
                     }
 
                     val missingLicense = effective.kind == MediaKind.DASH &&
@@ -472,10 +608,13 @@ object BrowserScreen : Screen {
                         }
                     }.distinctBy { it.url }
                     // Browser playback is remembered only inside the browser, never in the
-                    // app-wide Continue Watching row.
+                    // app-wide Continue Watching row. Live/DVR playlists must be flagged so
+                    // their rolling-window progress is never mistaken for a finished video.
                     val thumbnail = effective.thumbnailUrl
                         ?: allMedia.mapNotNull { it.thumbnailUrl }.firstOrNull()
-                    BrowserRecentMediaStore.add(effective, pageTitle, thumbnail)
+                    val live = effective.kind == MediaKind.HLS &&
+                        MediaSniffer.isLiveHls(effective.url, bodyHead)
+                    BrowserRecentMediaStore.add(effective, pageTitle, thumbnail, live)
                     if (!OfflinePlaybackHelper.playBrowserMedia(
                             targetActivity, effective, pageTitle, companionAudio, thumbnail
                         )
@@ -507,20 +646,33 @@ object BrowserScreen : Screen {
                 showToast(R.string.browser_media_link_invalid)
                 return
             }
+            if (MediaSniffer.isIndividualTsSegment(url)) {
+                showToast(R.string.browser_media_segment_unsupported)
+                return
+            }
+            if (MediaSniffer.isInitSegment(url)) {
+                showToast(R.string.browser_media_init_segment)
+                return
+            }
             manualLinkBusy = true
             scope.launch {
                 val sourcePage = currentUrl.takeIf(MediaSniffer::isHttpUrl)
+                // Reuse the WebView's cookies and User-Agent so signed CDNs still accept a link
+                // pasted while the site is open in this browser tab.
+                val browserHeaders = manager.headersFor(url)
                 val candidate = runCatching {
-                    MediaSniffer.detect(url, pageUrl = sourcePage)
+                    MediaSniffer.detect(url, pageUrl = sourcePage, headers = browserHeaders)
                         ?: withContext(Dispatchers.IO) {
-                            runCatching { app.head(url) }.getOrNull()?.let { response ->
-                                MediaSniffer.detectFromHeaders(
-                                    url = url,
-                                    contentType = response.headers["Content-Type"],
-                                    contentDisposition = response.headers["Content-Disposition"],
-                                    pageUrl = sourcePage,
-                                )
-                            }
+                            runCatching { app.head(url, headers = browserHeaders) }
+                                .getOrNull()?.let { response ->
+                                    MediaSniffer.detectFromHeaders(
+                                        url = url,
+                                        contentType = response.headers["Content-Type"],
+                                        contentDisposition = response.headers["Content-Disposition"],
+                                        pageUrl = sourcePage,
+                                        headers = browserHeaders,
+                                    )
+                                }
                         }
                 }.getOrNull()
                 manualLinkBusy = false
@@ -545,6 +697,31 @@ object BrowserScreen : Screen {
             if (isTv) {
                 delay(250)
                 runCatching { addressFocus.requestFocus() }
+            }
+        }
+
+        // TV and tablet cannot type a backup URL comfortably. Keep their browser session and
+        // Recently played in sync with the newest phone backup without disturbing the rest of the
+        // device. The one-click button on the start page stays available as a manual fallback.
+        if ((isTv || isTablet) && autoRefreshSession) {
+            LaunchedEffect(Unit) {
+                context.refreshBrowserSessionFromBackup(silent = true) { refreshCollections() }
+            }
+            LaunchedEffect(sheet) {
+                if (sheet == BrowserSheet.RECENT) {
+                    context.refreshBrowserSessionFromBackup(silent = true) { refreshCollections() }
+                }
+            }
+        }
+
+        // After any page navigation (or a sheet closes), hand focus back to the rendered page so
+        // a TV remote can scroll it and select links without hunting for the WebView first.
+        LaunchedEffect(currentUrl, sheet, tab?.isDirectMedia, tab?.isFullscreen, isTv) {
+            if (isTv && sheet == null && currentUrl.isNotBlank() &&
+                tab?.isDirectMedia != true && tab?.isFullscreen != true
+            ) {
+                delay(300)
+                manager.requestPageFocus()
             }
         }
 
@@ -616,41 +793,59 @@ object BrowserScreen : Screen {
                     color = MaterialTheme.colorScheme.surfaceVariant,
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        val compact = !isTv && !isTablet
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(
-                                    horizontal = if (isTv || isTablet) 16.dp else 6.dp,
+                                    horizontal = if (compact) 8.dp else 16.dp,
                                     vertical = 6.dp
                                 ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            BrowserIconButton(
-                                icon = R.drawable.ic_baseline_arrow_back_24,
-                                description = stringResource(R.string.browser_back),
-                                enabled = tab?.canGoBack == true || currentUrl.isNotBlank(),
-                                onClick = {
-                                    if (tab?.canGoBack == true) manager.goBack()
-                                    else manager.goHome()
-                                }
-                            )
-                            BrowserIconButton(
-                                icon = R.drawable.ic_baseline_arrow_forward_24,
-                                description = stringResource(R.string.browser_forward),
-                                enabled = tab?.canGoForward == true,
-                                onClick = { manager.goForward() }
-                            )
-                            BrowserIconButton(
-                                icon = if (tab?.isLoading == true) R.drawable.close_24px else R.drawable.ic_refresh,
-                                description = stringResource(
-                                    if (tab?.isLoading == true) R.string.browser_stop
-                                    else R.string.browser_reload
-                                ),
-                                onClick = {
-                                    if (tab?.isLoading == true) manager.stopLoading() else manager.reload()
-                                }
-                            )
-                            Spacer(Modifier.width(4.dp))
+                            if (compact) {
+                                // Phone users should not need to open settings to go Home.
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_outline_home_24,
+                                    description = stringResource(R.string.title_home),
+                                    enabled = currentUrl.isNotBlank(),
+                                    onClick = { manager.goHome() },
+                                )
+                            }
+                            if (!compact) {
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_arrow_back_24,
+                                    description = stringResource(R.string.browser_back),
+                                    enabled = tab?.canGoBack == true || currentUrl.isNotBlank(),
+                                    onClick = {
+                                        if (tab?.canGoBack == true) manager.goBack()
+                                        else manager.goHome()
+                                    },
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_arrow_forward_24,
+                                    description = stringResource(R.string.browser_forward),
+                                    enabled = tab?.canGoForward == true,
+                                    onClick = { manager.goForward() }
+                                )
+                                BrowserIconButton(
+                                    icon = if (tab?.isLoading == true) R.drawable.close_24px else R.drawable.ic_refresh,
+                                    description = stringResource(
+                                        if (tab?.isLoading == true) R.string.browser_stop
+                                        else R.string.browser_reload
+                                    ),
+                                    onClick = {
+                                        if (tab?.isLoading == true) manager.stopLoading() else manager.reload()
+                                    }
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_outline_home_24,
+                                    description = stringResource(R.string.title_home),
+                                    enabled = currentUrl.isNotBlank(),
+                                    onClick = { manager.goHome() },
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
                             BlackTextField(
                                 value = addressText,
                                 placeHolder = stringResource(R.string.browser_address_hint),
@@ -658,16 +853,6 @@ object BrowserScreen : Screen {
                                     .weight(1f)
                                     .focusRequester(addressFocus),
                                 singleLine = true,
-                                leadingIcon = {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_google),
-                                        contentDescription = stringResource(R.string.browser_open_google),
-                                        tint = Color.Unspecified,
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .clickable { navigateTo("https://www.google.com") },
-                                    )
-                                },
                                 trailingIcon = {
                                     if (addressText.isNotBlank()) {
                                         Icon(
@@ -691,6 +876,7 @@ object BrowserScreen : Screen {
                                     tab?.addressText = value
                                 },
                             )
+                            Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
                             WhiteButton(
                                 text = tabs.size.toString(),
                                 modifier = Modifier.focusOutline(),
@@ -699,82 +885,7 @@ object BrowserScreen : Screen {
                                     sheet = BrowserSheet.TABS
                                 },
                             )
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(
-                                    horizontal = if (isTv || isTablet) 16.dp else 10.dp,
-                                    vertical = 2.dp
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = pageTitle.ifBlank { stringResource(R.string.browser_start_title) },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (mediaDetails != null) {
-                                    Text(
-                                        text = mediaDetails,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            if (blockedAds > 0) {
-                                Text(
-                                    text = stringResource(R.string.browser_ads_blocked_format, blockedAds),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(end = 4.dp),
-                                )
-                            }
-                            BrowserIconButton(
-                                icon = R.drawable.ic_baseline_block_24,
-                                description = stringResource(
-                                    if (adBlockEnabled) R.string.browser_adblock_on
-                                    else R.string.browser_adblock_off
-                                ),
-                                tint = if (adBlockEnabled) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                onClick = ::toggleAdBlock,
-                            )
-                            BrowserIconButton(
-                                icon = if (currentUrl.isNotBlank() &&
-                                    bookmarks.any { BrowserUrls.samePage(it.url, currentUrl) }
-                                ) R.drawable.ic_baseline_star_24
-                                else R.drawable.ic_baseline_star_border_24,
-                                description = stringResource(
-                                    if (currentUrl.isNotBlank() &&
-                                        bookmarks.any { BrowserUrls.samePage(it.url, currentUrl) }
-                                    ) R.string.browser_bookmark_remove
-                                    else R.string.browser_bookmark_add
-                                ),
-                                tint = if (currentUrl.isNotBlank() &&
-                                    bookmarks.any { BrowserUrls.samePage(it.url, currentUrl) }
-                                ) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                onClick = ::toggleBookmark,
-                            )
-                            BrowserIconButton(
-                                icon = R.drawable.add_24px,
-                                description = stringResource(R.string.browser_new_tab),
-                                onClick = { manager.newTab() },
-                            )
-                            BrowserIconButton(
-                                icon = R.drawable.ic_baseline_link_24,
-                                description = stringResource(R.string.browser_open_media_link),
-                                onClick = {
-                                    sheet = BrowserSheet.LINK
-                                },
-                            )
+                            Spacer(Modifier.width(4.dp))
                             BrowserIconButton(
                                 icon = R.drawable.ic_baseline_more_vert_24,
                                 description = stringResource(R.string.browser_more),
@@ -783,6 +894,187 @@ object BrowserScreen : Screen {
                                     sheet = BrowserSheet.SETTINGS
                                 },
                             )
+                        }
+
+                        if (compact) {
+                            // Frequently used controls stay pinned at the top instead of being
+                            // hidden inside the settings sheet on phones.
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_arrow_back_24,
+                                    description = stringResource(R.string.browser_back),
+                                    enabled = tab?.canGoBack == true || currentUrl.isNotBlank(),
+                                    onClick = {
+                                        if (tab?.canGoBack == true) manager.goBack()
+                                        else manager.goHome()
+                                    },
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_arrow_forward_24,
+                                    description = stringResource(R.string.browser_forward),
+                                    enabled = tab?.canGoForward == true,
+                                    onClick = { manager.goForward() },
+                                )
+                                BrowserIconButton(
+                                    icon = if (tab?.isLoading == true) R.drawable.close_24px
+                                    else R.drawable.ic_refresh,
+                                    description = stringResource(
+                                        if (tab?.isLoading == true) R.string.browser_stop
+                                        else R.string.browser_reload
+                                    ),
+                                    onClick = {
+                                        if (tab?.isLoading == true) manager.stopLoading()
+                                        else manager.reload()
+                                    },
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_block_24,
+                                    description = stringResource(
+                                        if (adBlockEnabled) R.string.browser_adblock_on
+                                        else R.string.browser_adblock_off
+                                    ),
+                                    tint = if (adBlockEnabled) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    onClick = ::toggleAdBlock,
+                                )
+                                BrowserIconButton(
+                                    icon = if (bookmarked) R.drawable.ic_baseline_star_24
+                                    else R.drawable.ic_baseline_star_border_24,
+                                    description = stringResource(
+                                        if (bookmarked) R.string.browser_bookmark_remove
+                                        else R.string.browser_bookmark_add
+                                    ),
+                                    tint = if (bookmarked) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    onClick = ::toggleBookmark,
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.add_24px,
+                                    description = stringResource(R.string.browser_new_tab),
+                                    onClick = { manager.newTab() },
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_link_24,
+                                    description = stringResource(R.string.browser_open_media_link),
+                                    onClick = { sheet = BrowserSheet.LINK },
+                                )
+                            }
+                        }
+
+                        if (!compact) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = pageTitle.ifBlank { stringResource(R.string.browser_start_title) },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (mediaDetails != null) {
+                                        Text(
+                                            text = mediaDetails,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (blockedAds > 0) {
+                                    Text(
+                                        text = stringResource(R.string.browser_ads_blocked_format, blockedAds),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(end = 4.dp),
+                                    )
+                                }
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_block_24,
+                                    description = stringResource(
+                                        if (adBlockEnabled) R.string.browser_adblock_on
+                                        else R.string.browser_adblock_off
+                                    ),
+                                    tint = if (adBlockEnabled) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    onClick = ::toggleAdBlock,
+                                )
+                                BrowserIconButton(
+                                    icon = if (bookmarked) R.drawable.ic_baseline_star_24
+                                    else R.drawable.ic_baseline_star_border_24,
+                                    description = stringResource(
+                                        if (bookmarked) R.string.browser_bookmark_remove
+                                        else R.string.browser_bookmark_add
+                                    ),
+                                    tint = if (bookmarked) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    onClick = ::toggleBookmark,
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.add_24px,
+                                    description = stringResource(R.string.browser_new_tab),
+                                    onClick = { manager.newTab() },
+                                )
+                                BrowserIconButton(
+                                    icon = R.drawable.ic_baseline_link_24,
+                                    description = stringResource(R.string.browser_open_media_link),
+                                    onClick = {
+                                        sheet = BrowserSheet.LINK
+                                    },
+                                )
+                            }
+                        }
+
+                        if (isTv) {
+                            // One remote press reaches each library from the browser chrome instead
+                            // of forcing a detour through the settings sheet.
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                WhiteButton(
+                                    text = stringResource(R.string.browser_bookmarks_title),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        refreshCollections()
+                                        sheet = BrowserSheet.BOOKMARKS
+                                    },
+                                )
+                                WhiteButton(
+                                    text = stringResource(R.string.browser_history),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        refreshCollections()
+                                        sheet = BrowserSheet.HISTORY
+                                    },
+                                )
+                                WhiteButton(
+                                    text = stringResource(R.string.browser_recent_media),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        refreshCollections()
+                                        sheet = BrowserSheet.RECENT
+                                    },
+                                )
+                                WhiteButton(
+                                    text = stringResource(R.string.browser_media_title),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { sheet = BrowserSheet.MEDIA },
+                                )
+                            }
                         }
 
                         if (tab?.isLoading == true) {
@@ -797,12 +1089,41 @@ object BrowserScreen : Screen {
                 }
             }
 
-            Box(modifier = Modifier.fillMaxSize().weight(1f)) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 AndroidView(
                     factory = { webContext -> manager.createContainer(webContext) },
                     update = { view -> manager.syncContainer(view) },
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                if (isTv && currentUrl.isNotBlank() && tab?.isDirectMedia != true &&
+                    tab?.isFullscreen != true && sheet == null
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedShape(),
+                        tonalElevation = 2.dp,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 12.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            BrowserIconButton(
+                                icon = R.drawable.round_keyboard_arrow_up_24,
+                                description = stringResource(R.string.browser_scroll_up),
+                                onClick = { manager.scrollPage(-1) },
+                            )
+                            BrowserIconButton(
+                                icon = R.drawable.ic_baseline_keyboard_arrow_down_24,
+                                description = stringResource(R.string.browser_scroll_down),
+                                onClick = { manager.scrollPage(1) },
+                            )
+                        }
+                    }
+                }
 
                 if (tab?.isDirectMedia == true && tab?.isFullscreen != true) {
                     DirectMediaScreen(
@@ -833,6 +1154,9 @@ object BrowserScreen : Screen {
                             sheet = BrowserSheet.RECENT
                         },
                         onOpenLink = { sheet = BrowserSheet.LINK },
+                        onRefreshSession = if (isTv || isTablet) {
+                            { context.refreshBrowserSessionFromBackup() }
+                        } else null,
                     )
                 }
 
@@ -882,7 +1206,7 @@ object BrowserScreen : Screen {
                     bookmarks = bookmarks,
                     isTv = isTv,
                     onDismiss = { sheet = null },
-                    onOpen = { url -> navigateTo(url) },
+                    onOpen = { url -> navigateToPage(url) },
                     onDelete = { url ->
                         BrowserBookmarks.remove(url)
                         refreshCollections()
@@ -912,7 +1236,7 @@ object BrowserScreen : Screen {
                     emptyText = stringResource(R.string.browser_history_empty),
                     isTv = isTv,
                     onDismiss = { sheet = null },
-                    onOpen = { url -> navigateTo(url) },
+                    onOpen = { url -> navigateToPage(url) },
                     onClear = {
                         BrowserHistory.clear()
                         refreshCollections()
@@ -928,7 +1252,19 @@ object BrowserScreen : Screen {
                     onOpen = { item ->
                         val kind = item.kind.let { runCatching { MediaKind.valueOf(it) }.getOrNull() }
                             ?: MediaKind.VIDEO
-                        playMedia(DetectedMedia(url = item.url, kind = kind, pageUrl = currentUrl))
+                        playMedia(
+                            DetectedMedia(
+                                url = item.url,
+                                kind = kind,
+                                // Old entries have no source page; the current browser page is
+                                // the best available Referer fallback for those links.
+                                pageUrl = item.pageUrl ?: currentUrl,
+                                name = item.title,
+                                thumbnailUrl = item.poster,
+                                hosted = item.hosted || HostedLinkResolver.isHostedMediaUrl(item.url),
+                                headers = item.headers,
+                            )
+                        )
                     },
                     onDelete = { item ->
                         BrowserRecentMediaStore.remove(item.url)
@@ -952,14 +1288,27 @@ object BrowserScreen : Screen {
                     thirdPartyCookies = thirdPartyCookies,
                     autoPlay = autoPlay,
                     saveRecent = saveRecent,
+                    autoRefreshSession = autoRefreshSession,
+                    showAutoRefresh = isTv || isTablet,
                     siteAllowed = currentUrl.isNotBlank() && BrowserSettings.isSiteAllowed(currentUrl),
+                    antiAdblockBypassed = currentUrl.isNotBlank() &&
+                        BrowserSettings.isAntiAdblockBypassed(currentUrl),
                     onToggleAdBlock = ::toggleAdBlock,
+                    onToggleAntiAdblockBypass = {
+                        val enabled = manager.toggleAntiAdblockBypass()
+                        showToast(
+                            if (enabled) R.string.browser_anti_adblock_bypass_enabled
+                            else R.string.browser_anti_adblock_bypass_disabled
+                        )
+                        sheet = null
+                    },
                     onToggleFilterLists = ::toggleFilterLists,
                     onToggleSponsorBlock = ::toggleSponsorBlock,
                     onToggleDesktopUserAgent = ::toggleDesktopUserAgent,
                     onToggleThirdPartyCookies = ::toggleThirdPartyCookies,
                     onToggleAutoPlay = ::toggleAutoPlay,
                     onToggleSaveRecent = ::toggleSaveRecent,
+                    onToggleAutoRefreshSession = ::toggleAutoRefreshSession,
                     onToggleSite = {
                         manager.toggleCurrentSiteAdBlock()
                         manager.rescan()
@@ -1233,67 +1582,107 @@ private fun BrowserStartPage(
     onHistory: () -> Unit,
     onRecent: () -> Unit,
     onOpenLink: () -> Unit,
+    onRefreshSession: (() -> Unit)? = null,
 ) {
+    val isTv = isLayout(TV)
+    val compact = !isTv && LocalConfiguration.current.smallestScreenWidthDp < 600
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = if (isLayout(TV)) 32.dp else 20.dp, vertical = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .padding(
+                horizontal = if (isTv) 32.dp else if (compact) 12.dp else 16.dp,
+                vertical = if (isTv) 24.dp else if (compact) 8.dp else 12.dp,
+            ),
     ) {
-        Spacer(Modifier.height(if (isLayout(TV)) 32.dp else 16.dp))
-        Box(
-            modifier = Modifier
-                .size(76.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_baseline_public_24),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(42.dp),
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(if (isTv) 48.dp else if (compact) 32.dp else 40.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_baseline_public_24),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(if (isTv) 26.dp else if (compact) 18.dp else 22.dp),
+                )
+            }
+            Spacer(Modifier.width(if (compact) 10.dp else 14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.browser_start_title),
+                    style = if (isTv) MaterialTheme.typography.titleLarge
+                    else MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = stringResource(R.string.browser_start_subtitle),
+                    style = if (compact) MaterialTheme.typography.labelSmall
+                    else MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (compact) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(if (compact) 12.dp else 20.dp))
+
         Text(
-            text = stringResource(R.string.browser_start_title),
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
+            text = stringResource(R.string.browser_quick_actions),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
         )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = stringResource(R.string.browser_start_subtitle),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.fillMaxWidth(0.85f),
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         ) {
-            WhiteButton(
-                text = stringResource(R.string.browser_history),
+            QuickActionCard(
+                icon = R.drawable.ic_baseline_star_24,
+                label = stringResource(R.string.browser_bookmarks_title),
+                onClick = onOpenAll,
                 modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            QuickActionCard(
+                icon = R.drawable.ic_baseline_clock_24,
+                label = stringResource(R.string.browser_history),
                 onClick = onHistory,
-            )
-            WhiteButton(
-                text = stringResource(R.string.browser_recent_media),
                 modifier = Modifier.weight(1f),
-                onClick = onRecent,
+                compact = compact,
             )
+            QuickActionCard(
+                icon = R.drawable.ic_baseline_play_arrow_24,
+                label = stringResource(R.string.browser_recent_media),
+                onClick = onRecent,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            QuickActionCard(
+                icon = R.drawable.ic_baseline_link_24,
+                label = stringResource(R.string.browser_open_media_link),
+                onClick = onOpenLink,
+                modifier = Modifier.weight(1f),
+                compact = compact,
+            )
+            if (onRefreshSession != null) {
+                QuickActionCard(
+                    icon = R.drawable.ic_refresh,
+                    label = stringResource(R.string.browser_refresh_session),
+                    onClick = { onRefreshSession?.invoke() },
+                    modifier = Modifier.weight(1f),
+                    compact = compact,
+                )
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        WhiteButton(
-            text = stringResource(R.string.browser_open_media_link),
-            modifier = Modifier.fillMaxWidth(),
-            onClick = onOpenLink,
-        )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(if (compact) 16.dp else 24.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1301,7 +1690,8 @@ private fun BrowserStartPage(
         ) {
             Text(
                 text = stringResource(R.string.browser_saved_sites),
-                style = MaterialTheme.typography.titleMedium,
+                style = if (compact) MaterialTheme.typography.titleSmall
+                else MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
@@ -1312,7 +1702,7 @@ private fun BrowserStartPage(
                 )
             }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
 
         if (bookmarks.isEmpty()) {
             Surface(
@@ -1320,13 +1710,13 @@ private fun BrowserStartPage(
                 shape = RoundedShape(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(if (compact) 12.dp else 16.dp)) {
                     Text(
                         text = stringResource(R.string.browser_no_bookmarks),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = stringResource(R.string.browser_no_bookmarks_hint),
                         style = MaterialTheme.typography.bodySmall,
@@ -1335,11 +1725,58 @@ private fun BrowserStartPage(
                 }
             }
         } else {
-            bookmarks.take(12).forEach { bookmark ->
-                BookmarkCard(bookmark = bookmark, onOpen = onOpen, onDelete = onDelete)
+            bookmarks.take(if (compact) 8 else 12).forEach { bookmark ->
+                BookmarkCard(
+                    bookmark = bookmark,
+                    onOpen = onOpen,
+                    onDelete = onDelete,
+                    compact = compact,
+                )
             }
         }
-        Spacer(Modifier.height(32.dp))
+        Spacer(Modifier.height(if (compact) 16.dp else 32.dp))
+    }
+}
+
+@Composable
+private fun QuickActionCard(
+    icon: Int,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedShape(),
+        modifier = modifier
+            .clip(RoundedShape())
+            .clickable(onClick = onClick)
+            .focusOutline(),
+    ) {
+        Column(
+            modifier = Modifier.padding(
+                vertical = if (compact) 9.dp else 14.dp,
+                horizontal = if (compact) 4.dp else 6.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                painter = painterResource(icon),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(if (compact) 18.dp else 20.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
 
@@ -1348,21 +1785,25 @@ private fun BookmarkCard(
     bookmark: BrowserBookmark,
     onOpen: (String) -> Unit,
     onDelete: (String) -> Unit,
+    compact: Boolean = false,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp)
+            .padding(vertical = if (compact) 2.dp else 4.dp)
             .clip(RoundedShape())
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .focusOutline()
             .clickable { onOpen(bookmark.url) }
-            .padding(12.dp),
+            .padding(
+                horizontal = if (compact) 10.dp else 12.dp,
+                vertical = if (compact) 8.dp else 12.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(if (compact) 32.dp else 40.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
             contentAlignment = Alignment.Center,
@@ -1371,35 +1812,40 @@ private fun BookmarkCard(
                 text = bookmark.title.ifBlank { BrowserUrls.displayHost(bookmark.url) }.take(1).uppercase(),
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold,
-                style = MaterialTheme.typography.titleMedium,
+                style = if (compact) MaterialTheme.typography.titleSmall
+                else MaterialTheme.typography.titleMedium,
             )
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(if (compact) 10.dp else 12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = bookmark.title.ifBlank { BrowserUrls.displayHost(bookmark.url) },
-                style = MaterialTheme.typography.bodyMedium,
+                style = if (compact) MaterialTheme.typography.bodySmall
+                else MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = BrowserUrls.displayHost(bookmark.url),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!compact || bookmark.title.isBlank()) {
+                Text(
+                    text = BrowserUrls.displayHost(bookmark.url),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         WhiteIconButton(
             onClick = { onDelete(bookmark.url) },
-            modifier = Modifier.size(36.dp),
+            modifier = Modifier.size(if (compact) 32.dp else 36.dp),
         ) {
             Icon(
                 painter = painterResource(R.drawable.delete_24px),
                 contentDescription = stringResource(R.string.browser_delete_bookmark),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(if (compact) 16.dp else 18.dp),
             )
         }
     }
@@ -1436,6 +1882,7 @@ private fun MediaSheetContent(
             BrowserIconButton(
                 icon = R.drawable.ic_refresh,
                 description = stringResource(R.string.browser_media_rescan),
+                modifier = if (media.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier,
                 onClick = onRescan,
             )
             BrowserIconButton(
@@ -1578,7 +2025,11 @@ private fun BookmarksSheetContent(
     }
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        SheetHeader(title = stringResource(R.string.browser_bookmarks_title), onDismiss = onDismiss)
+        SheetHeader(
+            title = stringResource(R.string.browser_bookmarks_title),
+            onDismiss = onDismiss,
+            closeFocus = if (bookmarks.isEmpty()) firstFocus else null,
+        )
         Spacer(Modifier.height(8.dp))
         if (bookmarks.isEmpty()) {
             Text(
@@ -1649,7 +2100,11 @@ private fun TabsSheetContent(
     }
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        SheetHeader(title = stringResource(R.string.browser_tabs_title), onDismiss = onDismiss)
+        SheetHeader(
+            title = stringResource(R.string.browser_tabs_title),
+            onDismiss = onDismiss,
+            closeFocus = if (tabs.isEmpty()) firstFocus else null,
+        )
         Spacer(Modifier.height(8.dp))
         WhiteButton(text = stringResource(R.string.browser_new_tab), onClick = onNew)
         Spacer(Modifier.height(10.dp))
@@ -1718,7 +2173,11 @@ private fun LinkListSheetContent(
     }
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        SheetHeader(title = title, onDismiss = onDismiss)
+        SheetHeader(
+            title = title,
+            onDismiss = onDismiss,
+            closeFocus = if (items.isEmpty()) firstFocus else null,
+        )
         Spacer(Modifier.height(8.dp))
         if (items.isEmpty()) {
             Text(
@@ -1782,7 +2241,11 @@ private fun RecentMediaSheetContent(
     }
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        SheetHeader(title = stringResource(R.string.browser_recent_media), onDismiss = onDismiss)
+        SheetHeader(
+            title = stringResource(R.string.browser_recent_media),
+            onDismiss = onDismiss,
+            closeFocus = if (items.isEmpty()) firstFocus else null,
+        )
         Spacer(Modifier.height(8.dp))
         if (items.isEmpty()) {
             Text(
@@ -1910,14 +2373,19 @@ private fun SettingsSheetContent(
     thirdPartyCookies: Boolean,
     autoPlay: Boolean,
     saveRecent: Boolean,
+    autoRefreshSession: Boolean,
+    showAutoRefresh: Boolean,
     siteAllowed: Boolean,
+    antiAdblockBypassed: Boolean,
     onToggleAdBlock: () -> Unit,
+    onToggleAntiAdblockBypass: () -> Unit,
     onToggleFilterLists: () -> Unit,
     onToggleSponsorBlock: () -> Unit,
     onToggleDesktopUserAgent: () -> Unit,
     onToggleThirdPartyCookies: () -> Unit,
     onToggleAutoPlay: () -> Unit,
     onToggleSaveRecent: () -> Unit,
+    onToggleAutoRefreshSession: () -> Unit,
     onToggleSite: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -1933,6 +2401,7 @@ private fun SettingsSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .focusable()
             .padding(horizontal = 16.dp),
     ) {
         SheetHeader(title = stringResource(R.string.browser_settings_title), onDismiss = onDismiss)
@@ -1942,6 +2411,7 @@ private fun SettingsSheetContent(
             label = stringResource(R.string.browser_adblock),
             checked = adBlockEnabled,
             onCheckedChange = { onToggleAdBlock() },
+            modifier = Modifier.focusRequester(firstFocus),
         )
         BrowserSwitchRow(
             label = stringResource(R.string.browser_auto_play),
@@ -1953,6 +2423,19 @@ private fun SettingsSheetContent(
             checked = saveRecent,
             onCheckedChange = { onToggleSaveRecent() },
         )
+        if (showAutoRefresh) {
+            BrowserSwitchRow(
+                label = stringResource(R.string.browser_auto_refresh_session),
+                checked = autoRefreshSession,
+                onCheckedChange = { onToggleAutoRefreshSession() },
+            )
+            Text(
+                text = stringResource(R.string.browser_auto_refresh_session_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            )
+        }
         BrowserSwitchRow(
             label = stringResource(R.string.browser_filter_lists),
             checked = filterListsEnabled,
@@ -1978,6 +2461,17 @@ private fun SettingsSheetContent(
             checked = siteAllowed,
             onCheckedChange = { onToggleSite() },
         )
+        BrowserSwitchRow(
+            label = stringResource(R.string.browser_anti_adblock_bypass),
+            checked = antiAdblockBypassed,
+            onCheckedChange = { onToggleAntiAdblockBypass() },
+        )
+        Text(
+            text = stringResource(R.string.browser_anti_adblock_bypass_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+        )
 
         Text(
             text = stringResource(R.string.browser_filter_lists_note),
@@ -1995,7 +2489,7 @@ private fun SettingsSheetContent(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             WhiteButton(
                 text = stringResource(R.string.browser_bookmarks_title),
-                modifier = Modifier.weight(1f).focusOutline().let { it },
+                modifier = Modifier.weight(1f),
                 onClick = onOpenBookmarks,
             )
             WhiteButton(
@@ -2026,24 +2520,35 @@ private fun BrowserSwitchRow(
     label: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .clip(RoundedShape())
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable { onCheckedChange(!checked) }
+            .focusOutline()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
         )
-        Switch(checked = checked, onCheckedChange = { onCheckedChange(it) })
+        // The whole row handles the click, so the switch must not also consume it and toggle twice.
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
 @Composable
-private fun SheetHeader(title: String, onDismiss: () -> Unit) {
+private fun SheetHeader(
+    title: String,
+    onDismiss: () -> Unit,
+    closeFocus: FocusRequester? = null,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = title,
@@ -2054,6 +2559,7 @@ private fun SheetHeader(title: String, onDismiss: () -> Unit) {
         BrowserIconButton(
             icon = R.drawable.close_24px,
             description = stringResource(R.string.browser_close),
+            modifier = closeFocus?.let { Modifier.focusRequester(it) } ?: Modifier,
             onClick = onDismiss,
         )
     }

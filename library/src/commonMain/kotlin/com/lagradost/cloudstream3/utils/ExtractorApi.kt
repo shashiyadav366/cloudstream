@@ -45,6 +45,7 @@ import com.lagradost.cloudstream3.extractors.Dhtpre
 import com.lagradost.cloudstream3.extractors.Dokicloud
 import com.lagradost.cloudstream3.extractors.DoodCxExtractor
 import com.lagradost.cloudstream3.extractors.DoodLaExtractor
+import com.lagradost.cloudstream3.extractors.DoodLiExtractor
 import com.lagradost.cloudstream3.extractors.DoodPmExtractor
 import com.lagradost.cloudstream3.extractors.DoodShExtractor
 import com.lagradost.cloudstream3.extractors.DoodSoExtractor
@@ -76,6 +77,7 @@ import com.lagradost.cloudstream3.extractors.Fembed9hd
 import com.lagradost.cloudstream3.extractors.FileMoon
 import com.lagradost.cloudstream3.extractors.FileMoonIn
 import com.lagradost.cloudstream3.extractors.FileMoonSx
+import com.lagradost.cloudstream3.extractors.Filegram
 import com.lagradost.cloudstream3.extractors.FilemoonV2
 import com.lagradost.cloudstream3.extractors.Filesim
 import com.lagradost.cloudstream3.extractors.Firestream
@@ -229,11 +231,13 @@ import com.lagradost.cloudstream3.extractors.StreamSB9
 import com.lagradost.cloudstream3.extractors.StreamSilk
 import com.lagradost.cloudstream3.extractors.StreamTape
 import com.lagradost.cloudstream3.extractors.StreamTapeNet
+import com.lagradost.cloudstream3.extractors.StreamTapeTo
 import com.lagradost.cloudstream3.extractors.StreamTapeXyz
 import com.lagradost.cloudstream3.extractors.Watchadsontape
 import com.lagradost.cloudstream3.extractors.StreamWishExtractor
 import com.lagradost.cloudstream3.extractors.StreamhideCom
 import com.lagradost.cloudstream3.extractors.StreamhideTo
+import com.lagradost.cloudstream3.extractors.Slmaxed
 import com.lagradost.cloudstream3.extractors.Streamhub2
 import com.lagradost.cloudstream3.extractors.Streamlare
 import com.lagradost.cloudstream3.extractors.StreamoUpload
@@ -338,6 +342,11 @@ import com.lagradost.cloudstream3.extractors.OneFichierHost
 import com.lagradost.cloudstream3.extractors.DailyUploadsHost
 import com.lagradost.cloudstream3.extractors.GDirectHost
 import com.lagradost.cloudstream3.extractors.GDirectDashHost
+import com.lagradost.cloudstream3.extractors.FastDlHost
+import com.lagradost.cloudstream3.extractors.VCloudHost
+import com.lagradost.cloudstream3.extractors.VDriveHost
+import com.lagradost.cloudstream3.extractors.FilePressHost
+import com.lagradost.cloudstream3.extractors.FileBeeHost
 import com.lagradost.cloudstream3.extractors.VgmLinksHost
 import com.lagradost.cloudstream3.extractors.GDriveShareHost
 import com.lagradost.cloudstream3.extractors.HubDriveHost
@@ -970,17 +979,56 @@ suspend fun loadExtractor(
 }
 
 
+private fun normalizeHost(url: String): String = runCatching {
+    Url(url).host.lowercase().removePrefix("www.").trimEnd('.')
+}.getOrDefault("")
+
 private fun hostMatchesExtractor(currentUrl: String, mainUrl: String): Boolean {
-    val currentHost = runCatching { Url(currentUrl).host.lowercase().removePrefix("www.") }
-        .getOrDefault("")
-    val mainHost = runCatching { Url(mainUrl).host.lowercase().removePrefix("www.") }
-        .getOrDefault("")
+    val currentHost = normalizeHost(currentUrl)
+    val mainHost = normalizeHost(mainUrl)
     return mainHost.isNotBlank() &&
         (currentHost == mainHost || currentHost.endsWith(".$mainHost"))
 }
 
+private val directMediaUrlRegex = Regex(
+    """\.(?:mp4|m4v|mkv|webm|avi|mov|mpg|mpeg|ts|m2ts|mts|mpegts|m3u8|m3u|mpd|torrent)(?:[?#]|$)""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun isDirectMediaUrl(url: String): Boolean {
+    if (url.startsWith("magnet:", ignoreCase = true)) return true
+    val path = runCatching { Url(url).encodedPath.decodeURLPart() }.getOrNull() ?: return false
+    return directMediaUrlRegex.containsMatchIn(path)
+}
+
+/** Runs one extractor and reports whether it actually produced a playable link. */
+private suspend fun tryExtractor(
+    extractor: ExtractorApi,
+    currentUrl: String,
+    referer: String?,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit,
+): Boolean {
+    var emittedLinks = 0
+    val countingCallback: (ExtractorLink) -> Unit = { link ->
+        emittedLinks++
+        callback(link)
+    }
+    return try {
+        extractor.getUrl(currentUrl, referer, subtitleCallback, countingCallback)
+        emittedLinks > 0
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logError(e)
+        emittedLinks > 0
+    }
+}
+
 /**
- * Tries to load the appropriate extractor based on link, returns true if any extractor is loaded.
+ * Tries to load the appropriate extractor based on link, returns true if a playable link was found.
+ * Every matching extractor is tried until one produces a link, so a dead redirector or a single
+ * failing mirror no longer blocks the remaining matches.
  * */
 @Throws(CancellationException::class)
 suspend fun loadExtractor(
@@ -994,45 +1042,38 @@ suspend fun loadExtractor(
 
     val currentUrl = unshortenLinkSafe(url)
     val compareUrl = currentUrl.lowercase().replace(schemaStripRegex, "")
+    // Plugins can install/uninstall while a browser request is being resolved. Copy the list
+    // under its lock so the two passes below never see a reallocated or partially updated list.
+    val extractors = extractorApis.withLock { extractorApis.toList() }
+    val tried = ArrayList<ExtractorApi>()
 
     // Iterate in reverse order so the new registered ExtractorApi takes priority
-    for (index in extractorApis.lastIndex downTo 0) {
-        val extractor = extractorApis[index]
-        if (compareUrl.startsWith(extractor.mainUrl.replace(schemaStripRegex, "")) ||
-            hostMatchesExtractor(currentUrl, extractor.mainUrl)
-        ) {
-            try {
-                extractor.getUrl(currentUrl, referer, subtitleCallback, callback)
-            } catch (e: Exception) {
-                logError(e)
-                // Rethrow if we have timed out
-                if (e is CancellationException) {
-                    throw e
-                }
-            }
-            return true
+    for (index in extractors.lastIndex downTo 0) {
+        val extractor = extractors[index]
+        val main = extractor.mainUrl.lowercase().replace(schemaStripRegex, "")
+        if (compareUrl.startsWith(main) || hostMatchesExtractor(currentUrl, extractor.mainUrl)) {
+            tried.add(extractor)
+            if (tryExtractor(extractor, currentUrl, referer, subtitleCallback, callback)) return true
         }
     }
 
-    // this is to match mirror domains - like example.com, example.net
-    for (index in extractorApis.lastIndex downTo 0) {
-        val extractor = extractorApis[index]
-        if (Levenshtein.partialRatio(
-                extractor.mainUrl,
-                currentUrl
-            ) > 80
-        ) {
-            try {
-                extractor.getUrl(currentUrl, referer, subtitleCallback, callback)
-            } catch (e: Exception) {
-                logError(e)
-                // Rethrow if we have timed out
-                if (e is CancellationException) {
-                    throw e
-                }
+    // Match mirror domains like example.com and example.net, but never repeat an exact match.
+    for (index in extractors.lastIndex downTo 0) {
+        val extractor = extractors[index]
+        if (extractor in tried) continue
+        if (Levenshtein.partialRatio(extractor.mainUrl, currentUrl) > 80 &&
+            tryExtractor(extractor, currentUrl, referer, subtitleCallback, callback)
+        ) return true
+    }
+
+    // A URL that already points at a media file is playable even when no site extractor exists.
+    if (isDirectMediaUrl(currentUrl)) {
+        callback(
+            newExtractorLink("Direct", "Direct", currentUrl, type = INFER_TYPE) {
+                this.referer = referer.orEmpty()
             }
-            return true
-        }
+        )
+        return true
     }
 
     return false
@@ -1043,6 +1084,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     Mp4Upload(),
     StreamTape(),
     StreamTapeNet(),
+    StreamTapeTo(),
     ShaveTape(),
     StreamTapeXyz(),
     Watchadsontape(),
@@ -1146,6 +1188,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     DoodToExtractor(),
     DoodSoExtractor(),
     DoodLaExtractor(),
+    DoodLiExtractor(),
     Dooood(),
     D0000d(),
     D000dCom(),
@@ -1220,6 +1263,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     FileMoon(),
     FileMoonSx(),
     FilemoonV2(),
+    Filegram(),
 
     Vido(),
     Linkbox(),
@@ -1277,6 +1321,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     YoutubeShortLinkExtractor(),
     YoutubeMobileExtractor(),
     YoutubeNoCookieExtractor(),
+    Slmaxed(),
     Streamlare(),
     PlayLtXyz(),
 
@@ -1406,6 +1451,11 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     DailyUploadsHost(),
     GDirectHost(),
     GDirectDashHost(),
+    FastDlHost(),
+    VCloudHost(),
+    VDriveHost(),
+    FilePressHost(),
+    FileBeeHost(),
     VgmLinksHost(),
     GDriveShareHost(),
     HubDriveHost(),
@@ -1444,11 +1494,8 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
 )
 
 
-fun getExtractorApiFromName(name: String): ExtractorApi {
-    for (api in extractorApis) {
-        if (api.name == name) return api
-    }
-    return extractorApis[0]
+fun getExtractorApiFromName(name: String): ExtractorApi = extractorApis.withLock {
+    extractorApis.firstOrNull { it.name == name } ?: extractorApis[0]
 }
 
 fun requireReferer(name: String): Boolean {

@@ -26,6 +26,8 @@ import com.lagradost.cloudstream3.syncproviders.AccountManager
 import com.lagradost.cloudstream3.syncproviders.providers.AniListApi.Companion.ANILIST_CACHED_LIST
 import com.lagradost.cloudstream3.syncproviders.providers.MALApi.Companion.MAL_CACHED_LIST
 import com.lagradost.cloudstream3.syncproviders.providers.KitsuApi.Companion.KITSU_CACHED_LIST
+import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
+import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.home.HomeCategorySettings
 import com.lagradost.cloudstream3.ui.home.ChildProviderSettings
 import com.lagradost.cloudstream3.ui.home.CustomHomeSources
@@ -213,6 +215,9 @@ object BackupUtils {
 
     @Suppress("UNCHECKED_CAST")
     private fun getBackup(context: Context): BackupFile {
+        // Snapshot the live browser session before reading preferences so Recently played entries
+        // keep working when this backup is restored on a tablet or TV.
+        BrowserSessionBackup.capture(context)
         val dataPrefs = context.getSharedPrefs().all
 
         // A Continue Watching entry is just a reference to a cached "header" (name, poster,
@@ -329,6 +334,11 @@ object BackupUtils {
             context.restoreMap(backupFile.datastore.float)
             context.restoreMap(backupFile.datastore.long)
             context.restoreMap(backupFile.datastore.stringSet)
+
+            // Put the saved browser cookies back into WebView so the source page can also refresh
+            // signed links. Direct playback from Recently played works from the saved headers even
+            // when the page itself is not reopened.
+            BrowserSessionBackup.restore(context)
         }
 
         // Make sure the library is fresh
@@ -666,6 +676,55 @@ object BackupUtils {
                 }
             }
         }
+    }
+
+    /**
+     * Refreshes only browser session cookies and Recently played from the configured backup URL.
+     * Used by TV/tablet where typing a URL or walking through a full restore is awkward. Library,
+     * settings, browsing history and tabs are left untouched.
+     */
+    fun Context.refreshBrowserSessionFromBackup(
+        silent: Boolean = false,
+        onComplete: (() -> Unit)? = null,
+    ) {
+        val path = getBackupUrl(this)
+        if (path.isNullOrBlank()) {
+            if (!silent) showToast(R.string.browser_session_no_backup_url)
+            onComplete?.invoke()
+            return
+        }
+        val context = this
+        ioSafe {
+            try {
+                val text = fetchPathText(context, path)
+                val backup = parseJson<BackupFile>(text)
+                restoreBrowserSessionOnly(context, backup)
+                if (!silent) main { showToast(R.string.browser_session_refreshed) }
+            } catch (e: Exception) {
+                logError(e)
+                if (!silent) {
+                    main {
+                        showToast(
+                            context.getString(R.string.browser_session_refresh_failed)
+                                .format(e.toString())
+                        )
+                    }
+                }
+            }
+            // Callers refresh their Recently played list only after the new session is stored.
+            onComplete?.let { callback -> main { callback() } }
+        }
+    }
+
+    private fun restoreBrowserSessionOnly(context: Context, backup: BackupFile) {
+        val keys = setOf(BrowserRecentMediaStore.BACKUP_KEY, BrowserSessionBackup.BACKUP_KEY)
+        val values = backup.datastore.string.orEmpty()
+        val editor = DataStore.editor(context)
+        values.forEach { (key, value) ->
+            if (key in keys) editor.setKeyRaw(key, value)
+        }
+        editor.apply()
+        BrowserSessionBackup.restore(context)
     }
 
     @Throws(IOException::class)

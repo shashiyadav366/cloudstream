@@ -15,21 +15,31 @@ import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.actions.temp.CloudStreamPackage
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newAudioFile
+import com.lagradost.cloudstream3.ui.browser.BrowserHistory
+import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
+import com.lagradost.cloudstream3.ui.browser.BrowserUrls
 import com.lagradost.cloudstream3.ui.browser.CompanionAudio
 import com.lagradost.cloudstream3.ui.browser.DetectedMedia
+import com.lagradost.cloudstream3.ui.browser.HostedLinkResolver
 import com.lagradost.cloudstream3.ui.browser.MediaKind
 import com.lagradost.cloudstream3.ui.browser.MediaSniffer
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE_BACKUP
+import com.lagradost.cloudstream3.utils.STANDALONE_MEDIA_API_NAME
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.evalJs
+import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.LinkBlocker
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.safefile.SafeFile
 import kotlinx.serialization.Serializable
@@ -58,8 +68,15 @@ class BrowserMediaLinkGenerator(
     private val posterUrl: String? = null,
     /** Browser page that exposed this stream, used to renew short-lived signed URLs. */
     private val sourcePageUrl: String? = null,
+    /** Original browser link used for browser-only history when an extractor rewrites the URL. */
+    private val historyUrl: String? = null,
+    /** Hosted share pages must be resolved by CloudStream extractors before playback. */
+    private val extractHosted: Boolean = false,
     id: Int?,
 ) : NoVideoGenerator(id) {
+    /** Key used by browser history and resume; never the rewritten CDN URL. */
+    val browserHistoryUrl: String get() = historyUrl?.takeIf { it.isNotBlank() } ?: url
+
     override suspend fun generateLinks(
         clearCache: Boolean,
         sourceTypes: Set<ExtractorLinkType>,
@@ -68,6 +85,20 @@ class BrowserMediaLinkGenerator(
         offset: Int,
         isCasting: Boolean
     ): Boolean {
+        if (extractHosted) {
+            var emitted = false
+            loadExtractor(
+                url,
+                sourcePageUrl,
+                { subtitle -> subtitleCallback(PlayerSubtitleHelper.getSubtitleData(subtitle)) }
+            ) { link ->
+                emitted = true
+                callback(link to null)
+            }
+            // Re-run on refresh too: hosted links rotate their signed CDN URLs.
+            if (emitted) return true
+        }
+
         val type = when (kind) {
             MediaKind.HLS -> ExtractorLinkType.M3U8
             MediaKind.DASH -> ExtractorLinkType.DASH
@@ -287,6 +318,88 @@ object OfflinePlaybackHelper {
         return true
     }
 
+    /**
+     * Opens a hosted link found or pasted inside the browser. These links are resolved by
+     * extractors, but their history and resume position stay inside the browser only.
+     */
+    fun playBrowserHostedLink(
+        activity: Activity,
+        url: String,
+        title: String,
+        pageUrl: String? = null,
+        thumbnailUrl: String? = null,
+    ): Boolean {
+        if (LinkBlocker.isBlocked(url)) return false
+        val name = title.trim().ifBlank { HostedLinkResolver.displayNameFor(url) ?: url }
+        val thumbnail = thumbnailUrl?.takeIf { it.isNotBlank() }
+            ?: HostedLinkResolver.thumbnailFor(url)
+        BrowserRecentMediaStore.add(
+            DetectedMedia(
+                url = url,
+                kind = MediaKind.VIDEO,
+                pageUrl = pageUrl,
+                name = name,
+                thumbnailUrl = thumbnail,
+                hosted = true,
+            ),
+            name,
+            thumbnail,
+        )
+        activity.navigate(
+            R.id.global_to_navigation_player, GeneratorPlayer.newInstance(
+                BrowserMediaLinkGenerator(
+                    url = url,
+                    name = name,
+                    kind = MediaKind.VIDEO,
+                    mimeType = MediaSniffer.mimeTypeFor(MediaKind.VIDEO),
+                    headers = emptyMap(),
+                    quality = Qualities.Unknown.value,
+                    posterUrl = thumbnail,
+                    sourcePageUrl = pageUrl,
+                    historyUrl = url,
+                    extractHosted = true,
+                    drmKey = null,
+                    id = url.hashCode(),
+                ), 0
+            ),
+            replacePlayerNavOptions
+        )
+        return true
+    }
+
+    /** True when this URL belongs to browser playback and must stay out of global history. */
+    fun isBrowserMediaUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        if (BrowserRecentMediaStore.get(url) != null) return true
+        if (BrowserHistory.getAll().any { BrowserUrls.samePage(it.url, url) }) return true
+        return getKey<StandaloneMediaCache>(BROWSER_MEDIA_CACHE_PREFIX + url.hashCode()) != null
+    }
+
+    /** Removes Continue Watching cards written before browser links were fully isolated. */
+    fun cleanupBrowserStandaloneHistory() {
+        val browserUrls = (
+            BrowserRecentMediaStore.getAll().map { it.url } +
+                BrowserHistory.getAll().map { it.url }
+            ).toHashSet()
+        DataStoreHelper.getAllResumeStates()?.forEach { resume ->
+            val headerKey = DataStoreHelper.headerCacheKey(resume.parentId, resume.sourcePlugin)
+            val header =
+                getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE, headerKey)
+                    ?: getKey<DownloadObjects.DownloadHeaderCached>(
+                        DOWNLOAD_HEADER_CACHE_BACKUP,
+                        headerKey
+                    )
+            if (header?.apiName != STANDALONE_MEDIA_API_NAME) return@forEach
+            if (browserUrls.none { BrowserUrls.samePage(it, header.url) }) return@forEach
+            DataStoreHelper.removeResumeWatching(
+                parentId = resume.parentId,
+                episodeId = resume.episodeId,
+                url = header.url,
+                sourcePlugin = resume.sourcePlugin,
+            )
+        }
+    }
+
     private fun browserHeaders(media: DetectedMedia): Map<String, String> {
         // Never replay a Range captured from the site's player: the player and downloader choose
         // their own byte ranges, and bounded ranges are rejected by some signed workers.
@@ -302,6 +415,29 @@ object OfflinePlaybackHelper {
                     headers["Referer"] = referer
                 }
             }
+        // Hotstar's CloudFront requests are tied to the site origin. The signed cookies come from
+        // the WebView session already stored in media.headers; these defaults complete the request.
+        if (MediaSniffer.isHotstarUrl(media.url)) {
+            headers.putIfAbsent("Origin", "https://www.hotstar.com")
+            val savedReferer = headers.entries.firstOrNull {
+                it.key.equals("Referer", ignoreCase = true)
+            }?.value
+            if (savedReferer.isNullOrBlank() || !MediaSniffer.isHotstarUrl(savedReferer)) {
+                headers["Referer"] = "https://www.hotstar.com/"
+            }
+        }
+        // AIV/Akamai DASH CDNs accept signed cookies only when the site origin is also present.
+        // Derive it from the page that exposed the stream; never invent a foreign origin.
+        if (MediaSniffer.isAivCdnUrl(media.url)) {
+            val origin = media.pageUrl?.takeIf(MediaSniffer::isHttpUrl)?.let { page ->
+                runCatching {
+                    val uri = Uri.parse(page)
+                    val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                    "${uri.scheme}://$host"
+                }.getOrNull()
+            }
+            origin?.takeIf { it.isNotBlank() }?.let { headers.putIfAbsent("Origin", it) }
+        }
         // Signed googlevideo URLs are bound to the browser origin that requested them.
         val host = runCatching { Uri.parse(media.url).host }.getOrNull().orEmpty()
         if (host.endsWith("googlevideo.com", ignoreCase = true)) {
@@ -330,7 +466,18 @@ object OfflinePlaybackHelper {
         val page = sourcePageUrl?.takeIf(MediaSniffer::isHttpUrl) ?: return null
         if (page.equals(currentUrl, ignoreCase = true)) return null
         val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
-        val currentMd5 = current.getQueryParameter("md5") ?: return null
+        val currentMd5 = current.getQueryParameter("md5")
+        // Hotstar/AIV CloudFront links are signed with Expires/Signature/Key-Pair-Id instead of
+        // md5. They need a separate refresh path that re-reads the page with the saved session.
+        if (currentMd5 == null && (
+                MediaSniffer.isHotstarUrl(currentUrl) ||
+                    MediaSniffer.isAivCdnUrl(currentUrl) ||
+                    current.host?.endsWith("cloudfront.net", ignoreCase = true) == true
+                )
+        ) {
+            return refreshCloudFrontSignedMedia(currentUrl, page, currentHeaders)
+        }
+        if (currentMd5 == null) return null
         val currentExpires = current.getQueryParameter("expires")?.toLongOrNull() ?: return null
         val currentPath = current.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty()
         if (currentPath.isBlank() || currentPath == "/") return null
@@ -394,6 +541,101 @@ object OfflinePlaybackHelper {
         }
         // Continue Watching still points at the old URL. Cache the renewed details under both
         // keys so replaying that card does not send the expired token back to the player.
+        val oldCacheKey = BROWSER_MEDIA_CACHE_PREFIX + currentUrl.hashCode()
+        getKey<StandaloneMediaCache>(oldCacheKey)?.let { cached ->
+            val updated = cached.copy(url = freshUrl, headers = freshHeaders)
+            setKey(oldCacheKey, updated)
+            setKey(BROWSER_MEDIA_CACHE_PREFIX + freshUrl.hashCode(), updated)
+        }
+        return freshUrl to freshHeaders
+    }
+
+    /**
+     * Renews a CloudFront signed media URL (Expires/Signature/Key-Pair-Id) from the page that
+     * discovered it.
+     *
+     * Hotstar and AIV sign their manifests with cookies bound to the site session. Reloading the
+     * source page with the saved cookies can expose a newer signed URL. Only a still-valid URL
+     * that expires later than the saved one is accepted, so an expired session is never recreated
+     * here — the user must get a fresh backup from a device that can still open the site.
+     */
+    private suspend fun refreshCloudFrontSignedMedia(
+        currentUrl: String,
+        page: String,
+        currentHeaders: Map<String, String>,
+    ): Pair<String, Map<String, String>>? {
+        val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
+        val currentExpires = current.getQueryParameter("Expires")?.toLongOrNull()
+        val currentPath = current.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty()
+        if (currentPath.isBlank() || currentPath == "/") return null
+
+        val userAgent = currentHeaders.entries.firstOrNull {
+            it.key.equals("User-Agent", ignoreCase = true)
+        }?.value?.takeIf { it.isNotBlank() } ?: USER_AGENT
+        val pageUri = runCatching { Uri.parse(page) }.getOrNull()
+        val pageHost = pageUri?.host?.takeIf { it.isNotBlank() }
+        val pageOrigin = if (pageHost != null) {
+            "${pageUri?.scheme?.takeIf { it.isNotBlank() } ?: "https"}://$pageHost"
+        } else null
+        val pageHeaders = buildMap {
+            put("User-Agent", userAgent)
+            put("Referer", page)
+            pageOrigin?.let { put("Origin", it) }
+            runCatching { CookieManager.getInstance().getCookie(page) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { put("Cookie", it) }
+        }
+        val html = runCatching { app.get(page, headers = pageHeaders).text }.getOrNull()
+            ?: return null
+        val decoded = html.replace("\\/", "/")
+            .replace("&amp;", "&")
+            .replace("&#38;", "&")
+            .replace("&#x26;", "&", ignoreCase = true)
+
+        val nowSeconds = System.currentTimeMillis() / 1000L
+        val fresh = Regex("""(?:https?:)?//[^\s"'<>\\]+""")
+            .findAll(decoded)
+            .mapNotNull { match ->
+                val raw = match.value.trimEnd(')', ']', '}', ',', ';')
+                val absolute = when {
+                    raw.startsWith("http://", ignoreCase = true) ||
+                            raw.startsWith("https://", ignoreCase = true) -> raw
+                    raw.startsWith("//") -> "https:$raw"
+                    else -> return@mapNotNull null
+                }
+                val uri = runCatching { Uri.parse(absolute) }.getOrNull() ?: return@mapNotNull null
+                if (uri.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty() != currentPath) {
+                    return@mapNotNull null
+                }
+                val expires = uri.getQueryParameter("Expires")?.toLongOrNull()
+                    ?: return@mapNotNull null
+                // Only reuse a link that is still valid and expires later than the saved one.
+                if (expires <= nowSeconds) return@mapNotNull null
+                if (currentExpires != null && expires <= currentExpires) return@mapNotNull null
+                if (uri.getQueryParameter("Signature").isNullOrBlank() ||
+                    uri.getQueryParameter("Key-Pair-Id").isNullOrBlank()
+                ) return@mapNotNull null
+                expires to absolute
+            }
+            .maxByOrNull { it.first } ?: return null
+
+        val freshUrl = fresh.second
+        if (freshUrl.equals(currentUrl, ignoreCase = true)) return null
+        val freshHeaders = currentHeaders.toMutableMap().apply {
+            put("Referer", page)
+            if (none { it.key.equals("User-Agent", ignoreCase = true) }) {
+                put("User-Agent", userAgent)
+            }
+            pageOrigin?.let { origin ->
+                if (none { it.key.equals("Origin", ignoreCase = true) }) put("Origin", origin)
+            }
+            // Replace a stale saved cookie with the one the WebView still holds for this page.
+            runCatching { CookieManager.getInstance().getCookie(page) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { put("Cookie", it) }
+        }
         val oldCacheKey = BROWSER_MEDIA_CACHE_PREFIX + currentUrl.hashCode()
         getKey<StandaloneMediaCache>(oldCacheKey)?.let { cached ->
             val updated = cached.copy(url = freshUrl, headers = freshHeaders)

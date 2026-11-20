@@ -34,6 +34,7 @@ import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.noneApi
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.randomApi
+import com.lagradost.cloudstream3.ui.player.OfflinePlaybackHelper
 import com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_FOCUSED
@@ -49,6 +50,7 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE_BACKUP
+import com.lagradost.cloudstream3.utils.STANDALONE_MEDIA_API_NAME
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getCurrentAccount
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getViewPos
@@ -157,6 +159,11 @@ class HomeViewModel : ViewModel() {
                 // Once a title has a per-plugin card, hide the legacy shared card for the
                 // same title so it does not linger as a duplicate.
                 ?.filterNot { it.sourcePlugin == null && it.parentId in scopedParentIds }
+                // Browser videos and pasted browser links must never appear in the app-wide row.
+                ?.filterNot {
+                    it.apiName == STANDALONE_MEDIA_API_NAME &&
+                            OfflinePlaybackHelper.isBrowserMediaUrl(it.url)
+                }
                 ?.distinctBy {
                     "${it.sourcePlugin.orEmpty()}|" +
                         it.url.ifBlank { "${it.apiName}|${it.name}" }

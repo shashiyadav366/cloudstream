@@ -48,11 +48,14 @@
     <string name="browser">Browser</string>
     <string name="browser_start_title">CloudStream Browser</string>
     <string name="browser_start_subtitle">Browse with ads and ad redirects blocked. YouTube and website videos play directly in CloudStream.</string>
-    <string name="browser_address_hint">Search or enter a website</string>
+    <string name="browser_address_hint">Search or enter URL</string>
+    <string name="browser_quick_actions">Quick actions</string>
     <string name="browser_back">Back</string>
     <string name="browser_forward">Forward</string>
     <string name="browser_reload">Reload</string>
     <string name="browser_stop">Stop loading</string>
+    <string name="browser_scroll_up">Scroll page up</string>
+    <string name="browser_scroll_down">Scroll page down</string>
     <string name="browser_new_tab">New tab</string>
     <string name="browser_bookmark_add">Save this site</string>
     <string name="browser_bookmark_remove">Remove saved site</string>
@@ -96,6 +99,8 @@
     <string name="browser_media_unavailable">This stream is unavailable or blocked by the site. Open its page in the browser to get a fresh link.</string>
     <string name="browser_media_unsupported_youtube_stream">This YouTube stream uses the new UMP/SABR format, which CloudStream cannot play directly. Open the YouTube video page or use the YouTube provider instead.</string>
     <string name="browser_media_short_segment" formatted="true">This is a single short video segment (about %1$d s). Open the site page to play the full stream.</string>
+    <string name="browser_media_segment_unsupported">This is only one video segment, not a complete video. Open the site page or a master playlist to play the full stream.</string>
+    <string name="browser_media_hotstar_session_required">This Hotstar link needs a signed session. Open Hotstar in the browser, sign in, and play from the site page.</string>
     <string name="browser_audio_only_track">This is an audio-only track and its main playlist was not found. Open the site page to play the full video.</string>
     <string name="browser_direct_media_title">Ready to play in CloudStream</string>
     <string name="browser_direct_media_hint">This is a direct stream link. It will not start by itself; press play when you are ready.</string>
@@ -111,6 +116,12 @@
     <string name="browser_history_empty">No browsing history yet.</string>
     <string name="browser_recent_media">Recently played</string>
     <string name="browser_recent_media_empty">No videos played from the browser yet.</string>
+    <string name="browser_refresh_session">Refresh session</string>
+    <string name="browser_session_no_backup_url">Set a backup URL first</string>
+    <string name="browser_session_refreshed">Browser session refreshed</string>
+    <string name="browser_session_refresh_failed" formatted="true">Could not refresh browser session: %s</string>
+    <string name="browser_auto_refresh_session">Auto refresh browser session</string>
+    <string name="browser_auto_refresh_session_note">On TV and tablet, silently use the newest backup URL to keep Recently played ready.</string>
     <string name="browser_save_recent">Save recently played videos</string>
     <string name="browser_recent_saving_enabled">Recently played saving enabled</string>
     <string name="browser_recent_saving_disabled">Recently played saving disabled</string>
@@ -131,6 +142,10 @@
     <string name="browser_reload_for_user_agent">Reload the page to apply the new user agent</string>
     <string name="browser_third_party_cookies">Allow third-party cookies</string>
     <string name="browser_allow_site">Allow ads on this site</string>
+    <string name="browser_anti_adblock_bypass">Bypass anti-adblock checks</string>
+    <string name="browser_anti_adblock_bypass_note">Clears saved adblock state for this site and reloads. Works even when AdBlock is off.</string>
+    <string name="browser_anti_adblock_bypass_enabled">Anti-adblock bypass enabled</string>
+    <string name="browser_anti_adblock_bypass_disabled">Anti-adblock bypass disabled</string>
     <string name="browser_clear_data">Clear browsing data</string>
     <string name="browser_data_cleared">Browsing data cleared</string>
     <string name="browser_media_download">Download</string>
