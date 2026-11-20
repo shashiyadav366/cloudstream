@@ -44,6 +44,8 @@ data class DetectedMedia(
     val thumbnailUrl: String? = null,
     /** Hosted page/embed resolved by CloudStream extractors instead of played as a raw file. */
     val hosted: Boolean = false,
+    /** Seconds reported by the page's video element; used to hide short ad clips from the list. */
+    val durationSeconds: Double = 0.0,
 )
 
 data class MediaCandidate(
@@ -54,6 +56,8 @@ data class MediaCandidate(
     val isFallback: Boolean = false,
     /** The page's media element for this URL was actually playing at snapshot time. */
     val playing: Boolean = false,
+    /** Seconds reported by the page's media element; 0 when unknown or live. */
+    val durationSeconds: Double = 0.0,
 )
 
 /**
@@ -574,7 +578,8 @@ object MediaSniffer {
                     isIndividualTsSegment(candidate.url) ||
                     isInitSegment(candidate.url) ||
                     candidate.isFallback ||
-                    isLikelyAd(candidate, pageUrl)
+                    isLikelyAd(candidate, pageUrl) ||
+                    isShortClip(candidate)
         }
         // When the only detected URL is an audio rendition (for example index-a1.m3u8), keep it
         // visible so Play can recover its master playlist instead of leaving a dead end.
@@ -584,7 +589,8 @@ object MediaSniffer {
                         isIndividualTsSegment(candidate.url) ||
                         isInitSegment(candidate.url) ||
                         candidate.isFallback ||
-                        isLikelyAd(candidate, pageUrl)
+                        isLikelyAd(candidate, pageUrl) ||
+                        isShortClip(candidate)
             }
         }
         return visible.filter { candidate -> seen.add(displayIdentity(candidate)) }.take(limit)
@@ -594,6 +600,10 @@ object MediaSniffer {
         "(?i)(^|[/_-])(ads?|advert|advertising|advertisement|sponsor|sponsored|" +
                 "preroll|midroll|postroll|bumper|commercial|promo|vast|vpaid)([/_-]|\$|\\d)"
     )
+
+    /** Page-reported clips of a few seconds are ad creatives/bumpers, not a playable movie. */
+    private fun isShortClip(media: DetectedMedia): Boolean =
+        media.durationSeconds in 0.001..15.0
 
     private fun isLikelyAd(media: DetectedMedia, pageUrl: String?): Boolean {
         if (AdBlockEngine.isAdResource(media.url, pageUrl ?: media.pageUrl)) return true
@@ -702,6 +712,9 @@ object MediaSniffer {
                     license = if (entry is JSONObject) entry.optString("license", null) else null,
                     isFallback = entry is JSONObject && entry.optBoolean("fallback", false),
                     playing = entry is JSONObject && entry.optBoolean("playing", false),
+                    durationSeconds = if (entry is JSONObject) {
+                        runCatching { entry.optDouble("duration", 0.0) }.getOrDefault(0.0)
+                    } else 0.0,
                 )
             }
             MediaSnapshot(
@@ -1074,7 +1087,7 @@ object MediaSniffer {
               return out;
             } catch (e) { return String(value || ''); }
           }
-          function add(value, type, key, fallback, playing, license) {
+          function add(value, type, key, fallback, playing, license, duration) {
             try {
               if (!value) return;
               var text = decodeSealed(value);
@@ -1093,6 +1106,7 @@ object MediaSniffer {
               if (license && !found.license) found.license = license;
               if (fallback) found.fallback = true;
               if (playing) found.playing = true;
+              if (duration && !found.duration) found.duration = duration;
             } catch (e) { }
           }
           function absolute(value) {
@@ -1192,8 +1206,12 @@ object MediaSniffer {
                 for (var n = 0; n < nodes.length; n++) {
                   var el = nodes[n];
                   var isPlaying = !el.paused && (el.currentTime > 0 || el.readyState >= 3);
-                  add(absolute(el.currentSrc), '', '', false, isPlaying);
-                  add(absolute(el.src), el.type || '', '', false, isPlaying);
+                  var dur = 0;
+                  try {
+                    if (isFinite(el.duration) && el.duration > 0) dur = el.duration;
+                  } catch (e) { }
+                  add(absolute(el.currentSrc), '', '', false, isPlaying, '', dur);
+                  add(absolute(el.src), el.type || '', '', false, isPlaying, '', dur);
                 }
 
                 // Players often park the real source in data-* attributes until playback starts.

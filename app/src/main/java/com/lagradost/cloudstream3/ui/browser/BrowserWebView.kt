@@ -430,7 +430,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                     drmKey = candidate.drmKey,
                     licenseUrl = candidate.license?.takeIf { it.isNotBlank() } ?: snapshot.license,
                     thumbnailUrl = snapshot.thumbnailUrl,
-                ) ?: return@forEach
+                )?.copy(durationSeconds = candidate.durationSeconds) ?: return@forEach
                 // The URL may have been discovered long before the user pressed play. Keep its
                 // discovery time for ranking, but record when playback actually began so autoplay
                 // is gated on the user's action rather than on URL detection.

@@ -27,6 +27,16 @@ object HostedLinkResolver {
         "ts", "m2ts", "mts", "mpegts", "m3u8", "m3u", "mpd",
     )
 
+    /**
+     * Analytics/beacon paths on otherwise valid hosted-media domains. Facebook's `/tr/` pixel is
+     * requested on almost every page and is never a playable video, so it must not show up in the
+     * browser's media detector.
+     */
+    private val trackingPathPrefixes = listOf(
+        "/tr", "/track", "/pixel", "/beacon", "/analytics",
+        "/collect", "/pageview", "/telemetry", "/stats",
+    )
+
     // MovieLink's bare HLS/MP4 endpoints have no file extension. They are streams, not share
     // pages, and must stay on the browser's direct-playback path (with the page's headers).
     private val directStreamPaths = listOf(
@@ -77,6 +87,11 @@ object HostedLinkResolver {
         val host = uri.host?.lowercase()?.removePrefix("www.")?.trimEnd('.') ?: return false
         val path = uri.path.orEmpty().lowercase()
         val query = uri.query.orEmpty().lowercase()
+        // Beacons like facebook.com/tr/ are not share pages, even though their host is valid.
+        if (trackingPathPrefixes.any { prefix ->
+                path == prefix || path.startsWith("$prefix/")
+            }
+        ) return false
         if (fileHostTokens.any(host::contains)) return true
         if (isRegisteredExtractorHost(host)) return true
         return when (host) {
