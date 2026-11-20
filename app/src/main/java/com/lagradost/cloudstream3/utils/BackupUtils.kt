@@ -26,6 +26,7 @@ import com.lagradost.cloudstream3.syncproviders.AccountManager
 import com.lagradost.cloudstream3.syncproviders.providers.AniListApi.Companion.ANILIST_CACHED_LIST
 import com.lagradost.cloudstream3.syncproviders.providers.MALApi.Companion.MAL_CACHED_LIST
 import com.lagradost.cloudstream3.syncproviders.providers.KitsuApi.Companion.KITSU_CACHED_LIST
+import com.lagradost.cloudstream3.ui.browser.BrowserRecentMedia
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.home.HomeCategorySettings
@@ -104,6 +105,10 @@ object BackupUtils {
         ANILIST_CACHED_LIST,
         MAL_CACHED_LIST,
         KITSU_CACHED_LIST,
+
+        // Deletions are a local decision; they must not travel with a backup, otherwise the
+        // same links would stay hidden on every device that restores it.
+        BrowserRecentMediaStore.DELETED_KEY,
 
         // The plugins themselves are not backed up
         PLUGINS_KEY,
@@ -717,13 +722,18 @@ object BackupUtils {
     }
 
     private fun restoreBrowserSessionOnly(context: Context, backup: BackupFile) {
-        val keys = setOf(BrowserRecentMediaStore.BACKUP_KEY, BrowserSessionBackup.BACKUP_KEY)
         val values = backup.datastore.string.orEmpty()
         val editor = DataStore.editor(context)
         values.forEach { (key, value) ->
-            if (key in keys) editor.setKeyRaw(key, value)
+            if (key == BrowserSessionBackup.BACKUP_KEY) editor.setKeyRaw(key, value)
         }
         editor.apply()
+        // Merge instead of overwrite: links played on this device must survive a refresh, and
+        // links the user deleted here must stay deleted.
+        val restoredRecent = values[BrowserRecentMediaStore.BACKUP_KEY]
+            ?.let { raw -> runCatching { parseJson<List<BrowserRecentMedia>>(raw) }.getOrNull() }
+            .orEmpty()
+        BrowserRecentMediaStore.mergeRestored(restoredRecent)
         BrowserSessionBackup.restore(context)
     }
 

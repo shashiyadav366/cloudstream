@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -629,6 +630,22 @@ object BrowserScreen : Screen {
         }
 
         manager.onAutoPlay = { media -> playMedia(media) }
+
+        manager.onVideoPlayed = { media ->
+            // Pages that play video themselves never reach playMedia(), which is the only place
+            // that used to save Recent. Keep those plays in the browser-only list too.
+            val title = media.name?.takeIf { it.isNotBlank() }
+                ?: pageTitle.takeIf { it.isNotBlank() }
+                ?: HostedLinkResolver.displayNameFor(media.url)
+                ?: BrowserUrls.displayHost(media.url)
+            BrowserRecentMediaStore.add(
+                media,
+                title,
+                media.thumbnailUrl,
+                media.kind == MediaKind.HLS && MediaSniffer.isLiveHls(media.url),
+            )
+            refreshCollections()
+        }
 
         fun downloadMedia(media: DetectedMedia) {
             val targetActivity = activity ?: return
@@ -1863,8 +1880,12 @@ private fun MediaSheetContent(
     onRescan: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    val firstCardFocused = remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        if (isTv) runCatching { firstFocus.requestFocus() }
+        if (isTv) {
+            delay(120)
+            runCatching { firstFocus.requestFocus() }
+        }
     }
 
     Column(
@@ -1882,12 +1903,14 @@ private fun MediaSheetContent(
             BrowserIconButton(
                 icon = R.drawable.ic_refresh,
                 description = stringResource(R.string.browser_media_rescan),
-                modifier = if (media.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier,
+                modifier = (if (media.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier)
+                    .focusOutline(),
                 onClick = onRescan,
             )
             BrowserIconButton(
                 icon = R.drawable.close_24px,
                 description = stringResource(R.string.browser_close),
+                modifier = Modifier.focusOutline(),
                 onClick = onDismiss,
             )
         }
@@ -1932,9 +1955,23 @@ private fun MediaSheetContent(
                         .clip(RoundedShape())
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .focusOutline()
+                    if (index == 0) {
+                        // focusRequester must come before the clickable/focusable node it targets.
+                        cardModifier = cardModifier
+                            .focusRequester(firstFocus)
+                            // The sheet opens before LazyColumn has laid out its first item.
+                            // Move d-pad focus as soon as that card exists so the remote can
+                            // reach and activate the detected video instead of the page behind.
+                            .onGloballyPositioned {
+                                if (isTv && !firstCardFocused.value) {
+                                    firstCardFocused.value = true
+                                    runCatching { firstFocus.requestFocus() }
+                                }
+                            }
+                    }
+                    cardModifier = cardModifier
                         .clickable { onPlay(item) }
                         .padding(12.dp)
-                    if (index == 0) cardModifier = cardModifier.focusRequester(firstFocus)
 
                     Column(modifier = cardModifier) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1978,12 +2015,14 @@ private fun MediaSheetContent(
                             BrowserIconButton(
                                 icon = R.drawable.copy_all_24px,
                                 description = stringResource(R.string.browser_media_copy),
+                                modifier = Modifier.focusOutline(),
                                 onClick = { onCopy(item.url) },
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             BrowserIconButton(
                                 icon = R.drawable.ic_baseline_open_in_new_24,
                                 description = stringResource(R.string.browser_media_open),
+                                modifier = Modifier.focusOutline(),
                                 onClick = { onOpen(item.url) },
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1992,13 +2031,13 @@ private fun MediaSheetContent(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             WhiteButton(
                                 text = stringResource(R.string.browser_media_play),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).focusOutline(),
                                 onClick = { onPlay(item) },
                             )
                             if (item.kind != MediaKind.DASH) {
                                 WhiteButton(
                                     text = stringResource(R.string.browser_media_download),
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).focusOutline(),
                                     onClick = { onDownload(item) },
                                 )
                             }

@@ -596,6 +596,17 @@ object MediaSniffer {
         return visible.filter { candidate -> seen.add(displayIdentity(candidate)) }.take(limit)
     }
 
+    /**
+     * True for a real video the page's own player started. Uses the same ad and short-clip
+     * filters as the media sheet so prerolls and bumpers never become Recently played cards.
+     */
+    fun isPlayableRecentCandidate(media: DetectedMedia, pageUrl: String? = null): Boolean {
+        if (media.kind == MediaKind.AUDIO || isProbablyAudioOnly(media)) return false
+        if (isIndividualTsSegment(media.url) || isInitSegment(media.url)) return false
+        if (isLikelyAd(media, pageUrl) || isShortClip(media)) return false
+        return true
+    }
+
     private val adPathPart = Regex(
         "(?i)(^|[/_-])(ads?|advert|advertising|advertisement|sponsor|sponsored|" +
                 "preroll|midroll|postroll|bumper|commercial|promo|vast|vpaid)([/_-]|\$|\\d)"
@@ -645,6 +656,11 @@ object MediaSniffer {
         val mergedLicenseHeaders = existing.drmLicenseHeaders + incoming.drmLicenseHeaders
         val mergedAt = maxOf(existing.detectedAt, incoming.detectedAt)
         val mergedPlaybackAt = maxOf(existing.playbackAt, incoming.playbackAt)
+        // Snapshot observations carry the page's real duration; network requests carry headers.
+        // Keep both or ad/short-clip filtering would lose the page-reported duration.
+        val mergedDuration = if (incoming.durationSeconds > 0.0) {
+            incoming.durationSeconds
+        } else existing.durationSeconds
         val merged = if (incoming.headers.size > existing.headers.size || incoming.drmLicenseUrl != null) {
             incoming.copy(
                 pageUrl = incoming.pageUrl ?: existing.pageUrl,
@@ -657,6 +673,7 @@ object MediaSniffer {
                 detectedAt = mergedAt,
                 isFallback = incoming.isFallback && existing.isFallback,
                 playbackAt = mergedPlaybackAt,
+                durationSeconds = mergedDuration,
                 thumbnailUrl = incoming.thumbnailUrl ?: existing.thumbnailUrl,
                 // Concrete media evidence beats a DOM share-page guess for the same URL.
                 hosted = incoming.hosted && existing.hosted,
@@ -670,6 +687,7 @@ object MediaSniffer {
                 detectedAt = mergedAt,
                 isFallback = incoming.isFallback && existing.isFallback,
                 playbackAt = mergedPlaybackAt,
+                durationSeconds = mergedDuration,
                 thumbnailUrl = incoming.thumbnailUrl ?: existing.thumbnailUrl,
                 hosted = incoming.hosted && existing.hosted,
             )

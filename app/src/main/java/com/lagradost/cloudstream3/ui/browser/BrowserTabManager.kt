@@ -47,6 +47,8 @@ class BrowserTabState(
     var drmLicenseHeaders by mutableStateOf<Map<String, String>>(emptyMap())
     /** Set only after the page/embed reports real playback; gates URL-only autoplay. */
     var playbackStartedAt by mutableStateOf(0L)
+    /** Avoids writing the same site-player playback to Recently played more than once. */
+    var recentNotifiedUrl: String? = null
     var lastContentUrl: String = ""
     var adRecoveryRetries by mutableStateOf(0)
     val history = mutableStateListOf<BrowserVisit>()
@@ -81,6 +83,8 @@ class BrowserTabManager(context: Context) {
 
     var onAppLink: ((String) -> Unit)? = null
     var onAutoPlay: ((DetectedMedia) -> Unit)? = null
+    /** Site-player playback also belongs in browser-only Recently played. */
+    var onVideoPlayed: ((DetectedMedia) -> Unit)? = null
 
     init {
         val saved = BrowserSettings.savedTabs()
@@ -196,6 +200,7 @@ class BrowserTabManager(context: Context) {
         tab.autoPlayTriggered = false
         tab.isDirectMedia = false
         tab.playbackStartedAt = 0L
+        tab.recentNotifiedUrl = null
         tab.adRecoveryRetries = 0
         tab.drmLicenseUrl = null
         tab.drmLicenseHeaders = emptyMap()
@@ -580,6 +585,7 @@ class BrowserTabManager(context: Context) {
             if (url != previousUrl) {
                 tab.autoPlayTriggered = false
                 tab.playbackStartedAt = 0L
+                tab.recentNotifiedUrl = null
                 tab.detectedMedia = emptyList()
             }
             SponsorBlock.videoIdFromUrl(url)?.let { loadSponsorBlock(it) }
@@ -589,6 +595,7 @@ class BrowserTabManager(context: Context) {
             val enriched = applyLicense(media)
             tab.detectedMedia = MediaSniffer.add(tab.detectedMedia, enriched)
             tab.adRecoveryRetries = 0
+            considerRecentPlayback()
             considerAutoPlay()
         }
 
@@ -604,7 +611,10 @@ class BrowserTabManager(context: Context) {
 
         override fun onPlaybackStateChanged(active: Boolean, startedAt: Long) {
             tab.playbackStartedAt = if (active && startedAt > 0L) startedAt else 0L
-            if (active) considerAutoPlay()
+            if (active) {
+                considerRecentPlayback()
+                considerAutoPlay()
+            }
         }
 
         override fun onAdBlocked(url: String) {
@@ -657,6 +667,27 @@ class BrowserTabManager(context: Context) {
                     tab.url = restored
                     view.rescanPage()
                 }
+            }
+        }
+
+        /**
+         * Sites often play video in their own WebView player, so the CloudStream Play button is
+         * never pressed. Save that real playback to browser-only Recently played as well.
+         */
+        private fun considerRecentPlayback() {
+            val handler = onVideoPlayed ?: return
+            val page = tab.url
+            val startedAt = tab.playbackStartedAt
+            if (page.isBlank() || startedAt <= 0L || page == tab.recentNotifiedUrl) return
+            val candidate = MediaSniffer.sort(tab.detectedMedia).firstOrNull { media ->
+                media.kind != MediaKind.AUDIO &&
+                        media.playbackAt >= startedAt - 1500L &&
+                        MediaSniffer.isPlayableRecentCandidate(media, page)
+            } ?: return
+            tab.recentNotifiedUrl = page
+            scope.launch {
+                delay(120)
+                if (activeTab?.id == tab.id) handler(candidate)
             }
         }
 

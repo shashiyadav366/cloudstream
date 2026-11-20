@@ -126,6 +126,17 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             pendingPauseCallback = null
         }
     }
+    /** Tablets can keep stale WebView tiles after a resize/resume; repaint twice, not in software. */
+    private val delayedRepaintRunnable = Runnable { postInvalidate() }
+
+    private fun requestFullRepaint() {
+        postInvalidateOnAnimation()
+        (parent as? android.view.View)?.postInvalidateOnAnimation()
+        if (largeScreen) {
+            mainHandler.removeCallbacks(delayedRepaintRunnable)
+            mainHandler.postDelayed(delayedRepaintRunnable, 120L)
+        }
+    }
     /** Playback can start long after page load, so keep observing while the tab is visible. */
     private val periodicSnapshotRunnable = object : Runnable {
         override fun run() {
@@ -175,7 +186,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 if (scrollY == oldScrollY) return@setOnScrollChangeListener
                 settleRedraw?.let { mainHandler.removeCallbacks(it) }
-                val runnable = Runnable { postInvalidateOnAnimation() }
+                val runnable = Runnable { requestFullRepaint() }
                 settleRedraw = runnable
                 mainHandler.postDelayed(runnable, 90L)
             }
@@ -482,7 +493,13 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         if (!nativePaused) return
         runCatching { onResume() }
         nativePaused = false
-        post { postInvalidateOnAnimation() }
+        requestFullRepaint()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        // A resize (sheet, keyboard, fullscreen) is the most common trigger for half-black tiles.
+        if (largeScreen && (w != oldw || h != oldh)) requestFullRepaint()
     }
 
     fun resumeBrowser() {

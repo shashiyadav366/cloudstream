@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.browser
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import kotlinx.serialization.Serializable
+import java.util.Locale
 
 @Serializable
 data class BrowserVisit(
@@ -48,11 +49,25 @@ object BrowserHistory {
 
 object BrowserRecentMediaStore {
     const val BACKUP_KEY = "browser_recent_media"
+    /** Local-only tombstones so a session refresh cannot resurrect deleted links. */
+    const val DELETED_KEY = "browser_recent_media_deleted"
     private const val KEY = BACKUP_KEY
     private const val LIMIT = 100
+    private const val TOMBSTONE_LIMIT = 300
     private const val FINISHED_PERCENT = 95L
 
     fun getAll(): List<BrowserRecentMedia> = getKey<List<BrowserRecentMedia>>(KEY).orEmpty()
+
+    private fun keyOf(url: String): String? =
+        BrowserUrls.cleanNavigationUrl(url)?.lowercase(Locale.ROOT)?.trimEnd('/')
+
+    private fun deletedKeys(): LinkedHashSet<String> =
+        getKey<List<String>>(DELETED_KEY).orEmpty()
+            .mapNotNull(::keyOf)
+            .toCollection(LinkedHashSet())
+
+    private fun setDeletedKeys(keys: Set<String>) =
+        setKey(DELETED_KEY, keys.toList().takeLast(TOMBSTONE_LIMIT))
 
     fun get(url: String): BrowserRecentMedia? =
         getAll().firstOrNull { BrowserUrls.samePage(it.url, url) }
@@ -65,6 +80,7 @@ object BrowserRecentMediaStore {
     ) {
         if (!BrowserSettings.saveRecentlyPlayed) return
         val clean = BrowserUrls.cleanNavigationUrl(media.url) ?: return
+        val key = keyOf(clean) ?: return
         val saved = getAll()
         val previous = saved.firstOrNull { BrowserUrls.samePage(it.url, clean) }
         val existing = saved.filterNot { BrowserUrls.samePage(it.url, clean) }.toMutableList()
@@ -88,6 +104,41 @@ object BrowserRecentMediaStore {
             )
         )
         setKey(KEY, existing.take(LIMIT))
+        // Playing it again is an explicit undo of an earlier deletion.
+        val deleted = deletedKeys()
+        if (key in deleted) setDeletedKeys(deleted - key)
+    }
+
+    /**
+     * Merges Recently played from a backup into this device's list.
+     *
+     * Replacing the list wholesale made links played on this device vanish when the TV/tablet
+     * session refresh ran and brought every deleted link back. Local entries win on ties, newer
+     * backup entries win on playedAt, and tombstones are always respected.
+     */
+    fun mergeRestored(backup: List<BrowserRecentMedia>) {
+        if (!BrowserSettings.saveRecentlyPlayed) return
+        val deleted = deletedKeys()
+        val byKey = LinkedHashMap<String, BrowserRecentMedia>()
+        getAll().forEach { item ->
+            keyOf(item.url)?.let { byKey[it] = item }
+        }
+        backup.forEach { item ->
+            val key = keyOf(item.url) ?: return@forEach
+            if (key in deleted) return@forEach
+            val local = byKey[key]
+            byKey[key] = when {
+                local == null -> item
+                item.playedAt >= local.playedAt -> item.copy(
+                    live = item.live || local.live,
+                    headers = item.headers.ifEmpty { local.headers },
+                    poster = item.poster ?: local.poster,
+                    pageUrl = item.pageUrl ?: local.pageUrl,
+                )
+                else -> local.copy(live = local.live || item.live)
+            }
+        }
+        setKey(KEY, byKey.values.sortedByDescending { it.playedAt }.take(LIMIT))
     }
 
     /** Keeps the exact position for this browser video so it can resume hours later. */
@@ -140,10 +191,16 @@ object BrowserRecentMediaStore {
     }
 
     fun remove(url: String) {
-        setKey(KEY, getAll().filterNot { BrowserUrls.samePage(it.url, url) })
+        val key = keyOf(url) ?: return
+        setKey(KEY, getAll().filterNot { keyOf(it.url) == key })
+        setDeletedKeys(deletedKeys() + key)
     }
 
-    fun clear() = setKey(KEY, emptyList<BrowserRecentMedia>())
+    fun clear() {
+        val keys = getAll().mapNotNull { keyOf(it.url) }.toSet()
+        setKey(KEY, emptyList<BrowserRecentMedia>())
+        setDeletedKeys(deletedKeys() + keys)
+    }
 }
 
 /**
