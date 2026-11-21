@@ -63,6 +63,7 @@
             android:defaultValue="true"
             android:icon="@drawable/ic_baseline_extension_24"
             android:key="@string/auto_update_plugins_key"
+            android:summary="@string/hard_refresh_plugins_summary"
             android:title="@string/automatic_plugin_updates" />
 
         <Preference

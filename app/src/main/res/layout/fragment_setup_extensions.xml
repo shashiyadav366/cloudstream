@@ -21,6 +21,15 @@
         android:gravity="center"
         android:text="@string/setup_extensions_subtext" />
 
+    <TextView
+        android:id="@+id/selection_info"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:textColor="?attr/grayTextColor"
+        android:textSize="12sp"
+        tools:text="10 selected" />
+
     <LinearLayout
         android:id="@+id/blank_repo_screen"
         android:layout_width="match_parent"
@@ -44,11 +53,11 @@
             android:text="@string/blank_repo_message"
             android:textSize="16sp" />
 
-<!--        <com.google.android.material.button.MaterialButton-->
-<!--            android:id="@+id/list_repositories"-->
-<!--            style="@style/WhiteButton"-->
-<!--            android:layout_width="wrap_content"-->
-<!--            android:text="@string/view_public_repositories_button" />-->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/add_extensions_btt"
+            style="@style/WhiteButton"
+            android:layout_width="wrap_content"
+            android:text="@string/setup_add_extensions" />
     </LinearLayout>
 
     <androidx.recyclerview.widget.RecyclerView
@@ -56,9 +65,9 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:nextFocusLeft="@id/prev_btt"
-        android:nextFocusRight="@id/next_btt"
+        android:nextFocusRight="@id/nsfw_btt"
         app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
-        tools:listitem="@layout/repository_item"
+        tools:listitem="@layout/setup_extension_item"
         tools:visibility="visible" />
 
     <LinearLayout
@@ -76,6 +85,24 @@
 <!--            android:layout_width="wrap_content"-->
 <!--            android:layout_gravity="center_vertical|end"-->
 <!--            android:text="@string/add_repository" />-->
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/nsfw_btt"
+            style="@style/BlackButton"
+            android:layout_width="wrap_content"
+            android:layout_gravity="center_vertical|end"
+            android:layout_marginEnd="8dp"
+            android:singleLine="true"
+            android:text="@string/setup_adult_extensions_off" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/install_selected_btt"
+            style="@style/WhiteButton"
+            android:layout_width="wrap_content"
+            android:layout_gravity="center_vertical|end"
+            android:layout_marginEnd="8dp"
+            android:singleLine="true"
+            android:text="@string/setup_install_selected_extensions" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/next_btt"

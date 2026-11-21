@@ -396,6 +396,7 @@ object SettingsUpdatesScreen : SearchableSettings {
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.SwitchPreference(
                         title = stringResource(R.string.automatic_plugin_updates),
+                        subtitle = stringResource(R.string.hard_refresh_plugins_summary),
                         icon = painterResource(R.drawable.extension_24px),
                         preference = settings.plugins.autoUpdate,
                     ),

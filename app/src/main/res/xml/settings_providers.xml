@@ -18,7 +18,7 @@
     <SwitchPreference
         android:icon="@drawable/ic_baseline_extension_24"
         android:key="@string/enable_nsfw_on_providers_key"
-        android:summary="@string/apply_on_restart"
+        android:summary="@string/enable_nsfw_on_providers_summary"
         android:title="@string/enable_nsfw_on_providers"
         app:defaultValue="false" />
 

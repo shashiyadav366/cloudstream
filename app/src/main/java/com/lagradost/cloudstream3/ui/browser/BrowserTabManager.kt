@@ -705,7 +705,8 @@ class BrowserTabManager(context: Context) {
                 val sincePlayback = startedAt - 1500L
                 val candidate = MediaSniffer.sort(tab.detectedMedia)
                     .firstOrNull { media ->
-                        media.kind != MediaKind.AUDIO && media.playbackAt >= sincePlayback
+                        media.kind != MediaKind.AUDIO && media.playbackAt >= sincePlayback &&
+                                MediaSniffer.isPlayableRecentCandidate(media, tab.url)
                     }
                 if (candidate == null) {
                     // Playback was reported before the stream request was seen; keep watching for

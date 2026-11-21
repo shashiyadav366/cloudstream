@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.PluginManager.getPluginPath
 import com.lagradost.cloudstream3.plugins.PluginWrapper
 import com.lagradost.cloudstream3.plugins.RepositoryManager
+import com.lagradost.cloudstream3.plugins.RepositoryManager.PREBUILT_REPOSITORIES
 import com.lagradost.cloudstream3.utils.txt
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.Coroutines.main
@@ -86,6 +87,93 @@ class PluginsViewModel : ViewModel() {
 
             return RepositoryManager.getRepoPlugins(repository)
                 ?.also { repositoryCache[repository.url] = it } ?: emptyList()
+        }
+
+        /** Clears the in-memory repository/plugin list cache before a hard refresh. */
+        fun clearRepositoryCache() {
+            repositoryCache.clear()
+        }
+
+        /** Every site extension published by the configured and prebuilt repositories. */
+        suspend fun getAvailablePlugins(): List<PluginWrapper> {
+            val plugins = mutableListOf<PluginWrapper>()
+            (RepositoryManager.getRepositories() + PREBUILT_REPOSITORIES)
+                .distinctBy { it.url }
+                .forEach { repository -> plugins.addAll(getPlugins(repository)) }
+            return plugins
+                .filter { it.plugin.url.isNotBlank() }
+                .distinctBy { it.plugin.url + it.plugin.internalName }
+        }
+
+        /**
+         * Installs only the explicitly selected extensions. Used by first-time setup so the user
+         * can choose which sites to download instead of installing every available one.
+         */
+        fun downloadSelected(
+            activity: Activity?,
+            plugins: List<PluginWrapper>,
+            onFinished: (() -> Unit)? = null
+        ) = ioSafe {
+            if (activity == null) return@ioSafe
+
+            val toInstall = plugins.filter { wrapper ->
+                !PluginManager.isPluginIgnored(
+                    wrapper.plugin.internalName,
+                    wrapper.plugin.url
+                ) && !isDownloaded(
+                    activity,
+                    wrapper.plugin.internalName,
+                    wrapper.repositoryData.url
+                )
+            }
+
+            main {
+                showToast(
+                    when {
+                        plugins.isEmpty() -> txt(R.string.no_plugins_found_error)
+                        toInstall.isEmpty() -> txt(
+                            R.string.batch_download_nothing_to_download_format,
+                            txt(R.string.plugin)
+                        )
+                        else -> txt(
+                            R.string.batch_download_start_format,
+                            toInstall.size,
+                            txt(if (toInstall.size == 1) R.string.plugin_singular else R.string.plugin)
+                        )
+                    },
+                    Toast.LENGTH_SHORT
+                )
+            }
+
+            val results = toInstall.amap { wrapper ->
+                PluginManager.downloadPlugin(
+                    activity,
+                    wrapper.plugin.url,
+                    wrapper.plugin.fileHash,
+                    wrapper.plugin.internalName,
+                    wrapper.repositoryData.url,
+                    wrapper.plugin.status != PROVIDER_STATUS_DOWN
+                )
+            }
+
+            results.main { installed ->
+                when {
+                    installed.any { it } -> showToast(
+                        txt(
+                            R.string.batch_download_finish_format,
+                            installed.count { it },
+                            txt(
+                                if (installed.count { it } == 1) R.string.plugin_singular
+                                else R.string.plugin
+                            )
+                        ),
+                        Toast.LENGTH_SHORT
+                    )
+
+                    installed.isNotEmpty() -> showToast(R.string.download_failed, Toast.LENGTH_SHORT)
+                }
+                onFinished?.invoke()
+            }
         }
 
         /**

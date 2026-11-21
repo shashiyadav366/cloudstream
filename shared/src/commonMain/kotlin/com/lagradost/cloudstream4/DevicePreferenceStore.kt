@@ -157,6 +157,11 @@ class ProviderPreferences(preferences: PreferenceStore) {
         "provider_lang_key", setOf(AllLanguagesName)
     )
 
+    /** Shared 18+ switch used by Settings, Search and Setup. */
+    val enableNsfw = preferences.getBoolean(
+        "enable_nsfw_on_providers_key", false
+    )
+
     val displayDubSub = preferences.getStringSet(
         "display_sub_key", defaultDub
     )

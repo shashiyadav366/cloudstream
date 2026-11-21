@@ -5,6 +5,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.plugins.NsfwPluginManager
 import com.lagradost.cloudstream4.rememberAppSettings
 import com.mihon.presentation.settings.Preference
 import com.mihon.presentation.settings.SearchableSettings
@@ -54,6 +55,16 @@ object SettingsCustomizationScreen : SearchableSettings {
                         subtitle = stringResource(R.string.live_cricket_events_summary),
                         icon = painterResource(R.drawable.ic_baseline_tv_24),
                         preference = settings.general.liveCricketEvents
+                    ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        title = stringResource(R.string.enable_nsfw_on_providers),
+                        subtitle = stringResource(R.string.enable_nsfw_on_providers_summary),
+                        icon = painterResource(R.drawable.ic_baseline_extension_24),
+                        preference = settings.provider.enableNsfw,
+                        onValueChanged = { enabled ->
+                            activity?.let { NsfwPluginManager.setNsfwMode(it, enabled) }
+                            true
+                        }
                     )
                 )
             ),

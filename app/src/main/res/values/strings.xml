@@ -616,7 +616,8 @@
     <string name="provider_lang_settings">Extension languages</string>
     <string name="app_layout">App Layout</string>
     <string name="preferred_media_settings">Preferred media</string>
-    <string name="enable_nsfw_on_providers">Enable NSFW on supported Extensions</string>
+    <string name="enable_nsfw_on_providers">Enable 18+ extensions</string>
+    <string name="enable_nsfw_on_providers_summary">Turns on all marked 18+ extensions. Turns them off and removes them when switched off.</string>
     <string name="subtitles_encoding">Subtitle encoding</string>
     <string name="category_providers">Providers</string>
     <string name="category_provider_test">Provider test</string>
@@ -795,6 +796,11 @@
     <string name="delete_repository">Delete repository</string>
     <string name="delete_plugin">Delete plugin</string>
     <string name="setup_extensions_subtext">Download the list of sites you want to use</string>
+    <string name="setup_install_selected_extensions">Install selected</string>
+    <string name="setup_add_extensions">Add extensions</string>
+    <string name="setup_extensions_selected_count" formatted="true">%1$d selected</string>
+    <string name="setup_adult_extensions_off">18+ Off</string>
+    <string name="setup_adult_extensions_on">18+ On</string>
     <string name="plugins_downloaded" formatted="true">Downloaded: %d</string>
     <string name="plugins_disabled" formatted="true">Disabled: %d</string>
     <string name="plugins_not_downloaded" formatted="true">Not downloaded: %d</string>
@@ -1016,6 +1022,10 @@
     <string name="starting_plugin_update_manually">Starting plugin update process!</string>
     <string name="plugins_updated_manually">Successfully updated %d plugin(s)</string>
     <string name="no_plugins_updated_manually">No plugins were updated.</string>
+    <string name="hard_refresh_plugins_summary">Also clears old extension files and caches when an update is found, so TV picks up fresh plugin versions.</string>
+    <string name="hard_refresh_plugins_start">Hard refresh started. Removing old plugins and caches.</string>
+    <string name="hard_refresh_plugins_install_format" formatted="true">Installing %1$d %2$s fresh</string>
+    <string name="hard_refresh_plugins_done_format" formatted="true">Hard refresh finished: %1$d of %2$d plugins installed</string>
     <string name="player_notification_channel_name">Player notifications</string>
     <string name="player_notification_channel_description">The player notification for controlling the playback from the background</string>
     <string name="subtitles_from_embedded">Embedded</string>

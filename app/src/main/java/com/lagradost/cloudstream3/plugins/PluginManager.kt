@@ -1100,6 +1100,16 @@ object PluginManager {
     }
 
     /**
+     * Hard-delete an installed plugin without the ignore-list guard. Used by the hard refresh
+     * action, which must remove every downloaded .cs3 before installing fresh copies.
+     */
+    suspend fun hardDeletePlugin(data: PluginData) {
+        unloadPlugin(data.filePath)
+        runCatching { File(data.filePath).delete() }
+        deletePluginData(data)
+    }
+
+    /**
      * DO NOT USE THIS IN A PLUGIN! It may case an infinite recursive loop lagging or crashing everyone's devices.
      * If you use it from a plugin, do not expect a stable jvmName, SO DO NOT USE IT!
      */

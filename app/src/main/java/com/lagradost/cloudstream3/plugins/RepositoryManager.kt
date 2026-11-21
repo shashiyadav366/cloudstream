@@ -188,19 +188,25 @@ object RepositoryManager {
         } else null
     }
 
-    suspend fun parseRepository(url: String): Repository? {
+    suspend fun parseRepository(url: String, cacheMinutes: Int = 15): Repository? {
         return safeAsync {
             // Take manifestVersion and such into account later
-            app.get(convertRawGitUrl(url), cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
-                .parsedSafe<Repository>()
+            app.get(
+                convertRawGitUrl(url),
+                cacheTime = cacheMinutes,
+                cacheUnit = TimeUnit.MINUTES
+            ).parsedSafe<Repository>()
         }
     }
 
-    private suspend fun parsePlugins(pluginUrls: String): List<SitePlugin> {
+    private suspend fun parsePlugins(pluginUrls: String, cacheMinutes: Int = 15): List<SitePlugin> {
         // Take manifestVersion and such into account later
         return try {
-            app.get(convertRawGitUrl(pluginUrls), cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
-                .parsed<Array<SitePlugin>>().toList()
+            app.get(
+                convertRawGitUrl(pluginUrls),
+                cacheTime = cacheMinutes,
+                cacheUnit = TimeUnit.MINUTES
+            ).parsed<Array<SitePlugin>>().toList()
         } catch (t: Throwable) {
             logError(t)
             emptyList()
@@ -208,12 +214,16 @@ object RepositoryManager {
     }
 
     /**
-     * Gets all plugins from repositories and pairs them with the repository url
+     * Gets all plugins from repositories and pairs them with the repository url.
+     * Pass cacheMinutes = 0 for a hard refresh that ignores the 15-minute HTTP cache.
      */
-    suspend fun getRepoPlugins(repositoryData: RepositoryData): List<PluginWrapper>? {
-        val repo = parseRepository(repositoryData.url) ?: return null
+    suspend fun getRepoPlugins(
+        repositoryData: RepositoryData,
+        cacheMinutes: Int = 15
+    ): List<PluginWrapper>? {
+        val repo = parseRepository(repositoryData.url, cacheMinutes) ?: return null
         val list = repo.pluginLists.amap { url ->
-            parsePlugins(url).map {
+            parsePlugins(url, cacheMinutes).map {
                 PluginWrapper(repo, repositoryData, it)
             }
         }.flatten()

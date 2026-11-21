@@ -1,9 +1,12 @@
 package com.lagradost.cloudstream3.plugins
 
 import android.app.Activity
+import android.content.Context
 import android.widget.Toast
+import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.CommonActivity.showToast
+import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity.Companion.afterPluginsLoadedEvent
 import com.lagradost.cloudstream3.PROVIDER_STATUS_DOWN
 import com.lagradost.cloudstream3.R
@@ -20,14 +23,34 @@ import java.io.File
 /**
  * Installs and removes every NSFW (18+) extension published by the configured repositories.
  *
- * This backs the NSFW toggle in global search: enabling it installs all available 18+
- * extensions, disabling it removes them again so a normal search never touches 18+ content.
- * A manual [NsfwPluginStore] mark always wins over the repository's own 18+ metadata.
+ * One shared switch controls this behavior from Settings, global Search and first-time Setup.
+ * Enabling it installs all available 18+ extensions; disabling it removes them again so a normal
+ * search never touches 18+ content. A manual [NsfwPluginStore] mark always wins over the
+ * repository's own 18+ metadata.
  */
 object NsfwPluginManager {
 
     /** Serializes install/remove so a second tap can never run two operations at once. */
     private val operationLock = Mutex()
+
+    /** The same preference is shown by Settings and mirrored by the Search/Setup 18+ controls. */
+    fun isNsfwModeEnabled(context: Context): Boolean =
+        PreferenceManager.getDefaultSharedPreferences(context)
+            .getBoolean(context.getString(R.string.enable_nsfw_on_providers_key), false)
+
+    /**
+     * Single entry point for every 18+ switch in the app. Writes the shared preference, updates
+     * the current provider session, and installs or removes all marked 18+ extensions.
+     */
+    fun setNsfwMode(activity: Activity, enabled: Boolean, onFinished: (Int) -> Unit = {}) {
+        PreferenceManager.getDefaultSharedPreferences(activity)
+            .edit()
+            .putBoolean(activity.getString(R.string.enable_nsfw_on_providers_key), enabled)
+            .apply()
+        MainAPI.settingsForProvider.enableAdult = enabled
+
+        if (enabled) installAll(activity, onFinished) else uninstallAll(activity, onFinished)
+    }
 
     /** All 18+ extensions available from the user's repositories and the prebuilt ones. */
     suspend fun getAvailableNsfwPlugins(): List<PluginWrapper> {

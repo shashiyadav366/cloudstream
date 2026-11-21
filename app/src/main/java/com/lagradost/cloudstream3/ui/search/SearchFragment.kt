@@ -314,8 +314,9 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
     }
 
     /**
-     * Enabling NSFW installs every available 18+ extension. Disabling it removes those
-     * extensions again so a normal search can never touch 18+ content.
+     * The search NSFW chip mirrors the shared Settings switch. It updates the same preference and
+     * goes through [NsfwPluginManager.setNsfwMode], so installing/removing 18+ extensions always
+     * happens in one place no matter which control the user tapped.
      */
     private fun handleNsfwModeChanged(enabled: Boolean, onDone: (() -> Unit)? = null) {
         val activity = activity ?: return
@@ -328,12 +329,11 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
         searchViewModel.clearSearch()
         searchViewModel.updateHistory(enabled)
 
-        applyNsfwModeChange(enabled, removeExtensions = !enabled, onDone = onDone)
+        applyNsfwModeChange(enabled, onDone = onDone)
     }
 
     private fun applyNsfwModeChange(
         enabled: Boolean,
-        removeExtensions: Boolean,
         onDone: (() -> Unit)? = null,
     ) {
         val activity = activity ?: run {
@@ -343,12 +343,6 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
         val token = ++nsfwOperationToken
         nsfwModeChangeInProgress = true
         val nsfwNames = nsfwProviderNames()
-
-        PreferenceManager.getDefaultSharedPreferences(activity)
-            .edit()
-            .putBoolean(activity.getString(R.string.enable_nsfw_on_providers_key), enabled)
-            .apply()
-        MainAPI.settingsForProvider.enableAdult = enabled
 
         if (enabled) {
             // Remember the normal filter before the NSFW chip replaces it.
@@ -408,12 +402,7 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
             }
         }
 
-        when {
-            enabled -> NsfwPluginManager.installAll(activity, finished)
-            removeExtensions -> NsfwPluginManager.uninstallAll(activity, finished)
-            // No extension change requested: just sync selection and leave the mode.
-            else -> finished(0)
-        }
+        NsfwPluginManager.setNsfwMode(activity, enabled, finished)
     }
 
     override fun fixLayout(view: View) {
@@ -706,6 +695,15 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
         val isSearchSuggestionsEnabled = settingsManager?.getBoolean("search_suggestions_enabled", true) ?: true
 
         selectedSearchTypes = DataStoreHelper.searchPreferenceTags.toMutableList()
+        // The global NSFW chip is only a view of the one shared switch. Keep it in sync with
+        // Settings/Setup so the same preference drives install/uninstall everywhere.
+        context?.let { ctx ->
+            if (NsfwPluginManager.isNsfwModeEnabled(ctx)) {
+                if (TvType.NSFW !in selectedSearchTypes) selectedSearchTypes.add(TvType.NSFW)
+            } else {
+                selectedSearchTypes.remove(TvType.NSFW)
+            }
+        }
 
         if (!isLayout(PHONE)) {
             binding.searchFilter.isFocusable = true

@@ -88,6 +88,7 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.observe
 import com.lagradost.cloudstream3.mvvm.observeNullable
 import com.lagradost.cloudstream3.network.initClient
+import com.lagradost.cloudstream3.plugins.PluginHardRefresh
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins
 import com.lagradost.cloudstream3.plugins.PluginManager.loadSinglePlugin
@@ -1491,9 +1492,11 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                         true
                     )
                 ) {
-                    PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(
-                        this@MainActivity
-                    )
+                    // Load plugins first, then use the automatic-update setting to replace only
+                    // outdated plugins. Current plugins and their files are left untouched.
+                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
+                    afterPluginsLoadedEvent.invoke(false)
+                    PluginHardRefresh.runIfNeeded(this@MainActivity)
                 } else {
                     ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
                 }

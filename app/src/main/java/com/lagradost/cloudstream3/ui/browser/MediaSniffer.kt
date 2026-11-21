@@ -115,6 +115,13 @@ object MediaSniffer {
         "t", "ts", "stamp", "nonce", "session"
     )
 
+    /**
+     * Xiaoshenke serves progressive MP4s at /vid/<id>/<quality> (plus /b for backup).
+     * IDs can be numeric or hexadecimal strings. The sibling /i URL is a JPEG poster
+     * and must never be offered as a video.
+     */
+    private val xiaoshenkeVideoPath = Regex("""^/vid/[a-z0-9]+/\d+(?:/b)?/?$""")
+
     fun detect(
         rawUrl: String?,
         contentType: String? = null,
@@ -192,6 +199,13 @@ object MediaSniffer {
             // hand to CloudStream's player instead of silently dropping them.
             host == "watch.movielink.tv" && path.startsWith("/m/") -> MediaKind.HLS
             host == "fsl.movielink.tv" && path.startsWith("/p/") -> MediaKind.MP4
+            // Xiaoshenke (used by fullporner and similar tube sites) serves progressive
+            // MP4s from extensionless /vid/<id>/<quality> URLs. The iframe's <source> tag
+            // normally labels them video/mp4, but accept the CDN path directly too so the
+            // stream is still detected when a JS player rewrites that DOM before our snapshot.
+            // The /i variant is a JPEG poster, so only exact video paths qualify.
+            (host == "xiaoshenke.net" || host.endsWith(".xiaoshenke.net")) &&
+                    xiaoshenkeVideoPath.matches(path) -> MediaKind.MP4
             isDirectMediaDownloadHost(url) -> MediaKind.MP4
             // PlayDrive/PA streams seal an HLS master behind a .js CDN path.
             extension == "js" && path.contains("/range/") &&
@@ -668,6 +682,9 @@ object MediaSniffer {
 
     private fun isLikelyAd(media: DetectedMedia, pageUrl: String?): Boolean {
         if (AdBlockEngine.isAdResource(media.url, pageUrl ?: media.pageUrl)) return true
+        // isAdResource exempts known media formats, so a pre-roll MP4 from an ad CDN would
+        // otherwise be offered alongside the real movie.
+        if (AdBlockEngine.isAdHost(media.url)) return true
         val uri = runCatching { Uri.parse(media.url) }.getOrNull() ?: return false
         val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
         val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
@@ -1208,7 +1225,13 @@ object MediaSniffer {
               if (key && !found.drm) found.drm = key;
               if (license && !found.license) found.license = license;
               if (fallback) found.fallback = true;
-              if (playing) found.playing = true;
+              if (playing) {
+                found.playing = true;
+                // A <video> inside a same-origin iframe cannot bubble its `play` event to
+                // the observer installed in the top document. Record playback from the
+                // snapshot as well so autoplay and Continue Watching still see it.
+                try { if (store && store.markPlayback) store.markPlayback(); } catch (e) { }
+              }
               if (duration && !found.duration) found.duration = duration;
             } catch (e) { }
           }

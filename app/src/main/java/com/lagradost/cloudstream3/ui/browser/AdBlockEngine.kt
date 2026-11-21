@@ -92,6 +92,9 @@ object AdBlockEngine {
         "newrelic.com",
         "bugsnag.com",
         "sentry.io",
+        // Xiaoshenke/fullporner VAST stack. Blocking the ad tag stops the 2-3 pre-roll
+        // creatives from loading at all, so only the real movie stream is detected.
+        "fozekikikiminu.com",
         // Abxxx/advertising stack: push notifications, popunders, VAST and interstitials.
         "tubecup.net",
         "gggpppht.com",
@@ -324,6 +327,17 @@ object AdBlockEngine {
         val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
         if (rules.allowedPaths.any(path::contains)) return false
         return adRedirectPathFragments.any(path::contains)
+    }
+
+    /**
+     * Host-only ad check. [isAdResource] deliberately exempts anything that looks like media,
+     * so an ad MP4 loaded from an ad CDN still needs to be filtered out of the detected list.
+     */
+    fun isAdHost(rawUrl: String): Boolean {
+        val host = runCatching { Uri.parse(rawUrl.trim()).host }.getOrNull()
+            ?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        return hostMatchesAny(host, blockedDomains) ||
+                hostMatchesAny(host, blockedHostSuffixes)
     }
 
     /**

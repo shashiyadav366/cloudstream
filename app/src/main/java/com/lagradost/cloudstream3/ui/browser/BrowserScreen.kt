@@ -419,7 +419,13 @@ object BrowserScreen : Screen {
                             }.getOrNull()
                         }
                         if (response?.isSuccessful == true) {
-                            headContentType = response.headers["Content-Type"].orEmpty()
+                            val probeType = response.headers["Content-Type"].orEmpty()
+                            // A poster/JPEG can share the same extensionless CDN path as the
+                            // real video (Xiaoshenke's /i variant). Never send it to the player.
+                            if (probeType.startsWith("image/", ignoreCase = true)) {
+                                return Triple(false, "", ByteArray(0))
+                            }
+                            headContentType = probeType
                             headContentLength = response.headers["Content-Length"]?.toLongOrNull()
                             val bytes = runCatching {
                                 response.okhttpResponse.body.source().use { it.readByteArray(128 * 1024L) }
@@ -435,7 +441,8 @@ object BrowserScreen : Screen {
                         if (!headResponse.isSuccessful) return Triple(false, "", ByteArray(0))
                         val headType = headResponse.headers["Content-Type"].orEmpty()
                         if (headType.startsWith("text/html", ignoreCase = true) ||
-                            headType.startsWith("application/json", ignoreCase = true)
+                            headType.startsWith("application/json", ignoreCase = true) ||
+                            headType.startsWith("image/", ignoreCase = true)
                         ) {
                             return Triple(false, "", ByteArray(0))
                         }

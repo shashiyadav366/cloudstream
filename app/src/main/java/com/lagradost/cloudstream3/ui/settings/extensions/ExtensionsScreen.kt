@@ -106,10 +106,12 @@ import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.PROVIDER_STATUS_DOWN
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.plugins.PluginHardRefresh
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen
 import com.lagradost.cloudstream3.ui.settings.SettingsProvidersScreen.toStringRes
 import com.lagradost.cloudstream3.ui.settings.extensions.RepoAdapter.Companion.SHAREABLE_REPO_SEPARATOR
+import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.SubtitleHelper.getNameNextToFlagEmoji
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
@@ -164,7 +166,6 @@ import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SetPluginNsfw
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SetRepositoryDialog
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.SetRepositoryNsfw
 import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.UnignorePlugin
-import com.lagradost.cloudstream4.viewmodels.ExtensionsAction.UpdateAllPlugins
 import com.lagradost.cloudstream4.viewmodels.ExtensionsEffect
 import com.lagradost.cloudstream4.viewmodels.ExtensionsState
 import com.lagradost.cloudstream4.viewmodels.ExtensionsViewModel2
@@ -454,7 +455,10 @@ object ExtensionsScreen : Screen {
                 Text(text = stringResource(R.string.update_plugins_manually))
             }, onClick = {
                 extraDialog = false
-                onAction(UpdateAllPlugins)
+                val host = activity ?: return@DropdownMenuItem
+                ioSafe {
+                    PluginHardRefresh.run(host)
+                }
             })
 
             /**
