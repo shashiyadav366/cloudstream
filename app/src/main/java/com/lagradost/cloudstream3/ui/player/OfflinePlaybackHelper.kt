@@ -453,10 +453,10 @@ object OfflinePlaybackHelper {
     /**
      * Renews a `?md5=...&expires=...` signed media URL from the page that discovered it.
      *
-     * nginx secure-link URLs are short lived. Provider generators re-run their extractor on
-     * HTTP 403; browser links have no extractor, so the source page is the only place with a
-     * fresh token. Hosts may change between tokens (gosexpod serves e2c/e7c/ef2c), so the URL
-     * is matched by path instead of host.
+     * nginx secure-link, CloudFront and Akamai-token URLs are short lived. Provider generators
+     * re-run their extractor on HTTP 403; browser links have no extractor, so the source page is
+     * the only place with a fresh token. Hosts may change between tokens (gosexpod serves
+     * e2c/e7c/ef2c), so the URL is matched by path instead of host.
      */
     suspend fun refreshSignedMedia(
         currentUrl: String,
@@ -467,15 +467,16 @@ object OfflinePlaybackHelper {
         if (page.equals(currentUrl, ignoreCase = true)) return null
         val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
         val currentMd5 = current.getQueryParameter("md5")
-        // Hotstar/AIV CloudFront links are signed with Expires/Signature/Key-Pair-Id instead of
-        // md5. They need a separate refresh path that re-reads the page with the saved session.
+        // Hotstar/AIV live links may use an Akamai hdnea token (`st~exp~acl~hmac`) instead of
+        // CloudFront Expires/Signature/Key-Pair-Id. Both need the same expiry-aware page re-read.
         if (currentMd5 == null && (
                 MediaSniffer.isHotstarUrl(currentUrl) ||
                     MediaSniffer.isAivCdnUrl(currentUrl) ||
-                    current.host?.endsWith("cloudfront.net", ignoreCase = true) == true
+                    current.host?.endsWith("cloudfront.net", ignoreCase = true) == true ||
+                    StreamLinkRenewal.signedExpiryMillis(currentUrl) != null
                 )
         ) {
-            return refreshCloudFrontSignedMedia(currentUrl, page, currentHeaders)
+            return refreshExpiringSignedMedia(currentUrl, page, currentHeaders)
         }
         if (currentMd5 == null) return null
         val currentExpires = current.getQueryParameter("expires")?.toLongOrNull() ?: return null
@@ -551,21 +552,21 @@ object OfflinePlaybackHelper {
     }
 
     /**
-     * Renews a CloudFront signed media URL (Expires/Signature/Key-Pair-Id) from the page that
-     * discovered it.
+     * Renews an expiry-bearing signed media URL from the page that discovered it.
      *
-     * Hotstar and AIV sign their manifests with cookies bound to the site session. Reloading the
-     * source page with the saved cookies can expose a newer signed URL. Only a still-valid URL
-     * that expires later than the saved one is accepted, so an expired session is never recreated
-     * here — the user must get a fresh backup from a device that can still open the site.
+     * Supports CloudFront (`Expires`/`Signature`/`Key-Pair-Id`), nginx (`expires`/`md5`) and
+     * Akamai tokens (`hdnea`/`hdnts` with `st~exp~acl~hmac`). Hotstar signs its live and VOD
+     * manifests with cookies bound to the site session. Reloading the source page with the saved
+     * cookies can expose a newer signed URL. Only a still-valid URL that expires later than the
+     * saved one is accepted, so an expired session is never recreated here.
      */
-    private suspend fun refreshCloudFrontSignedMedia(
+    private suspend fun refreshExpiringSignedMedia(
         currentUrl: String,
         page: String,
         currentHeaders: Map<String, String>,
     ): Pair<String, Map<String, String>>? {
         val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
-        val currentExpires = current.getQueryParameter("Expires")?.toLongOrNull()
+        val currentExpiry = StreamLinkRenewal.signedExpiryMillis(currentUrl) ?: return null
         val currentPath = current.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty()
         if (currentPath.isBlank() || currentPath == "/") return null
 
@@ -593,7 +594,7 @@ object OfflinePlaybackHelper {
             .replace("&#38;", "&")
             .replace("&#x26;", "&", ignoreCase = true)
 
-        val nowSeconds = System.currentTimeMillis() / 1000L
+        val nowMillis = System.currentTimeMillis()
         val fresh = Regex("""(?:https?:)?//[^\s"'<>\\]+""")
             .findAll(decoded)
             .mapNotNull { match ->
@@ -608,14 +609,11 @@ object OfflinePlaybackHelper {
                 if (uri.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty() != currentPath) {
                     return@mapNotNull null
                 }
-                val expires = uri.getQueryParameter("Expires")?.toLongOrNull()
+                // Works for CloudFront Expires, nginx expires and Akamai hdnea/hdnts tokens.
+                val expires = StreamLinkRenewal.signedExpiryMillis(absolute)
                     ?: return@mapNotNull null
                 // Only reuse a link that is still valid and expires later than the saved one.
-                if (expires <= nowSeconds) return@mapNotNull null
-                if (currentExpires != null && expires <= currentExpires) return@mapNotNull null
-                if (uri.getQueryParameter("Signature").isNullOrBlank() ||
-                    uri.getQueryParameter("Key-Pair-Id").isNullOrBlank()
-                ) return@mapNotNull null
+                if (expires <= nowMillis || expires <= currentExpiry) return@mapNotNull null
                 expires to absolute
             }
             .maxByOrNull { it.first } ?: return null

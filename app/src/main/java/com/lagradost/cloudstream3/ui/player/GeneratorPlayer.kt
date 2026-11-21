@@ -197,12 +197,19 @@ class GeneratorPlayer : FullScreenPlayer() {
     private lateinit var viewModel: PlayerGeneratorViewModel //by activityViewModels()
 
     private var currentSelectedLink: Pair<ExtractorLink?, ExtractorUri?>? = null
-    /** In-flight re-resolution of an expired authorized stream; cancelled in onDestroy. */
+    /** In-flight re-resolution after a 401/403 or offline failure; cancelled in onDestroy. */
     private var streamRenewalJob: Job? = null
+    /**
+     * Proactive signed-URL refresh timer. Deliberately separate from [streamRenewalJob] so a
+     * long wait before expiry does not make [playerError] think an error renewal is running.
+     */
+    private var signedUrlRefreshJob: Job? = null
     /** One provider fallback per offline playback attempt, so a broken file cannot loop. */
     private var offlineFallbackAttempted = false
-    /** Bounds how often automatic re-resolution may start (no error/renewal loops). */
+    /** Bounds reactive re-resolution (no error/renewal loops). */
     private val streamRenewalBudget = StreamRenewalBudget()
+    /** Bounds proactive refresh separately; a failed pre-expiry scrape is not a playback error. */
+    private val proactiveRefreshBudget = ProactiveRefreshBudget()
     /** Exponential-backoff re-prepare budget for transient playback errors (reference-player tier 1). */
     private val prepareRetryPolicy = PrepareRetryPolicy()
     private var currentSelectedSubtitles: SubtitleData? = null
@@ -636,6 +643,8 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     private fun loadLink(link: VideoLink?, sameEpisode: Boolean, forcePlay: Boolean = false) {
         if (link == null) return
+        // Any link switch invalidates a refresh planned for the previous signed URL.
+        signedUrlRefreshJob?.cancel()
         isPlayerActive.set(true)
         // manage UI
         binding?.playerLoadingOverlay?.isVisible = false
@@ -709,6 +718,10 @@ class GeneratorPlayer : FullScreenPlayer() {
             // Resets subtitle delay, as we watch some other content
             player.setSubtitleOffset(0)
         }
+
+        // Signed links (Hotstar/CloudFront, nginx md5, ...) are refreshed before they expire
+        // so playback never has to hit the reactive 401/403 path. Unsigned links are a no-op.
+        scheduleSignedUrlRefresh(link)
     }
 
     data class TempMetaData(
@@ -1948,6 +1961,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                 return
             }
             if (streamRenewalBudget.tryBeginAttempt(activeLink.url)) {
+                // A real 401/403 wins over a pending proactive timer; the renewed link will
+                // schedule its own next refresh when it is loaded.
+                signedUrlRefreshJob?.cancel()
                 Log.i(TAG, "playerError: authorization expired, re-resolving stream from provider")
                 startAuthorizationRenewal(activeLink, exception)
                 return
@@ -1974,6 +1990,84 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
 
         handlePlayerError(exception)
+    }
+
+    /**
+     * Schedules one or more pre-expiry refreshes for a signed URL.
+     *
+     * This uses the existing legitimate re-resolution path, but before any HTTP failure occurs.
+     * Each attempt is guarded by [proactiveRefreshBudget], does not consume the reactive error
+     * budget, and is discarded if the user changes link/episode or the fragment goes away.
+     */
+    private fun scheduleSignedUrlRefresh(link: VideoLink) {
+        signedUrlRefreshJob?.cancel()
+        val current = link.first ?: return
+        val expiry = StreamLinkRenewal.signedExpiryMillis(current.url) ?: return
+        val triggers = StreamLinkRenewal.proactiveRefreshTimes(expiry)
+        if (triggers.isEmpty()) return
+
+        val previousLink = link
+        val targetGenerator = viewModel.generator
+        val targetEpisode = viewModel.episodeIndex
+
+        signedUrlRefreshJob = ioSafe {
+            for (triggerAt in triggers) {
+                val waitMs = triggerAt - System.currentTimeMillis()
+                if (waitMs > 0) delay(waitMs)
+
+                if (!isActive || !isAdded || !isPlayerActive.get()) return@ioSafe
+                if (currentSelectedLink !== previousLink ||
+                    viewModel.generator !== targetGenerator ||
+                    viewModel.episodeIndex != targetEpisode
+                ) {
+                    Log.i(TAG, "signed URL refresh cancelled: current link changed")
+                    return@ioSafe
+                }
+                // Let an actual error renewal win; its fresh link will reschedule itself.
+                if (streamRenewalJob?.isActive == true) continue
+                if (!proactiveRefreshBudget.tryBeginAttempt(current.url)) continue
+
+                Log.i(
+                    TAG,
+                    "signed URL nearing expiry, refreshing proactively " +
+                            "target=${StreamRequestContext.safeTarget(current.url)}"
+                )
+                val freshLink = try {
+                    val candidates = viewModel.regenerateLinks()
+                    StreamLinkRenewal.pickFreshProactiveCandidate(current, candidates)
+                } catch (t: Throwable) {
+                    logError(t)
+                    null
+                }
+                if (!isActive) return@ioSafe
+                if (freshLink == null) continue
+
+                proactiveRefreshBudget.recordRenewed(freshLink.url)
+                Log.i(
+                    TAG,
+                    "signed URL refreshed before expiry, reloading " +
+                            "target=${StreamRequestContext.safeTarget(freshLink.url)}"
+                )
+
+                runOnMainThread {
+                    if (!isAdded || !isPlayerActive.get()) return@runOnMainThread
+                    if (currentSelectedLink !== previousLink ||
+                        viewModel.generator !== targetGenerator ||
+                        viewModel.episodeIndex != targetEpisode
+                    ) {
+                        Log.i(TAG, "proactive refresh finished but the link changed, discarding")
+                        return@runOnMainThread
+                    }
+
+                    val freshPair: VideoLink = freshLink to null
+                    viewModel.modifyState { add(freshPair) }
+                    // sameEpisode preserves the playback position; forcePlay keeps an already
+                    // playing stream playing after the short source swap.
+                    loadLink(freshPair, sameEpisode = true, forcePlay = player.getIsPlaying())
+                }
+                return@ioSafe
+            }
+        }
     }
 
     /**
@@ -2363,6 +2457,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         ResultFragment.updateUI()
         currentVerifyLink?.cancel()
         streamRenewalJob?.cancel()
+        signedUrlRefreshJob?.cancel()
         super.onDestroy()
     }
 
@@ -2882,6 +2977,7 @@ fun releasePlayer() {
     currentSelectedSubtitles = null
     currentSelectedLink = null
     isPlayerActive.set(false)
+    signedUrlRefreshJob?.cancel()
     cancelFallbackStart()
     binding?.overlayLoadingSkipButton?.isVisible = false
     binding?.playerLoadingOverlay?.isVisible = true

@@ -57,6 +57,10 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
     /** Tablets need the wide layout even when Desktop site is off, or pages render half-width. */
     private val largeScreen = context.resources.configuration.smallestScreenWidthDp >= 600
 
+    /** History flings are only claimed in this strip, so page carousels keep normal swipes. */
+    private val historyEdgePx =
+        (48 * context.resources.displayMetrics.density).toInt().coerceAtLeast(24)
+
     interface Listener {
         fun onStateChanged(
             canGoBack: Boolean,
@@ -243,9 +247,11 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             )?.let { listener?.onDownload(it) }
         }
 
-        // Horizontal swipes belong to the browser's own history, never to the surrounding app.
-        // Only the UP event is consumed when a navigation actually happens, so links and vertical
-        // page scrolling still reach WebView normally.
+        // Only edge flings belong to browser history. A horizontal swipe in the middle of the
+        // page must reach the site (card rows, image galleries, maps, carousels); consuming it
+        // here made those controls impossible to use and navigated back instead. Only the UP
+        // event is consumed when a navigation actually happens, so links and vertical scrolling
+        // still reach WebView normally.
         val historyFling = object : GestureDetector.SimpleOnGestureListener() {
             override fun onFling(
                 down: MotionEvent?,
@@ -254,22 +260,31 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                 velocityY: Float
             ): Boolean {
                 if (down == null || fullscreen) return false
+                val viewWidth = measuredWidth
+                if (viewWidth <= 0) return false
+
                 val dx = up.x - down.x
                 val dy = up.y - down.y
                 if (abs(dx) < 100 || abs(dx) <= abs(dy) * 1.4f ||
                     abs(velocityX) <= abs(velocityY)
                 ) return false
+
+                val edge = historyEdgePx.coerceAtMost(viewWidth / 4)
+                val fromLeftEdge = down.x <= edge
+                val fromRightEdge = down.x >= viewWidth - edge
                 return when {
-                    // Swipe left goes back. At the end of page history it lands on browser home,
-                    // so it can never move the user to another app screen.
-                    dx < 0 -> {
+                    // Right edge, swipe left: go back. At the end of page history it lands on
+                    // browser home, so it can never move the user to another app screen.
+                    dx < 0 && fromRightEdge -> {
                         if (canGoBack()) goBack() else listener?.onHome()
                         true
                     }
-                    dx > 0 && canGoForward() -> {
+                    // Left edge, swipe right: go forward.
+                    dx > 0 && fromLeftEdge && canGoForward() -> {
                         goForward()
                         true
                     }
+                    // Everything else belongs to the page, including horizontal card rows.
                     else -> false
                 }
             }
@@ -595,7 +610,10 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                     (!MediaSniffer.isHotstarUrl(url) || MediaSniffer.isHotstarUrl(source))
         }?.let { source ->
             put("Referer", source)
-            if (MediaSniffer.isAivCdnUrl(url) && MediaSniffer.isHttpUrl(source)) {
+            // Hotstar and AIV/Akamai signed CDNs require the site's own Origin, not just Referer.
+            if ((MediaSniffer.isAivCdnUrl(url) || MediaSniffer.isHotstarUrl(url)) &&
+                MediaSniffer.isHttpUrl(source)
+            ) {
                 runCatching {
                     val uri = Uri.parse(source)
                     val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null

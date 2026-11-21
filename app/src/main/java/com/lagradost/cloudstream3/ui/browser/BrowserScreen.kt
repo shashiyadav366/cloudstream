@@ -398,6 +398,19 @@ object BrowserScreen : Screen {
                                     } else {
                                         putIfAbsent("Referer", referer)
                                     }
+                                    // Signed Hotstar/AIV requests can reject a correct Referer
+                                    // when Origin is missing from an old saved header set.
+                                    if ((MediaSniffer.isHotstarUrl(candidate.url) ||
+                                                MediaSniffer.isAivCdnUrl(candidate.url)) &&
+                                        MediaSniffer.isHttpUrl(referer)
+                                    ) {
+                                        runCatching { Uri.parse(referer) }.getOrNull()
+                                            ?.let { uri ->
+                                                val host = uri.host?.takeIf { it.isNotBlank() }
+                                                    ?: return@let null
+                                                "${uri.scheme ?: "https"}://$host"
+                                            }?.let { putIfAbsent("Origin", it) }
+                                    }
                                 }
                         }
                         val response = withContext(Dispatchers.IO) {
@@ -458,6 +471,30 @@ object BrowserScreen : Screen {
                             manager.resume()
                             showToast(R.string.browser_audio_only_track)
                             return@launch
+                        }
+                    }
+
+                    // Hotstar usually exposes video-only variant playlists (media.m3u8) next to a
+                    // master. Prefer the master so ExoPlayer sees every rendition and audio track.
+                    // Every guess is probed first; a signed URL can reject a different path.
+                    if (effective.kind == MediaKind.HLS &&
+                        MediaSniffer.isHotstarUrl(effective.url) &&
+                        !MediaSniffer.isHlsMasterPlaylist(effective.url)
+                    ) {
+                        val masters = buildList {
+                            MediaSniffer.masterCandidate(effective, allMedia)?.let(::add)
+                            addAll(MediaSniffer.deriveMasterCandidates(effective.url))
+                        }.distinct().filterNot { it.equals(effective.url, ignoreCase = true) }
+                        for (masterUrl in masters) {
+                            val candidate =
+                                effective.copy(url = masterUrl, name = null, quality = null)
+                            val (ok, head, bytes) = probeHead(candidate)
+                            if (ok && head.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                                effective = candidate
+                                bodyHead = head
+                                bodyBytes = bytes
+                                break
+                            }
                         }
                     }
 
@@ -535,6 +572,14 @@ object BrowserScreen : Screen {
                     // parse binary TS as an HLS manifest (error 3002). Do this for every candidate,
                     // even one detected as progressive video, so stale Continue Watching cards and
                     // page snapshots cannot keep the wrong stream type.
+                    // The actual response is authoritative. Some HLS loaders request a `.m3u8`
+                    // with only Sec-Fetch-Dest:video, which can make sniffing call it a progressive
+                    // video; feeding that playlist to a progressive source is error 3003. If the
+                    // probe already has the manifest bytes, correct the kind before loading.
+                    if (MediaSniffer.looksLikeHls(bodyHead) && effective.kind != MediaKind.HLS) {
+                        effective = effective.copy(kind = MediaKind.HLS)
+                    }
+
                     if (MediaSniffer.looksLikeMpegTs(bodyBytes) ||
                         MediaSniffer.isTsMediaUrl(effective.url)
                     ) {

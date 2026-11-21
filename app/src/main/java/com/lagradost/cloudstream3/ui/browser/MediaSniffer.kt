@@ -157,11 +157,11 @@ object MediaSniffer {
             audioOnlyPathPart.containsMatchIn("$path $query") -> MediaKind.AUDIO
             type in hlsMimeTypes -> MediaKind.HLS
             type == "application/dash+xml" -> MediaKind.DASH
-            type == "video/mp4" -> MediaKind.MP4
-            type == "video/mkv" || type == "video/x-matroska" -> MediaKind.MKV
-            type == "video/webm" -> MediaKind.WEBM
-            type.startsWith("video/") -> MediaKind.VIDEO
 
+            // Manifest paths outrank a generic video/* request type. HLS/DASH loaders in a page
+            // often send no Content-Type, and Sec-Fetch-Dest:video then produces a misleading
+            // video/mp4 hint. Trusting that hint made Hotstar `.m3u8` URLs play as progressive
+            // files and fail with error 3003 (invalid HTTP content type).
             extension == "m3u8" || extension == "m3u" || path.contains(".m3u8") ||
                     query.contains("m3u8") || query.contains("format=m3u8") ||
                     // A raw TS file can live under /hls/. The extension is stronger evidence than
@@ -170,6 +170,12 @@ object MediaSniffer {
 
             extension == "mpd" || path.contains(".mpd") ||
                     query.contains("format=dash") || path.contains("/dash/") -> MediaKind.DASH
+
+            type == "video/mp4" -> MediaKind.MP4
+            type == "video/mkv" || type == "video/x-matroska" -> MediaKind.MKV
+            type == "video/webm" -> MediaKind.WEBM
+            type.startsWith("video/") -> MediaKind.VIDEO
+
             extension == "mp4" || extension == "m4v" -> MediaKind.MP4
             extension == "mkv" -> MediaKind.MKV
             extension == "ts" || extension == "m2ts" || extension == "mts" ||
@@ -281,11 +287,52 @@ object MediaSniffer {
         return cmcdSegment || numberedName || numberedDirectory
     }
 
-    /** Hotstar's signed CDN requests expect the site's own Origin and Referer. */
+    /**
+     * Hotstar-owned hosts and its Akamai sports CDN expect the site's own Origin and Referer.
+     * This is request identity, not a media-format test; it also covers signed VOD/live hosts
+     * that are not under the hotstar.com domain.
+     */
     fun isHotstarUrl(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host }.getOrNull()
             ?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
-        return host == "hotstar.com" || host.endsWith(".hotstar.com")
+        if (host == "hotstar.com" || host.endsWith(".hotstar.com")) return true
+        // e.g. hssportsprepack.akamaized.net serves Hotstar HLS manifests directly.
+        return host.endsWith(".akamaized.net") &&
+                (host.startsWith("hssports") || host.contains("hotstar"))
+    }
+
+    /** HLS masters use `master*.m3u8`; per-rendition links use `media.m3u8` or numbered names. */
+    fun isHlsMasterPlaylist(url: String): Boolean {
+        val path = runCatching { Uri.parse(url).path }.getOrNull()
+            ?.lowercase(Locale.ROOT).orEmpty()
+        val name = path.substringAfterLast('/', "")
+        return name.startsWith("master") && name.endsWith(".m3u8")
+    }
+
+    /** Content identity below a Hotstar CDN root, ignoring the rendition path and query. */
+    private fun hotstarContentPrefix(url: String): String? {
+        val path = runCatching { Uri.parse(url).path }.getOrNull()
+            ?.lowercase(Locale.ROOT).orEmpty()
+        val index = path.indexOf("/hls/", ignoreCase = true)
+        if (index < 0) return null
+        return path.substring(0, index)
+    }
+
+    /**
+     * Hotstar playback is HLS. Keep the stream the page actually played at the very top, then
+     * prefer a master playlist, then other HLS, then non-HLS. Non-Hotstar media stays unchanged.
+     */
+    private fun hotstarHlsPriority(media: DetectedMedia): Int {
+        if (!isHotstarUrl(media.url)) return 0
+        val hls = media.kind == MediaKind.HLS
+        val played = media.playbackAt > 0L
+        return when {
+            hls && played && isHlsMasterPlaylist(media.url) -> 5
+            hls && played -> 4
+            hls && isHlsMasterPlaylist(media.url) -> 3
+            hls -> 2
+            else -> 1
+        }
     }
 
     /**
@@ -555,7 +602,10 @@ object MediaSniffer {
     }
 
     fun sort(media: List<DetectedMedia>): List<DetectedMedia> = media.sortedWith(
-        compareByDescending<DetectedMedia> { it.playbackAt > 0L }
+        // Non-Hotstar media all get 0, so existing ordering is unchanged. For Hotstar, HLS is
+        // deliberately preferred over every other rendition, and a master over a variant.
+        compareByDescending<DetectedMedia> { hotstarHlsPriority(it) }
+            .thenByDescending { it.playbackAt > 0L }
             .thenByDescending { !it.isFallback }
             .thenByDescending { rank(it) }
             .thenByDescending { it.detectedAt }
@@ -812,12 +862,47 @@ object MediaSniffer {
     }
 
     /** Looks for a master playlist the page already exposed next to an audio rendition. */
-    fun masterCandidate(media: DetectedMedia, all: List<DetectedMedia>): String? =
-        all.firstOrNull { candidate ->
+    fun masterCandidate(media: DetectedMedia, all: List<DetectedMedia>): String? {
+        val nearby = all.firstOrNull { candidate ->
             candidate.kind == MediaKind.HLS &&
                     candidate.url.contains("master", ignoreCase = true) &&
                     sameDirectory(candidate.url, media.url)
+        }
+        if (nearby != null) return nearby.url
+
+        // Hotstar puts master playlists above the per-rendition folders. Match the same content
+        // root so two different matches never borrow each other's signed playlist.
+        if (!isHotstarUrl(media.url)) return null
+        val prefix = hotstarContentPrefix(media.url) ?: return null
+        return all.firstOrNull { candidate ->
+            candidate.kind == MediaKind.HLS &&
+                    isHotstarUrl(candidate.url) &&
+                    isHlsMasterPlaylist(candidate.url) &&
+                    hotstarContentPrefix(candidate.url) == prefix
         }?.url
+    }
+
+    /**
+     * Best-effort master playlist paths for a Hotstar variant URL. Hotstar masters are usually at
+     * the HLS root or directly under its delivery flavor, not beside the numbered rendition.
+     * Each guess must be probed before use; a signed path may reject a different path.
+     */
+    fun deriveMasterCandidates(url: String): List<String> {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return emptyList()
+        val path = uri.path ?: return emptyList()
+        val index = path.lowercase(Locale.ROOT).indexOf("/hls/")
+        if (index < 0) return emptyList()
+        val prefix = path.substring(0, index)
+        val flavor = path.substring(index + "/hls/".length).substringBefore('/')
+        val paths = linkedSetOf<String>()
+        paths += "$prefix/hls/master.m3u8"
+        if (flavor.isNotBlank()) paths += "$prefix/hls/$flavor/master.m3u8"
+        return paths.mapNotNull { candidatePath ->
+            runCatching {
+                URI(uri.scheme, null, uri.host, uri.port, candidatePath, uri.query, null).toString()
+            }.getOrNull()
+        }
+    }
 
     /**
      * Most HLS packs expose `master.m3u8` beside per-track playlists. Deriving it lets a raw
