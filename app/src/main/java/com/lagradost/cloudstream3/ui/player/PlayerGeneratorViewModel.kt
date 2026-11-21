@@ -377,8 +377,21 @@ class PlayerGeneratorViewModel : ViewModel() {
 
     private var currentJob: Job? = null
     private var currentStampJob: Job? = null
+    /** Skip stamps cached per source, so switching mirrors never reuses another source's marks. */
+    private val stampsBySource = ConcurrentHashMap<String, List<VideoSkipStamp>>()
+    /** Guards against a slow lookup for an old source overwriting the current source's stamps. */
+    @Volatile private var stampLoadGeneration = 0
 
-    fun loadStamps(duration: Long) {
+    fun stampsForSource(sourceKey: String?): List<VideoSkipStamp>? =
+        sourceKey?.let { stampsBySource[it] }
+
+    fun clearStampsForCurrentVideo() {
+        stampLoadGeneration++
+        stampsBySource.clear()
+    }
+
+    fun loadStamps(duration: Long, sourceKey: String?) {
+        val generation = ++stampLoadGeneration
         currentStampJob = ioSafe {
             val genState = state.generatorState ?: return@ioSafe
             val meta = genState.meta
@@ -394,11 +407,13 @@ class PlayerGeneratorViewModel : ViewModel() {
                 hasNextEpisode() ?: false
             )
 
-            /** Avoid adding stamps to the wrong video */
+            /** Avoid adding stamps to the wrong video or a source that is no longer current. */
+            if (generation != stampLoadGeneration) return@ioSafe
             modifyState {
                 if (id != this.generatorState?.id) {
                     this
                 } else {
+                    if (sourceKey != null) stampsBySource[sourceKey] = stamps
                     set(stamps)
                 }
             }

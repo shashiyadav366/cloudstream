@@ -265,6 +265,17 @@ interface IPlayer {
         subtitle: SubtitleData?,
         autoPlay: Boolean? = true,
         preview : Boolean = true,
+        /**
+         * Load the media as a fresh instance: do not copy the previous source's position,
+         * window index or playing state. Used when switching live sources, where each mirror
+         * has its own independent timeline.
+         */
+        freshStart: Boolean = false,
+        /**
+         * Start playing even when the "start paused" preference is enabled. Used by live
+         * source switches so the new mirror continues playing without a second Play event.
+         */
+        forcePlay: Boolean = false,
     )
 
     fun reloadPlayer(context: Context)

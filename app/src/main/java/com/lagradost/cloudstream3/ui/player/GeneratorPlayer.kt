@@ -42,6 +42,7 @@ import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C.TIME_UNSET
 import androidx.media3.common.Format.NO_VALUE
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
@@ -167,6 +168,12 @@ class GeneratorPlayer : FullScreenPlayer() {
          */
         private const val EARLY_START_DELAY_MS = 700L
 
+        /**
+         * Live source changes are debounced so a double tap or a quick back-and-forth tap
+         * collapses into the final choice. VOD switches stay immediate.
+         */
+        private const val LIVE_SOURCE_SWITCH_DEBOUNCE_MS = 150L
+
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
         fun newInstance(
             generator: VideoGenerator<*>,
@@ -197,6 +204,13 @@ class GeneratorPlayer : FullScreenPlayer() {
     private lateinit var viewModel: PlayerGeneratorViewModel //by activityViewModels()
 
     private var currentSelectedLink: Pair<ExtractorLink?, ExtractorUri?>? = null
+    /** Stable keys of sources already proven broken for this playback item (tried once only). */
+    private val failedSourceKeys = mutableSetOf<String>()
+    /** Live source changes are collapsed to the final tap; VOD switches stay immediate. */
+    private val liveSourceSwitchHandler = Handler(Looper.getMainLooper())
+    private var pendingLiveSourceLink: VideoLink? = null
+    /** Incremented on every load so stale refresh/renewal results cannot hijack a new source. */
+    @Volatile private var sourceLoadGeneration = 0L
     /** In-flight re-resolution after a 401/403 or offline failure; cancelled in onDestroy. */
     private var streamRenewalJob: Job? = null
     /**
@@ -215,6 +229,13 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var currentSelectedSubtitles: SubtitleData? = null
     private val currentMeta: Any? get() = viewModel.state.generatorState?.meta
 
+    /** True only for live items. Used to keep live handling out of VOD playback. */
+    private fun isCurrentItemLive(): Boolean = when (val meta = currentMeta) {
+        is ResultEpisode -> meta.tvType.isLiveStream()
+        is ExtractorUri -> meta.tvType?.isLiveStream() == true
+        else -> player.isLiveStream
+    }
+
     /** Stable key identifying the stream currently being played. */
     private fun currentStreamKey(): String? {
         val meta = currentMeta ?: return null
@@ -230,6 +251,10 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (link == null) return null
         return link.first?.url ?: link.second?.uri?.toString()
     }
+
+    /** Non-null source key, safe to use in sets and maps. */
+    private fun sourceKey(link: VideoLink?): String =
+        videoLinkKey(link) ?: link?.hashCode()?.toString() ?: ""
 
     private fun isRememberStreamSourceEnabled(): Boolean {
         val ctx = context ?: CloudStreamApp.context ?: return true
@@ -248,6 +273,92 @@ class GeneratorPlayer : FullScreenPlayer() {
         val streamKey = currentStreamKey() ?: return
         val key = videoLinkKey(link) ?: return
         CloudStreamApp.setKey("remembered_stream_source", streamKey, key)
+    }
+
+    /** Forgets a saved source only when that exact source is the one that failed. */
+    private fun forgetRememberedSourceIfFailed(failed: VideoLink?) {
+        val streamKey = currentStreamKey() ?: return
+        val failedKey = videoLinkKey(failed) ?: return
+        if (CloudStreamApp.getKey<String>("remembered_stream_source", streamKey) == failedKey) {
+            CloudStreamApp.removeKey("remembered_stream_source", streamKey)
+        }
+    }
+
+    /**
+     * Builds the automatic fallback order after [failed] breaks: walk every usable source once in
+     * normal priority order, starting immediately after the failed one and wrapping back to the
+     * first. With 7 sources, a failure on #2 gives 3,4,5,6,7,1. Sources already proven broken in
+     * this session are skipped so a bad mirror can never be retried in a loop.
+     */
+    private fun sourceFallbackCandidates(failed: VideoLink?): List<VideoLink> {
+        val maxVideoHeight = context?.let { getMaxVideoHeight(it) } ?: Int.MAX_VALUE
+        val links = viewModel.state.sortLinks(currentQualityProfile, maxVideoHeight)
+        val limit = if (failed?.isWithinMaxVideoHeight(maxVideoHeight) == false) {
+            Int.MAX_VALUE
+        } else {
+            maxVideoHeight
+        }
+        val usable = links.filter { it.shouldUseLink && it.isWithinMaxVideoHeight(limit) }
+            .map { it.link }
+            .distinctBy { sourceKey(it) }
+        if (usable.isEmpty()) return emptyList()
+
+        val failedIndex = usable.indexOfFirst { sourceKey(it) == sourceKey(failed) }
+        val startIndex = if (failedIndex < 0) 0 else (failedIndex + 1) % usable.size
+
+        return (0 until usable.size).map { offset ->
+            usable[(startIndex + offset) % usable.size]
+        }.filter { sourceKey(it) !in failedSourceKeys }
+    }
+
+    /** Marks the failed source and loads the next usable one. Returns false when exhausted. */
+    private fun tryAutomaticSourceFallback(failed: VideoLink?): Boolean {
+        val key = sourceKey(failed)
+        if (key.isBlank()) return false
+        failedSourceKeys.add(key)
+        // Testing a different mirror must not forget the last working source.
+        forgetRememberedSourceIfFailed(failed)
+        failed?.let { broken -> viewModel.modifyState { addError(broken) } }
+
+        val candidate = sourceFallbackCandidates(failed).firstOrNull()
+        if (candidate == null) {
+            // Every source has now failed: forget the saved choice so the next visit to this
+            // stream automatically starts again from the very first source.
+            currentStreamKey()?.let { CloudStreamApp.removeKey("remembered_stream_source", it) }
+            return false
+        }
+        failedSourceKeys.add(sourceKey(candidate))
+        Log.i(
+            TAG,
+            "source failed, trying next source " +
+                    "${videoLinkKey(candidate)?.let { StreamRequestContext.safeTarget(it) } ?: "unknown"}"
+        )
+        loadLink(candidate, sameEpisode = true, forcePlay = true, freshStart = true)
+        return true
+    }
+
+    /**
+     * User-initiated source change. Live switches are debounced and generation-guarded so a
+     * double tap, or a quick back-and-forth, cannot leave two loads fighting each other.
+     */
+    @MainThread
+    private fun requestManualSourceSwitch(link: VideoLink, forcePlay: Boolean = true) {
+        failedSourceKeys.remove(sourceKey(link))
+        liveSourceSwitchHandler.removeCallbacksAndMessages(null)
+        if (!isAdded) return
+        if (!isCurrentItemLive()) {
+            pendingLiveSourceLink = null
+            loadLink(link, sameEpisode = true, forcePlay = forcePlay)
+            return
+        }
+        pendingLiveSourceLink = link
+        liveSourceSwitchHandler.postDelayed({
+            val pending = pendingLiveSourceLink ?: return@postDelayed
+            pendingLiveSourceLink = null
+            if (isAdded) {
+                loadLink(pending, sameEpisode = true, forcePlay = forcePlay, freshStart = true)
+            }
+        }, LIVE_SOURCE_SWITCH_DEBOUNCE_MS)
     }
 
     private val nextMeta: Any? get() = viewModel.state.generatorState?.nextMeta
@@ -363,6 +474,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         super.playerStatusChanged()
         if (player.getIsPlaying()) {
             viewModel.forceClearCache = false
+            // Only a source that actually plays is restored on the next visit.
+            rememberSource(currentSelectedLink)
             // Reference-player tier 1 gate: playback proved it can render, so the
             // prepare-retry budget re-opens and the attempt count resets.
             prepareRetryPolicy.markPlaybackHealthy()
@@ -641,10 +754,28 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
     }
 
-    private fun loadLink(link: VideoLink?, sameEpisode: Boolean, forcePlay: Boolean = false) {
+    /**
+     * [freshStart] is used for live source changes: the new mirror must load like a brand-new
+     * instance instead of inheriting the previous source's player state. VOD ignores it.
+     */
+    private fun loadLink(
+        link: VideoLink?,
+        sameEpisode: Boolean,
+        forcePlay: Boolean = false,
+        freshStart: Boolean = false,
+    ) {
         if (link == null) return
-        // Any link switch invalidates a refresh planned for the previous signed URL.
+        val freshLiveSource = freshStart && isCurrentItemLive()
+        // Any link switch invalidates refresh/renewal planned for the previous source and gives
+        // the new source its own clean retry budget. The generation guard stops a slow
+        // re-resolution from overwriting a newer user-selected source.
+        sourceLoadGeneration++
         signedUrlRefreshJob?.cancel()
+        streamRenewalJob?.cancel()
+        prepareRetryPolicy.reset()
+        liveSourceSwitchHandler.removeCallbacksAndMessages(null)
+        pendingLiveSourceLink = null
+        if (!sameEpisode) failedSourceKeys.clear()
         isPlayerActive.set(true)
         // manage UI
         binding?.playerLoadingOverlay?.isVisible = false
@@ -662,9 +793,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         // uiReset() // Removed due to UX
 
         currentSelectedLink = link
-        // Remember the source/mirror actually used for this stream so reopening it
-        // starts with the same source instead of re-running auto-selection.
-        rememberSource(link)
+        // Remembered only once playback is actually healthy (see playerStatusChanged), so the
+        // next visit restores a working source rather than one that merely loaded once.
         // A new episode or a switch back to an online link is a fresh playback attempt.
         if (!sameEpisode || link.first != null) {
             offlineFallbackAttempted = false
@@ -673,8 +803,18 @@ class GeneratorPlayer : FullScreenPlayer() {
         setPlayerDimen(null)
         setTitle()
         if (!sameEpisode) {
-            hasRequestedStamps = false
             hindiAudioDefaultApplied = false
+        }
+
+        // Each source owns its skip stamps. Replace the previous source's markers immediately
+        // (so they can never be applied to this one), then allow a fresh lookup scaled to this
+        // source's duration. Switching back restores the marks cached for that source.
+        if (!sameEpisode) viewModel.clearStampsForCurrentVideo()
+        val newStampKey = sourceKey(link)
+        if (stampsSourceKey != newStampKey || !sameEpisode) {
+            stampsSourceKey = newStampKey
+            hasRequestedStamps = false
+            viewModel.modifyState { set(viewModel.stampsForSource(newStampKey).orEmpty()) }
         }
 
         loadExtractorJob(link.first)
@@ -696,20 +836,33 @@ class GeneratorPlayer : FullScreenPlayer() {
                 sameEpisode,
                 url,
                 uri,
-                startPosition = if (sameEpisode) null else {
-                    if (isNextEpisode) 0L else getPos()
+                // Live items must never resume from a saved absolute time. Every mirror has its
+                // own timeline origin, so carrying the old source's position over is what makes a
+                // switched source appear behind or ahead. TIME_UNSET makes each source pick its
+                // own natural live edge, exactly like a fresh open of that same link.
+                startPosition = when {
+                    isCurrentItemLive() -> TIME_UNSET
+                    sameEpisode -> null
+                    isNextEpisode -> 0L
+                    else -> getPos()
                 },
                 subtitles,
                 (if (sameEpisode) currentSelectedSubtitles else null) ?: getAutoSelectSubtitle(
                     subtitles, settings = true, downloads = true
                 ),
-                preview = true
+                preview = true,
+                freshStart = freshLiveSource,
+                // Keep a live switch playing at load time. The extra Play event below is
+                // skipped for fresh sources, so this must carry the resume intent itself.
+                forcePlay = forcePlay && freshLiveSource,
             )
         }
 
-        // Switching the source/mirror of the same stream should keep playing even when
-        // "start paused" is enabled or the old player was buffering.
-        if (forcePlay) {
+        // VOD switches keep playing through the extra Play event. Fresh live sources are
+        // already forced to play when the player is built (see loadPlayer/forcePlay), so the
+        // extra event is skipped: on a newly prepared live player it can seek using stale
+        // position/window values and stall the stream.
+        if (forcePlay && !freshLiveSource) {
             player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
         }
 
@@ -1575,7 +1728,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                     }
                     if (init) {
                         filteredLinks.getOrNull(sourceIndex)?.let {
-                            loadLink(it.link, true, forcePlay = true)
+                            requestManualSourceSwitch(it.link)
                         }
                     }
                     sourceDialog.dismissSafe(activity)
@@ -1910,32 +2063,20 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun playerError(exception: Throwable) {
-        // If a remembered source itself fails to play, forget it and fall back to the
-        // default selection instead of reusing the broken source next time.
-        val remembered = rememberedSourceKey()
-        if (remembered != null && remembered == videoLinkKey(currentSelectedLink)) {
-            currentStreamKey()?.let { CloudStreamApp.removeKey("remembered_stream_source", it) }
-            val maxVideoHeight = context?.let { getMaxVideoHeight(it) } ?: Int.MAX_VALUE
-            val links = viewModel.state.sortLinks(currentQualityProfile, maxVideoHeight)
-            val usable = links.filter {
-                it.shouldUseLink && videoLinkKey(it.link) != videoLinkKey(currentSelectedLink)
-            }
-            val fallback = usable.firstOrNull { it.isWithinMaxVideoHeight(maxVideoHeight) }
-                ?: usable.firstOrNull()
-            if (fallback != null) {
-                Log.i(TAG, "remembered source failed, falling back to default source")
-                loadLink(fallback.link, true, forcePlay = true)
-                return
-            }
+        val errorKind = StreamPlaybackErrors.classify(exception)
+        // A load replaced by a newer source often reports a cancellation. Ignoring it keeps a
+        // stale prepare from showing an error or starting yet another fallback.
+        if (errorKind == StreamErrorKind.Cancelled) {
+            Log.i(TAG, "playerError: cancelled by a newer source load, ignoring")
+            return
         }
 
-        val errorKind = StreamPlaybackErrors.classify(exception)
         val activeLink = currentSelectedLink?.first
         val offlineLink = currentSelectedLink?.takeIf { it.first == null && it.second != null }
 
         // A downloaded file can be missing or corrupt even though the completion check
         // passed. Try the provider once instead of retrying the broken local file.
-        if (offlineLink != null && errorKind != StreamErrorKind.Cancelled) {
+        if (offlineLink != null) {
             if (streamRenewalJob?.isActive == true) {
                 Log.i(TAG, "playerError: offline fallback already running, ignoring")
                 return
@@ -1968,27 +2109,35 @@ class GeneratorPlayer : FullScreenPlayer() {
                 startAuthorizationRenewal(activeLink, exception)
                 return
             }
-            Log.i(TAG, "playerError: re-resolution budget exhausted, surfacing error")
-        } else if (
-            errorKind != StreamErrorKind.Cancelled &&
-            errorKind != StreamErrorKind.AuthorizationExpired &&
-            prepareRetryPolicy.shouldRetry()
-        ) {
-            // Reference-player tier 1: re-prepare the same URL with the same headers and
-            // an exponential backoff instead of surfacing. Re-requesting the playlists is
-            // what picks up fresh live-segment state. Authorization-expired errors are
-            // excluded (handled above): re-preparing a dead URL cannot fix them, and
-            // cancellation is excluded so link switches are never fought.
-            val attempt = prepareRetryPolicy.recordRetry()
-            Log.i(
-                TAG,
-                "playerError: transient failure, exp-backoff prepare() retry " +
-                        "$attempt/${PrepareRetryPolicy.MAX_RETRIES}"
-            )
-            player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
-            return
+            Log.i(TAG, "playerError: re-resolution budget exhausted, trying another source")
+        } else if (errorKind != StreamErrorKind.AuthorizationExpired) {
+            // Some failures can never be fixed by asking the same URL again. Go straight to the
+            // other sources instead of spending the exponential-backoff budget on a dead link.
+            val sameUrlRetryUseless = when (errorKind) {
+                StreamErrorKind.NotFound,
+                StreamErrorKind.BadHttpStatus,
+                StreamErrorKind.MalformedContent -> true
+                else -> false
+            }
+            if (!sameUrlRetryUseless && prepareRetryPolicy.shouldRetry()) {
+                // Reference-player tier 1: re-prepare the same URL with the same headers and
+                // an exponential backoff. Re-requesting the playlists is what picks up fresh
+                // live-segment state for genuinely transient failures.
+                val attempt = prepareRetryPolicy.recordRetry()
+                Log.i(
+                    TAG,
+                    "playerError: transient failure, exp-backoff prepare() retry " +
+                            "$attempt/${PrepareRetryPolicy.MAX_RETRIES}"
+                )
+                player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
+                return
+            }
         }
 
+        // Same-URL recovery is exhausted. Walk the remaining sources once before surfacing.
+        if (tryAutomaticSourceFallback(currentSelectedLink)) return
+
+        Log.i(TAG, "playerError: no untried sources left, surfacing error")
         handlePlayerError(exception)
     }
 
@@ -2009,14 +2158,18 @@ class GeneratorPlayer : FullScreenPlayer() {
         val previousLink = link
         val targetGenerator = viewModel.generator
         val targetEpisode = viewModel.episodeIndex
+        val generation = sourceLoadGeneration
 
         signedUrlRefreshJob = ioSafe {
             for (triggerAt in triggers) {
                 val waitMs = triggerAt - System.currentTimeMillis()
                 if (waitMs > 0) delay(waitMs)
 
-                if (!isActive || !isAdded || !isPlayerActive.get()) return@ioSafe
+                if (!isActive || !isAdded || !isPlayerActive.get() ||
+                    sourceLoadGeneration != generation
+                ) return@ioSafe
                 if (currentSelectedLink !== previousLink ||
+                    sourceLoadGeneration != generation ||
                     viewModel.generator !== targetGenerator ||
                     viewModel.episodeIndex != targetEpisode
                 ) {
@@ -2050,8 +2203,11 @@ class GeneratorPlayer : FullScreenPlayer() {
                 )
 
                 runOnMainThread {
-                    if (!isAdded || !isPlayerActive.get()) return@runOnMainThread
+                    if (!isAdded || !isPlayerActive.get() ||
+                        sourceLoadGeneration != generation
+                    ) return@runOnMainThread
                     if (currentSelectedLink !== previousLink ||
+                        sourceLoadGeneration != generation ||
                         viewModel.generator !== targetGenerator ||
                         viewModel.episodeIndex != targetEpisode
                     ) {
@@ -2078,6 +2234,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun startAuthorizationRenewal(current: ExtractorLink, error: Throwable) {
         // Captured on the main thread before regeneration; playerError is always main.
         val previousLink = currentSelectedLink
+        val generation = sourceLoadGeneration
 
         streamRenewalJob = ioSafe {
             val freshLink = try {
@@ -2088,7 +2245,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 null
             }
 
-            if (!isAdded) return@ioSafe
+            if (!isAdded || sourceLoadGeneration != generation) return@ioSafe
 
             if (freshLink == null) {
                 Log.i(TAG, "stream re-resolution returned no fresh authorized link, surfacing original error")
@@ -2106,10 +2263,12 @@ class GeneratorPlayer : FullScreenPlayer() {
             )
 
             runOnMainThread {
-                if (!isAdded) return@runOnMainThread
+                if (!isAdded || sourceLoadGeneration != generation) return@runOnMainThread
                 // The user may have switched links while we were regenerating; never
                 // hijack a user-initiated action.
-                if (currentSelectedLink !== previousLink) {
+                if (currentSelectedLink !== previousLink ||
+                    sourceLoadGeneration != generation
+                ) {
                     Log.i(TAG, "stream re-resolution finished but the link changed, discarding")
                     return@runOnMainThread
                 }
@@ -2132,6 +2291,7 @@ class GeneratorPlayer : FullScreenPlayer() {
      * opened and the episode is auto-started from source instead.
      */
     private fun startOfflineFallback(previousLink: VideoLink, error: Throwable) {
+        val generation = sourceLoadGeneration
         streamRenewalJob = ioSafe {
             val freshLink = try {
                 viewModel.regenerateLinks().firstOrNull()
@@ -2140,7 +2300,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 null
             }
 
-            if (!isAdded) return@ioSafe
+            if (!isAdded || sourceLoadGeneration != generation) return@ioSafe
 
             if (freshLink == null) {
                 Log.i(TAG, "offline fallback found no provider link, opening result page")
@@ -2157,9 +2317,11 @@ class GeneratorPlayer : FullScreenPlayer() {
             )
 
             runOnMainThread {
-                if (!isAdded) return@runOnMainThread
+                if (!isAdded || sourceLoadGeneration != generation) return@runOnMainThread
                 // The user may have switched links while we were regenerating.
-                if (currentSelectedLink !== previousLink) {
+                if (currentSelectedLink !== previousLink ||
+                    sourceLoadGeneration != generation
+                ) {
                     Log.i(TAG, "offline fallback finished but the link changed, discarding")
                     return@runOnMainThread
                 }
@@ -2450,7 +2612,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             return
         }
 
-        loadLink(nextLink.link, true, forcePlay = true)
+        requestManualSourceSwitch(nextLink.link)
     }
 
     override fun onDestroy() {
@@ -2458,10 +2620,14 @@ class GeneratorPlayer : FullScreenPlayer() {
         currentVerifyLink?.cancel()
         streamRenewalJob?.cancel()
         signedUrlRefreshJob?.cancel()
+        liveSourceSwitchHandler.removeCallbacksAndMessages(null)
+        pendingLiveSourceLink = null
         super.onDestroy()
     }
 
     var hasRequestedStamps: Boolean = false
+    /** Source whose skip stamps are currently loaded; a source switch must load its own marks. */
+    private var stampsSourceKey: String? = null
     override fun playerPositionChanged(position: Long, duration: Long) {
         // Live streams have no meaningful progress. The Continue Watching entry is kept in
         // sync below (see setViewPosAndResume), which also refreshes its ordering timestamp.
@@ -2528,7 +2694,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 )
             } ?: true
             if (fetchStamps)
-                viewModel.loadStamps(duration)
+                viewModel.loadStamps(duration, stampsSourceKey)
         }
 
         val percentage = position * 100L / duration
@@ -2977,7 +3143,12 @@ fun releasePlayer() {
     currentSelectedSubtitles = null
     currentSelectedLink = null
     isPlayerActive.set(false)
+    sourceLoadGeneration++
+    streamRenewalJob?.cancel()
     signedUrlRefreshJob?.cancel()
+    liveSourceSwitchHandler.removeCallbacksAndMessages(null)
+    pendingLiveSourceLink = null
+    failedSourceKeys.clear()
     cancelFallbackStart()
     binding?.overlayLoadingSkipButton?.isVisible = false
     binding?.playerLoadingOverlay?.isVisible = true
@@ -2987,8 +3158,10 @@ fun releasePlayer() {
 
     override fun onDestroyView() {
         // Never start playback after the player view is gone (e.g. user pressed back while
-        // the early-start grace period was still running).
+        // the early-start grace period or a live source switch was still pending).
         cancelFallbackStart()
+        liveSourceSwitchHandler.removeCallbacksAndMessages(null)
+        pendingLiveSourceLink = null
         super.onDestroyView()
     }
 

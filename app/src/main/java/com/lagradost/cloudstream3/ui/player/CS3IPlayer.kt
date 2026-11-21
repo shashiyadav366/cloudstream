@@ -73,6 +73,7 @@ import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.ui.SubtitleView
 import androidx.preference.PreferenceManager
@@ -325,9 +326,17 @@ class CS3IPlayer : IPlayer {
         subtitle: SubtitleData?,
         autoPlay: Boolean?,
         preview: Boolean,
+        freshStart: Boolean,
+        forcePlay: Boolean,
     ) {
         Log.i(TAG, "loadPlayer")
-        if (sameEpisode) {
+        if (freshStart) {
+            // A live source switch is a new player instance. Do not copy the previous
+            // mirror's position, window index or play state into it; every source has its
+            // own live timeline and must start from its own natural edge.
+            currentWindow = 0
+            playbackPosition = TIME_UNSET
+        } else if (sameEpisode) {
             saveData()
         } else {
             currentSubtitles = subtitle
@@ -340,6 +349,10 @@ class CS3IPlayer : IPlayer {
 
         // we want autoplay because of TV and UX
         isPlaying = autoPlay ?: isPlaying
+        // A source switch must keep playing even when "start paused" is enabled. This is
+        // applied at load time instead of firing a second Play event, which could seek a
+        // freshly prepared live player using stale position/window values.
+        if (forcePlay) isPlaying = true
 
         // release the current exoplayer and cache
         releasePlayer()
@@ -364,7 +377,7 @@ class CS3IPlayer : IPlayer {
                 }
             }
 
-            loadOnlinePlayer(context, link)
+            loadOnlinePlayer(context, link, forcePlay = forcePlay)
         } else if (data != null) {
             (imageGenerator as? PreviewGenerator)?.let { gen ->
                 if (preview) {
@@ -373,7 +386,7 @@ class CS3IPlayer : IPlayer {
                     gen.clear(sameEpisode)
                 }
             }
-            loadOfflinePlayer(context, data)
+            loadOfflinePlayer(context, data, forcePlay = forcePlay)
         } else {
             throw IllegalArgumentException("Requires link or uri")
         }
@@ -1137,6 +1150,10 @@ class CS3IPlayer : IPlayer {
                 when (event) {
                     CSPlayerEvent.Play -> {
                         event(PlayEvent(source))
+                        // Always carry the play intent explicitly. A player rebuilt while
+                        // buffering can be sitting in STATE_IDLE with playWhenReady=false; in
+                        // that state a bare play() is not enough to make it start again.
+                        playWhenReady = true
                         // If the player was stopped (e.g. notification dismissed) it lands in
                         // STATE_IDLE. A bare play() call is a no-op in that state, re-prepare and
                         // then resume to the current position once we are in STATE_READY again.
@@ -1275,6 +1292,11 @@ class CS3IPlayer : IPlayer {
     ): ExoPlayer {
         val exoPlayerBuilder =
             ExoPlayer.Builder(context)
+                // ExoPlayer's default bandwidth meter is an app-wide singleton. That makes a
+                // newly switched source inherit the previous source's measured throughput and
+                // jump straight to its quality. Give every player its own meter so each source
+                // starts from its own estimate and ramps up naturally.
+                .setBandwidthMeter(DefaultBandwidthMeter.Builder(context).build())
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(context).setLiveTargetOffsetMs(
                         PREFERRED_LIVE_OFFSET
@@ -1657,6 +1679,7 @@ return exoPlayerBuilder.build().apply {
         subSources: List<SingleSampleMediaSource>,
         audioSources: List<MediaSource> = emptyList(),
         onlineSource: DataSource.Factory? = null,
+        forcePlay: Boolean = false,
     ) {
         Log.i(TAG, "loadExo")
         val maxVideoHeight = getMaxVideoHeight(context)
@@ -1667,10 +1690,12 @@ return exoPlayerBuilder.build().apply {
             isLiveStream = false
             audioOnlyStream = audioOnlyHint || urlAudioOnlyHint
 
-            val playWhenReady = if (settings.player.startPaused.get()) {
-                false
-            } else {
-                isPlaying // this keep the current state of the player
+            val playWhenReady = when {
+                // A live source switch must continue playing, regardless of the global
+                // "start paused" preference or the old player's state.
+                forcePlay -> true
+                settings.player.startPaused.get() -> false
+                else -> isPlaying // this keeps the current state of the player
             }
 
             // ye this has to be a val for whatever reason
@@ -2081,7 +2106,7 @@ return exoPlayerBuilder.build().apply {
         }
     }
 
-    private fun loadOfflinePlayer(context: Context, data: ExtractorUri) {
+    private fun loadOfflinePlayer(context: Context, data: ExtractorUri, forcePlay: Boolean = false) {
         Log.i(TAG, "loadOfflinePlayer")
         try {
             currentDownloadedFile = data
@@ -2096,7 +2121,12 @@ return exoPlayerBuilder.build().apply {
             )
 
             subtitleHelper.setActiveSubtitles(activeSubtitles.toSet())
-            loadExo(context, listOf(MediaItemSlice(mediaItem, Long.MIN_VALUE)), subSources)
+            loadExo(
+                context,
+                listOf(MediaItemSlice(mediaItem, Long.MIN_VALUE)),
+                subSources,
+                forcePlay = forcePlay,
+            )
         } catch (t: Throwable) {
             Log.e(TAG, "loadOfflinePlayer error", t)
             event(ErrorEvent(t))
@@ -2228,7 +2258,12 @@ return exoPlayerBuilder.build().apply {
 
     @SuppressLint("UnsafeOptInUsageError")
     @MainThread
-    private fun loadOnlinePlayer(context: Context, link: ExtractorLink, retry: Boolean = false) {
+    private fun loadOnlinePlayer(
+        context: Context,
+        link: ExtractorLink,
+        retry: Boolean = false,
+        forcePlay: Boolean = false,
+    ) {
         Log.i(TAG, "loadOnlinePlayer name=${link.name} target=${StreamRequestContext.safeTarget(link.url)}")
         try {
             val mime = when (link.type) {
@@ -2270,7 +2305,7 @@ return exoPlayerBuilder.build().apply {
                         // this causes a *bug* that restarts all torrents from 0
                         // but I would call this a feature
                         releasePlayer()
-                        loadExo(context, listOf(), listOf())
+                        loadExo(context, listOf(), listOf(), forcePlay = forcePlay)
                     }
                     event(
                         StatusEvent(
@@ -2398,7 +2433,8 @@ return exoPlayerBuilder.build().apply {
                 mediaSlices = mediaItems,
                 subSources = subSources,
                 audioSources = audioSources,
-                onlineSource = onlineSourceFactory
+                onlineSource = onlineSourceFactory,
+                forcePlay = forcePlay,
             )
         } catch (t: Throwable) {
             Log.e(TAG, "loadOnlinePlayer error", t)
@@ -2409,11 +2445,15 @@ return exoPlayerBuilder.build().apply {
     override fun reloadPlayer(context: Context) {
         Log.i(TAG, "reloadPlayer")
 
+        // A reload is not a fresh open: it must preserve whether the user was watching.
+        // Capture playWhenReady before release() clears it, because isPlaying can be false
+        // while a live source is still buffering even though playback was requested.
+        val shouldResume = exoPlayer?.let { it.playWhenReady || it.isPlaying } ?: isPlaying
         releasePlayer(false)
         currentLink?.let {
-            loadOnlinePlayer(context, it)
+            loadOnlinePlayer(context, it, forcePlay = shouldResume)
         } ?: currentDownloadedFile?.let {
-            loadOfflinePlayer(context, it)
+            loadOfflinePlayer(context, it, forcePlay = shouldResume)
         }
     }
 

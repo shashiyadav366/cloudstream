@@ -36,6 +36,13 @@ class PrepareRetryPolicy(
         attemptCount = 0
     }
 
+    /** Fresh source loaded: start with a closed frame gate and no borrowed retry attempts. */
+    fun reset() {
+        playbackHealthy = false
+        attemptCount = 0
+        lastRetryTime = 0L
+    }
+
     /** Whether a failing player may re-prepare the current media right now. */
     fun shouldRetry(): Boolean {
         if (!playbackHealthy) return false
