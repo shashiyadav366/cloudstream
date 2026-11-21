@@ -16,8 +16,8 @@ const val STREAM_REQUEST_LOG_TAG = "StreamRequestCtx"
 const val STREAM_REQUEST_DEBUG_LOGS: Boolean = false
 
 /**
- * Resolver applied to every request the Media3 HLS lifecycle generates for one stream
- * (master/variant playlists, live refreshes, segments, keys, license requests), so the
+ * Resolver applied to every request the Media3 HLS/DASH lifecycle generates for one stream
+ * (master/manifest playlists, live refreshes, segments, keys, license requests), so the
  * stream-scoped [StreamRequestContext] survives playlist parsing, redirects and refreshes
  * instead of only being visible on the very first request.
  */

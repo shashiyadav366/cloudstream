@@ -6,9 +6,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import okio.ByteString.Companion.encodeUtf8
 
 /**
- * Immutable, stream-scoped HTTP request context for every request the Media3 HLS
- * lifecycle makes for one playing stream: master playlist, variant playlists, live
- * refreshes, media segments, encryption keys and (through the same factory) DRM
+ * Immutable, stream-scoped HTTP request context for every request the Media3 HLS/DASH
+ * lifecycle makes for one playing stream: master/manifest playlist, variant playlists,
+ * live refreshes, media segments, encryption keys and (through the same factory) DRM
  * license requests.
  *
  * The context is created once per stream in `CS3IPlayer.createVideoSource` and is only
@@ -43,16 +43,16 @@ data class StreamRequestContext(
      * Applies this context to [dataSpec] without clobbering headers already set on it.
      * Additionally performs the reference player's per-request credential rewrite: URI
      * user-info (`scheme://user:pass@host/...`) is moved to an `Authorization: Basic`
-     * header and stripped from the URI. Signed HLS query parameters are re-attached to
-     * relative playlist/segment/key requests in the same stream directory. Returns the same
-     * instance when nothing changes.
+     * header and stripped from the URI. Signed HLS/DASH query parameters are re-attached
+     * only when the target request is the same path or the token is path-agnostic.
+     * Returns the same instance when nothing changes.
      */
     fun applyTo(dataSpec: DataSpec): DataSpec {
         val existing = dataSpec.httpRequestHeaders
         val merged = mergedRequestHeaders(existing)
         val originalUri = dataSpec.uri.toString()
-        // Signed HLS CDNs often put the token only on the playlist URL. Media3 drops the query
-        // when resolving relative segment/key URLs, so re-attach it to same-stream requests.
+        // Signed HLS/DASH CDNs may put the token only on the manifest URL. Only re-attach it
+        // when the target is the same path or the token is explicitly path-agnostic.
         val signedUri = inheritSignedQuery(uri, originalUri)
         val userInfo = userInfoFrom(signedUri)
         if (userInfo != null) {
@@ -179,6 +179,7 @@ data class StreamRequestContext(
             val targetInTree = targetPath.path == sourceDir ||
                 targetPath.path.startsWith("$sourceDir/")
             if (!targetInTree) return targetUri
+            if (!canInheritSignature(sourceParams, sourcePath.path, targetPath.path)) return targetUri
 
             val suffix = buildString {
                 append(if (targetPath.query.isNullOrBlank()) "?" else "&")
@@ -190,6 +191,46 @@ data class StreamRequestContext(
             }
             return targetUri.substringBefore('#') + suffix +
                 targetUri.substringAfter('#', "").let { if (it.isEmpty()) "" else "#$it" }
+        }
+
+        /**
+         * Signed query parameters may only be copied when their signature is not bound to the
+         * exact request path. CloudFront (`Expires`/`Signature`/`Key-Pair-Id`) and nginx
+         * (`expires`/`md5`) signatures cover the path they were generated for, so reusing them
+         * on a variant playlist or segment returns 403 and looks like an expired link.
+         *
+         * Akamai `hdnea`/`hdnts` tokens with a wildcard ACL are path-agnostic and must still be
+         * inherited, otherwise HLS rendition switches lose authorization.
+         */
+        private fun canInheritSignature(
+            sourceParams: List<Pair<String, String>>,
+            sourcePath: String,
+            targetPath: String,
+        ): Boolean {
+            if (sourcePath == targetPath) return true
+
+            val akamai = sourceParams.firstOrNull { (key, _) ->
+                key.equals("hdnea", ignoreCase = true) || key.equals("hdnts", ignoreCase = true)
+            }
+            if (akamai != null) {
+                val acl = tokenValue(akamai.second, "acl")
+                return acl.isNullOrEmpty() || acl.contains('*')
+            }
+
+            // CloudFront, nginx and provider-specific tokens such as `s=...signature` are
+            // path-bound. The original player never rewrites relative playlist URLs, so do
+            // not inherit them onto a different path.
+            return false
+        }
+
+        private fun tokenValue(token: String, name: String): String? {
+            token.split('~', '|', '&', ';').forEach { part ->
+                val trimmed = part.trim()
+                if (trimmed.startsWith("$name=", ignoreCase = true)) {
+                    return trimmed.substringAfter('=')
+                }
+            }
+            return null
         }
 
         private data class UriParts(

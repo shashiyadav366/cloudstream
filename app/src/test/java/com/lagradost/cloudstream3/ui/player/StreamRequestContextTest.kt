@@ -190,30 +190,24 @@ class StreamRequestContextTest {
     }
 
     @Test
-    fun `inheritSignedQuery copies signed params onto same-stream playlist and segment urls`() {
+    fun `inheritSignedQuery does not copy path-bound tokens onto other rendition or segment urls`() {
         val source =
             "https://moon.goldenkite.top/vd/TOKEN/master.m3u8?s=s1.1795109216.4.signature"
+        val variant = "https://moon.goldenkite.top/vd/TOKEN/sd/4/index.m3u8"
+        val segment = "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts"
 
+        // Provider-specific `s=...signature` tokens are path-bound. The original player never
+        // rewrites relative playlist URLs, so a quality switch must not inherit them.
+        assertEquals(variant, StreamRequestContext.inheritSignedQuery(source, variant))
+        assertEquals(segment, StreamRequestContext.inheritSignedQuery(source, segment))
         assertEquals(
-            "https://moon.goldenkite.top/vd/TOKEN/sd/4/index.m3u8?s=s1.1795109216.4.signature",
-            StreamRequestContext.inheritSignedQuery(
-                source,
-                "https://moon.goldenkite.top/vd/TOKEN/sd/4/index.m3u8",
-            )
+            "$segment?token=abc",
+            StreamRequestContext.inheritSignedQuery(source, "$segment?token=abc"),
         )
+        // Only an exact same-path request gets the original query restored.
         assertEquals(
-            "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts?s=s1.1795109216.4.signature",
-            StreamRequestContext.inheritSignedQuery(
-                source,
-                "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts",
-            )
-        )
-        assertEquals(
-            "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts?token=abc&s=s1.1795109216.4.signature",
-            StreamRequestContext.inheritSignedQuery(
-                source,
-                "https://moon.goldenkite.top/vd/TOKEN/sd/4/1.ts?token=abc",
-            )
+            source,
+            StreamRequestContext.inheritSignedQuery(source, source.substringBefore('?')),
         )
     }
 
@@ -267,5 +261,38 @@ class StreamRequestContextTest {
 
         assertEquals("http://host/live.m3u8", uri)
         assertTrue(headers["Authorization"]?.startsWith("Basic ") == true)
+    }
+
+    @Test
+    fun `inheritSignedQuery only copies signatures that are safe for the target path`() {
+        val cloudFront =
+            "https://cdn.example.com/live/master.m3u8?Expires=1795230900&Signature=abc&Key-Pair-Id=K1"
+
+        // Path-bound signatures cannot be reused on a different rendition.
+        assertEquals(
+            "https://cdn.example.com/live/720p/index.m3u8",
+            StreamRequestContext.inheritSignedQuery(
+                cloudFront,
+                "https://cdn.example.com/live/720p/index.m3u8",
+            )
+        )
+        // Same path still needs the query restored if Media3 dropped it.
+        assertEquals(
+            cloudFront,
+            StreamRequestContext.inheritSignedQuery(
+                cloudFront,
+                "https://cdn.example.com/live/master.m3u8",
+            )
+        )
+
+        val akamai =
+            "https://cdn.example.com/live/master.m3u8?hdnea=st=1~exp=2~acl=/*~hmac=x"
+        assertEquals(
+            "https://cdn.example.com/live/720p/index.m3u8?hdnea=st=1~exp=2~acl=/*~hmac=x",
+            StreamRequestContext.inheritSignedQuery(
+                akamai,
+                "https://cdn.example.com/live/720p/index.m3u8",
+            )
+        )
     }
 }
