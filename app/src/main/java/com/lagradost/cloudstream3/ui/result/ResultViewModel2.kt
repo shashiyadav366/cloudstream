@@ -1165,16 +1165,9 @@ class ResultViewModel2 : ViewModel() {
                 txt("${it.name} ${Qualities.getStringByInt(it.quality)}$size")
                 }*/) { selected ->
                 val index = selected ?: return@postPopup
-                // Remember the chosen source for this stream.
-                if (rememberEnabled) {
-                    links.links.getOrNull(index)?.let { chosen ->
-                        setKey(
-                            "remembered_stream_source",
-                            streamKey,
-                            linkSourceKey(chosen)
-                        )
-                    }
-                }
+                // Do not save here. A source is remembered only after GeneratorPlayer
+                // confirms it actually played, so selecting a broken mirror does not
+                // become the source restored on the next visit.
                 callback.invoke(links to index)
             }
         }

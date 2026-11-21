@@ -174,6 +174,12 @@ class GeneratorPlayer : FullScreenPlayer() {
          */
         private const val LIVE_SOURCE_SWITCH_DEBOUNCE_MS = 150L
 
+        /**
+         * A source is only remembered after it has actually kept playing this long. A link that
+         * merely reaches READY before a 401/403 must never become the remembered source.
+         */
+        private const val REMEMBER_PLAYBACK_CONFIRM_MS = 2_000L
+
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
         fun newInstance(
             generator: VideoGenerator<*>,
@@ -218,6 +224,8 @@ class GeneratorPlayer : FullScreenPlayer() {
      * long wait before expiry does not make [playerError] think an error renewal is running.
      */
     private var signedUrlRefreshJob: Job? = null
+    /** Delayed confirmation that a newly loaded source is really playing before it is remembered. */
+    private var rememberPlaybackJob: Job? = null
     /** One provider fallback per offline playback attempt, so a broken file cannot loop. */
     private var offlineFallbackAttempted = false
     /** Bounds reactive re-resolution (no error/renewal loops). */
@@ -240,7 +248,11 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun currentStreamKey(): String? {
         val meta = currentMeta ?: return null
         return when (meta) {
-            is ResultEpisode -> "stream_ep_${meta.id}_${meta.sourcePlugin ?: ""}"
+            // Must match ResultViewModel2.streamSourceKey so the source picker reads the
+            // same value that is stored here after healthy playback.
+            is ResultEpisode ->
+                "stream_src_${meta.id}_${meta.sourcePlugin ?: viewModel.state.generatorState?.sourcePlugin ?: ""}"
+
             is ExtractorUri -> "stream_uri_${meta.id ?: meta.uri.hashCode()}_${meta.sourcePlugin ?: ""}"
             else -> "stream_${meta.hashCode()}"
         }
@@ -273,6 +285,12 @@ class GeneratorPlayer : FullScreenPlayer() {
         val streamKey = currentStreamKey() ?: return
         val key = videoLinkKey(link) ?: return
         CloudStreamApp.setKey("remembered_stream_source", streamKey, key)
+    }
+
+    /** Drops a pending confirmation when the source changes or playback fails. */
+    private fun cancelRememberPlaybackConfirmation() {
+        rememberPlaybackJob?.cancel()
+        rememberPlaybackJob = null
     }
 
     /** Forgets a saved source only when that exact source is the one that failed. */
@@ -472,13 +490,30 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun playerStatusChanged() {
         super.playerStatusChanged()
-        if (player.getIsPlaying()) {
-            viewModel.forceClearCache = false
-            // Only a source that actually plays is restored on the next visit.
-            rememberSource(currentSelectedLink)
-            // Reference-player tier 1 gate: playback proved it can render, so the
-            // prepare-retry budget re-opens and the attempt count resets.
-            prepareRetryPolicy.markPlaybackHealthy()
+        if (!player.getIsPlaying()) return
+        viewModel.forceClearCache = false
+        // Retry budget can reopen as soon as rendering is proven; only the remembered
+        // source needs the longer confirmation below.
+        prepareRetryPolicy.markPlaybackHealthy()
+        if (rememberPlaybackJob?.isActive == true) return
+
+        // ExoPlayer can report READY/playing for a fraction of a second before the first
+        // segment 401/403 arrives. Wait until the source has really kept playing before
+        // storing it, so a broken mirror can never become the remembered source.
+        val link = currentSelectedLink ?: return
+        val generation = sourceLoadGeneration
+        rememberPlaybackJob = ioSafe {
+            delay(REMEMBER_PLAYBACK_CONFIRM_MS)
+            if (!isActive || !isAdded || !isPlayerActive.get() ||
+                sourceLoadGeneration != generation || currentSelectedLink !== link
+            ) return@ioSafe
+            runOnMainThread {
+                if (!isAdded || !isPlayerActive.get() ||
+                    sourceLoadGeneration != generation || currentSelectedLink !== link ||
+                    !player.getIsPlaying()
+                ) return@runOnMainThread
+                rememberSource(link)
+            }
         }
     }
 
@@ -770,6 +805,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         // the new source its own clean retry budget. The generation guard stops a slow
         // re-resolution from overwriting a newer user-selected source.
         sourceLoadGeneration++
+        cancelRememberPlaybackConfirmation()
         signedUrlRefreshJob?.cancel()
         streamRenewalJob?.cancel()
         prepareRetryPolicy.reset()
@@ -2064,6 +2100,8 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun playerError(exception: Throwable) {
         val errorKind = StreamPlaybackErrors.classify(exception)
+        // Any error invalidates the in-flight "this source really played" confirmation.
+        cancelRememberPlaybackConfirmation()
         // A load replaced by a newer source often reports a cancellation. Ignoring it keeps a
         // stale prepare from showing an error or starting yet another fallback.
         if (errorKind == StreamErrorKind.Cancelled) {
@@ -2618,6 +2656,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     override fun onDestroy() {
         ResultFragment.updateUI()
         currentVerifyLink?.cancel()
+        cancelRememberPlaybackConfirmation()
         streamRenewalJob?.cancel()
         signedUrlRefreshJob?.cancel()
         liveSourceSwitchHandler.removeCallbacksAndMessages(null)
@@ -3144,6 +3183,7 @@ fun releasePlayer() {
     currentSelectedLink = null
     isPlayerActive.set(false)
     sourceLoadGeneration++
+    cancelRememberPlaybackConfirmation()
     streamRenewalJob?.cancel()
     signedUrlRefreshJob?.cancel()
     liveSourceSwitchHandler.removeCallbacksAndMessages(null)

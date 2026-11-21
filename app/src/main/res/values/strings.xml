@@ -519,9 +519,6 @@
     <string name="video_singular">Video</string>
     <string name="source_error">Source error</string>
     <string name="remote_error">Remote error</string>
-    <string name="stream_link_expired">The site\'s stream link has expired. Return to the page and play the video again to get a fresh link.</string>
-    <string name="stream_link_gone">The site\'s stream is no longer available.</string>
-    <string name="stream_http_error" formatted="true">The site rejected the stream request (HTTP %1$d).</string>
     <string name="render_error">Renderer error</string>
     <string name="encoding_error">Encoding error</string>
     <string name="unsupported_error">Unsupported error</string>

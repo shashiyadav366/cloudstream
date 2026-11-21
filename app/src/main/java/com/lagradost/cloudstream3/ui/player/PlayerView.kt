@@ -679,22 +679,6 @@ class PlayerView @JvmOverloads constructor(
             }
         }
 
-        // Media3 reports HTTP failures as an opaque 2004. Translate the underlying status so a
-        // short-lived signed link says "expired" instead of showing a meaningless player code.
-        val httpStatus = StreamPlaybackErrors.httpStatus(exception)
-        if (exception is PlaybackException &&
-            exception.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
-            httpStatus != null
-        ) {
-            val message = when (httpStatus) {
-                401, 403 -> context.getString(R.string.stream_link_expired)
-                404, 410 -> context.getString(R.string.stream_link_gone)
-                else -> context.getString(R.string.stream_http_error, httpStatus)
-            }
-            showErrorToast(message)
-            return
-        }
-
         when (exception) {
             is PlaybackException -> {
                 val msg = exception.message ?: ""
