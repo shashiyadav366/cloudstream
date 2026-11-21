@@ -1124,6 +1124,7 @@ class ResultViewModel2 : ViewModel() {
         text: UiText,
         isCasting: Boolean = false,
         retryOnEmpty: Boolean = false,
+        rememberSource: Boolean = true,
         callback: (Pair<LinkLoadingResult, Int>) -> Unit
     ) {
         // TODO Add skip loading here
@@ -1140,7 +1141,8 @@ class ResultViewModel2 : ViewModel() {
                 return@loadLinks
             }
             val streamKey = streamSourceKey(result)
-            val rememberEnabled = isRememberStreamSourceEnabled()
+            // One-off actions (copy/share) must never reuse or overwrite a remembered source.
+            val rememberEnabled = rememberSource && isRememberStreamSourceEnabled()
             val remembered = if (rememberEnabled) getKey<String>("remembered_stream_source", streamKey) else null
             val rememberedIndex =
                 remembered?.let { key -> links.links.indexOfFirst { linkSourceKey(it) == key } }
@@ -1708,7 +1710,8 @@ class ResultViewModel2 : ViewModel() {
                         click.data,
                         action.sourceTypes,
                         action.name,
-                        retryOnEmpty = action.retryOnEmptyLinks
+                        retryOnEmpty = action.retryOnEmptyLinks,
+                        rememberSource = action.rememberSource
                     ) { (result, index) ->
                         action.runActionSafe(
                             activity,

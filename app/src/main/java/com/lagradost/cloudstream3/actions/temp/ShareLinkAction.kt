@@ -24,6 +24,9 @@ class ShareLinkAction : VideoClickAction() {
 
     override val oneSource = true
 
+    // Share is a one-off action: always let the user pick a fresh link.
+    override val rememberSource = false
+
     // Share is useless without a link, so retry once when the first load is empty.
     override val retryOnEmptyLinks = true
 

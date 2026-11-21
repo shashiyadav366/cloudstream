@@ -201,6 +201,13 @@ abstract class VideoClickAction {
     /** Retry link resolution once with a cleared cache when the first load is empty. */
     open val retryOnEmptyLinks: Boolean = false
 
+    /**
+     * Whether a picked source may be remembered and silently reused next time. Playback wants
+     * this for convenience, but one-off actions (copy/share) must always show a fresh picker so
+     * the user can choose a different link each time instead of reusing a stale saved one.
+     */
+    open val rememberSource: Boolean = true
+
     /** Determines which plugin a given provider is from. This is the full path to the plugin. */
     var sourcePlugin: String? = null
 

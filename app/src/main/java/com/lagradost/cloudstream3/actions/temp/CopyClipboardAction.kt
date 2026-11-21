@@ -12,6 +12,9 @@ class CopyClipboardAction: VideoClickAction() {
 
     override val oneSource = true
 
+    // Copy is a one-off action: always let the user pick a fresh link.
+    override val rememberSource = false
+
     override fun shouldShow(context: Context?, video: ResultEpisode?) = true
 
     override suspend fun runAction(
