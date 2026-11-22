@@ -107,6 +107,21 @@ object StreamLinkRenewal {
     }
 
     /**
+     * Links saved before the provider exposed a token have no readable expiry to compare. Accept
+     * any still-valid fresh URL in the same slot; after it is installed the normal expiry-aware
+     * scheduling takes over.
+     */
+    fun pickFreshProactiveCandidateWithoutExpiry(
+        current: ExtractorLink,
+        candidates: List<ExtractorLink>,
+        now: Long = System.currentTimeMillis(),
+    ): ExtractorLink? = candidates.firstOrNull { candidate ->
+        matchesIdentity(current, candidate) &&
+                isFresher(current, candidate) &&
+                (signedExpiryMillis(candidate.url) ?: 0L) > now
+    }
+
+    /**
      * Checkpoints before the signed URL dies. Several attempts are intentional: some sites only
      * expose the next token shortly before expiry, and a failed scrape must not be fatal while
      * the current URL is still usable. The reactive 401/403 path remains the final fallback.

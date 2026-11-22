@@ -32,12 +32,32 @@ data class StreamRequestContext(
     val cookies: String?,
 ) {
     /**
+     * Live mutable state for the one stream this context belongs to. Renewal updates these
+     * instead of reloading the player: Media3 keeps decoding the old segments and its next
+     * live playlist refresh transparently picks up the fresh signed URL and headers.
+     */
+    @Volatile
+    private var activeUri: String = uri
+
+    @Volatile
+    private var refreshedHeaders: Map<String, String> = emptyMap()
+
+    /** Swaps the signed URL in place so no player rebuild (and no black frame) is needed. */
+    fun updateStream(url: String, newHeaders: Map<String, String>?) {
+        activeUri = url
+        if (!newHeaders.isNullOrEmpty()) refreshedHeaders = newHeaders
+    }
+
+    private fun currentHeaders(): Map<String, String> =
+        if (refreshedHeaders.isEmpty()) headers else mergeHeaders(headers, refreshedHeaders)
+
+    /**
      * Merges [perRequestHeaders] (highest precedence) over this context's headers.
      * The override value wins per header name, the first-seen key spelling is kept so a
      * header is never sent twice under different casings.
      */
     fun mergedRequestHeaders(perRequestHeaders: Map<String, String>): Map<String, String> =
-        mergeHeaders(base = headers, override = perRequestHeaders)
+        mergeHeaders(base = currentHeaders(), override = perRequestHeaders)
 
     /**
      * Applies this context to [dataSpec] without clobbering headers already set on it.
@@ -51,9 +71,18 @@ data class StreamRequestContext(
         val existing = dataSpec.httpRequestHeaders
         val merged = mergedRequestHeaders(existing)
         val originalUri = dataSpec.uri.toString()
+        // The master/manifest request is the one made with the stream's original location.
+        // Point it at the renewed URL in place; Media3's normal live playlist refresh then
+        // fetches the fresh token while playback continues uninterrupted.
+        val sourceUri = activeUri
+        val targetUri = if (sourceUri != uri && isSameLocation(originalUri, uri)) {
+            sourceUri
+        } else {
+            originalUri
+        }
         // Signed HLS/DASH CDNs may put the token only on the manifest URL. Only re-attach it
         // when the target is the same path or the token is explicitly path-agnostic.
-        val signedUri = inheritSignedQuery(uri, originalUri)
+        val signedUri = inheritSignedQuery(sourceUri, targetUri)
         val userInfo = userInfoFrom(signedUri)
         if (userInfo != null) {
             val (cleanedUri, withAuth) = moveUserInfoToBasicAuth(signedUri, userInfo, merged)
@@ -62,9 +91,9 @@ data class StreamRequestContext(
                 .setHttpRequestHeaders(withAuth)
                 .build()
         }
-        if (merged == existing && signedUri == originalUri) return dataSpec
+        if (merged == existing && signedUri == targetUri) return dataSpec
         return dataSpec.buildUpon()
-            .setUri(if (signedUri == originalUri) dataSpec.uri else Uri.parse(signedUri))
+            .setUri(if (signedUri == targetUri) dataSpec.uri else Uri.parse(signedUri))
             .setHttpRequestHeaders(merged)
             .build()
     }
@@ -123,6 +152,34 @@ data class StreamRequestContext(
 
         fun findHeader(headers: Map<String, String>, name: String): String? =
             headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+        /** True when two URLs address the same resource, ignoring query and fragment. */
+        internal fun isSameLocation(first: String, second: String): Boolean {
+            val a = splitUri(first) ?: return first == second
+            val b = splitUri(second) ?: return first == second
+            return a.scheme.equals(b.scheme, ignoreCase = true) &&
+                    a.authority.equals(b.authority, ignoreCase = true) &&
+                    a.path == b.path
+        }
+
+        /**
+         * Merges two `Cookie` headers by name so the fresh WebView value wins without sending a
+         * cookie twice. Values may themselves contain `=`, so only the first one splits the pair.
+         */
+        fun mergeCookieHeaders(existing: String?, fresh: String?): String? {
+            val result = LinkedHashMap<String, String>()
+            fun add(raw: String?) {
+                raw?.split(';')?.forEach { part ->
+                    val cookie = part.trim()
+                    if (cookie.isEmpty()) return@forEach
+                    val name = cookie.substringBefore('=').trim()
+                    if (name.isNotEmpty()) result[name] = cookie
+                }
+            }
+            add(existing)
+            add(fresh)
+            return result.values.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        }
 
         /**
          * User-info (credentials) embedded in a URI authority:

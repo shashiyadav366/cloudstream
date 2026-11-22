@@ -14,6 +14,7 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.actions.temp.CloudStreamPackage
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.newAudioFile
 import com.lagradost.cloudstream3.ui.browser.BrowserHistory
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
@@ -42,6 +43,8 @@ import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.safefile.SafeFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -251,6 +254,87 @@ object OfflinePlaybackHelper {
     )
 
     private const val BROWSER_MEDIA_CACHE_PREFIX = "browser_standalone_media_"
+
+    /** Never matched: media URLs are collected through WebViewResolver.additionalUrls instead. */
+    private val NO_INTERCEPT = Regex("(?!)")
+
+    private const val HIDDEN_WEBVIEW_TIMEOUT_MS = 30_000L
+
+    /**
+     * Warms the fresh signed manifest before the player is pointed at it. The CDN's signed
+     * cookies are issued by this response, so a prefetch also gives Media3's next playlist
+     * refresh everything it needs without a visible stall.
+     */
+    suspend fun prefetchSignedMedia(link: ExtractorLink): ExtractorLink? = runCatching {
+        val response = app.get(
+            link.url,
+            headers = link.headers + mapOf("Range" to "bytes=0-"),
+        )
+        val successful = response.okhttpResponse.isSuccessful
+        // The fresh master's response mints the CDN cookies that authorize variants/segments.
+        // They must be stored before the player loads this host, or a host change reload 403s.
+        val setCookies = response.okhttpResponse.headers("Set-Cookie")
+        response.okhttpResponse.close()
+        if (!successful) return@runCatching null
+
+        if (setCookies.isNotEmpty()) {
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    val jar = CookieManager.getInstance()
+                    setCookies.forEach { jar.setCookie(link.url, it) }
+                }
+            }
+            val jarCookie = runCatching { CookieManager.getInstance().getCookie(link.url) }
+                .getOrNull()
+            val existing = StreamRequestContext.findHeader(link.headers, "Cookie")
+            StreamRequestContext.mergeCookieHeaders(existing, jarCookie)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { merged ->
+                    val key = link.headers.keys.firstOrNull { it.equals("Cookie", true) }
+                        ?: "Cookie"
+                    // ExtractorLink is an open class, not a data class; update its mutable header
+                    // map instead of relying on copy().
+                    link.headers = link.headers + (key to merged)
+                    return@runCatching link
+                }
+        }
+        link
+    }.getOrNull()
+
+    /**
+     * Idempotent start script for the hidden renewal WebView. Hotstar issues the signed manifest
+     * only after its player starts, so replay the same user gesture the browser used. The script is
+     * injected on every intercepted request by WebViewResolver; the guard keeps it harmless.
+     */
+    private val HIDDEN_REPLAY_SCRIPT = """
+        (function () {
+          if (window.__CS_RENEWAL_STARTED__) return;
+          window.__CS_RENEWAL_STARTED__ = true;
+          function start() {
+            try {
+              var videos = document.querySelectorAll('video');
+              for (var i = 0; i < videos.length; i++) {
+                try { videos[i].muted = true; } catch (e) { }
+                try { var p = videos[i].play(); if (p && p.catch) p.catch(function () {}); } catch (e) { }
+              }
+              var selectors = [
+                'button[aria-label*="play" i]', 'button[title*="play" i]',
+                'button[data-testid*="play" i]', '[class*="play-button" i]',
+                '[class*="playButton" i]', '[data-testid*="play" i]'
+              ];
+              for (var s = 0; s < selectors.length; s++) {
+                var nodes = document.querySelectorAll(selectors[s]);
+                for (var j = 0; j < nodes.length; j++) {
+                  try { nodes[j].click(); } catch (e) { }
+                }
+              }
+            } catch (e) { }
+          }
+          try { start(); } catch (e) { }
+          setTimeout(start, 1200);
+          setTimeout(start, 3000);
+        })();
+    """.trimIndent()
 
     /**
      * Opens media found by the in-app browser in CloudStream's own player.
@@ -566,7 +650,12 @@ object OfflinePlaybackHelper {
         currentHeaders: Map<String, String>,
     ): Pair<String, Map<String, String>>? {
         val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
-        val currentExpiry = StreamLinkRenewal.signedExpiryMillis(currentUrl) ?: return null
+        // A bare URL saved by an older build has no token to read. Hotstar/AIV can still be
+        // renewed from the live page; other hosts require a readable expiry to stay safe.
+        val currentExpiry = StreamLinkRenewal.signedExpiryMillis(currentUrl)
+            ?: if (MediaSniffer.isHotstarUrl(currentUrl) || MediaSniffer.isAivCdnUrl(currentUrl)) {
+                0L
+            } else return null
         val currentPath = current.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty()
         if (currentPath.isBlank() || currentPath == "/") return null
 
@@ -578,6 +667,15 @@ object OfflinePlaybackHelper {
         val pageOrigin = if (pageHost != null) {
             "${pageUri?.scheme?.takeIf { it.isNotBlank() } ?: "https"}://$pageHost"
         } else null
+
+        // Hotstar/AIV mint the token from player JS after a play gesture. A plain HTTP re-read of
+        // the page never sees it, so replay the source page in a hidden WebView first.
+        if (MediaSniffer.isHotstarUrl(currentUrl) || MediaSniffer.isAivCdnUrl(currentUrl)) {
+            renewViaHiddenWebView(
+                currentUrl, page, currentHeaders, currentExpiry, currentPath, userAgent, pageOrigin
+            )?.let { return it }
+        }
+
         val pageHeaders = buildMap {
             put("User-Agent", userAgent)
             put("Referer", page)
@@ -618,22 +716,120 @@ object OfflinePlaybackHelper {
             }
             .maxByOrNull { it.first } ?: return null
 
-        val freshUrl = fresh.second
-        if (freshUrl.equals(currentUrl, ignoreCase = true)) return null
+        return applyRenewedMedia(
+            currentUrl, page, fresh.second, currentHeaders, userAgent, pageOrigin
+        )
+    }
+
+    /** True only for a still-valid, genuinely newer signed URL of the same media path. */
+    private fun isFresherSignedUrl(
+        candidate: String,
+        currentUrl: String,
+        currentPath: String,
+        currentExpiry: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (candidate.equals(currentUrl, ignoreCase = true)) return false
+        val uri = runCatching { Uri.parse(candidate) }.getOrNull() ?: return false
+        if (uri.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty() != currentPath) return false
+        val expiry = StreamLinkRenewal.signedExpiryMillis(candidate) ?: return false
+        return expiry > nowMillis && (currentExpiry <= 0L || expiry > currentExpiry)
+    }
+
+    /**
+     * Replays the source page in a short-lived WebView using the browser's own session cookies,
+     * User-Agent and Referer, and captures the fresh media request emitted by the site's player.
+     * Requests are matched by path (the CDN host and token change between renewals).
+     */
+    private suspend fun renewViaHiddenWebView(
+        currentUrl: String,
+        page: String,
+        currentHeaders: Map<String, String>,
+        currentExpiry: Long,
+        currentPath: String,
+        userAgent: String,
+        pageOrigin: String?,
+    ): Pair<String, Map<String, String>>? {
+        val mediaPath = Regex(
+            "https?://[^/]+" + Regex.escape(currentPath) + """(?:[?#]|${'$'})""",
+            RegexOption.IGNORE_CASE,
+        )
+        val referer = currentHeaders.entries.firstOrNull {
+            it.key.equals("Referer", ignoreCase = true)
+        }?.value?.takeIf { it.isNotBlank() } ?: page
+        val nowMillis = System.currentTimeMillis()
+
+        val resolver = WebViewResolver(
+            interceptUrl = NO_INTERCEPT,
+            additionalUrls = listOf(mediaPath),
+            userAgent = userAgent,
+            useOkhttp = false,
+            script = HIDDEN_REPLAY_SCRIPT,
+            timeout = HIDDEN_WEBVIEW_TIMEOUT_MS,
+        )
+        val (_, captured) = resolver.resolveUsingWebView(
+            url = page,
+            referer = referer,
+            headers = buildMap {
+                put("User-Agent", userAgent)
+                put("Referer", referer)
+                pageOrigin?.let { put("Origin", it) }
+                put("Accept-Language", "en-US,en;q=0.9")
+                // Do not add a Cookie header here. The WebView already sends the shared
+                // CookieManager cookies for this domain; a manual copy can duplicate/conflict
+                // with the session cookie and make Hotstar report a logged-out session.
+            },
+            method = "GET",
+            requestCallBack = { request ->
+                isFresherSignedUrl(
+                    request.url.toString(), currentUrl, currentPath, currentExpiry, nowMillis
+                )
+            },
+        )
+
+        val freshUrl = captured
+            .map { it.url.toString() }
+            .filter {
+                isFresherSignedUrl(it, currentUrl, currentPath, currentExpiry, nowMillis)
+            }
+            .maxByOrNull { StreamLinkRenewal.signedExpiryMillis(it) ?: 0L }
+            ?: return null
+        return applyRenewedMedia(currentUrl, page, freshUrl, currentHeaders, userAgent, pageOrigin)
+    }
+
+    /** Installs the fresh link with the page's request identity and updates both cache keys. */
+    private fun applyRenewedMedia(
+        currentUrl: String,
+        page: String,
+        freshUrl: String,
+        currentHeaders: Map<String, String>,
+        userAgent: String,
+        pageOrigin: String?,
+    ): Pair<String, Map<String, String>> {
         val freshHeaders = currentHeaders.toMutableMap().apply {
             put("Referer", page)
-            if (none { it.key.equals("User-Agent", ignoreCase = true) }) {
-                put("User-Agent", userAgent)
-            }
+            if (none { it.key.equals("User-Agent", ignoreCase = true) }) put("User-Agent", userAgent)
             pageOrigin?.let { origin ->
                 if (none { it.key.equals("Origin", ignoreCase = true) }) put("Origin", origin)
             }
-            // Replace a stale saved cookie with the one the WebView still holds for this page.
-            runCatching { CookieManager.getInstance().getCookie(page) }
+            // Replace a stale saved cookie with the WebView's current session cookie for the
+            // page, then merge the CDN-scoped signed cookies minted for the fresh master. Those
+            // are issued by the master response and are what authorize variant/segment requests.
+            val pageCookies = runCatching { CookieManager.getInstance().getCookie(page) }
                 .getOrNull()
+            val oldCdnCookies = runCatching { CookieManager.getInstance().getCookie(currentUrl) }
+                .getOrNull()
+            val freshCdnCookies = runCatching { CookieManager.getInstance().getCookie(freshUrl) }
+                .getOrNull()
+            StreamRequestContext.mergeCookieHeaders(
+                StreamRequestContext.mergeCookieHeaders(pageCookies, oldCdnCookies),
+                freshCdnCookies,
+            )
                 ?.takeIf { it.isNotBlank() }
                 ?.let { put("Cookie", it) }
         }
+        // Continue Watching still points at the old URL. Cache the renewed details under both
+        // keys so replaying that card does not send the expired token back to the player.
         val oldCacheKey = BROWSER_MEDIA_CACHE_PREFIX + currentUrl.hashCode()
         getKey<StandaloneMediaCache>(oldCacheKey)?.let { cached ->
             val updated = cached.copy(url = freshUrl, headers = freshHeaders)

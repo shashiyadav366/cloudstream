@@ -131,6 +131,11 @@ data class VideoState(
     @Contract(pure = true)
     fun add(item: VideoLink): VideoState = copy(links = links.add(item))
 
+    /** Swaps a renewed link into the same source slot instead of growing the source list. */
+    @Contract(pure = true)
+    fun replace(old: VideoLink, new: VideoLink): VideoState =
+        copy(links = links.remove(old).add(new))
+
     @Contract(pure = true)
     fun add(item: VideoSkipStamp): VideoState = copy(stamps = stamps.add(item))
 

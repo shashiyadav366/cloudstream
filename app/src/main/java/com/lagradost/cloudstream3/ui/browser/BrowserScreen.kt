@@ -114,6 +114,35 @@ object BrowserScreen : Screen {
 
     fun resume() = retainedManager?.resume()
 
+    /**
+     * Replaces a renewed signed URL in the detected list and drops older duplicate observations
+     * of the same media, so copying from the sheet never returns an already-expired token.
+     */
+    fun replaceDetectedMediaUrl(oldUrl: String, freshUrl: String, headers: Map<String, String>) {
+        val tab = retainedManager?.activeTab ?: return
+        var replaced = false
+        val updated = tab.detectedMedia.mapNotNull { media ->
+            if (MediaSniffer.isSameMediaUrl(media.url, oldUrl)) {
+                if (replaced) {
+                    null
+                } else {
+                    replaced = true
+                    media.copy(
+                        url = freshUrl,
+                        headers = media.headers + headers,
+                        detectedAt = System.currentTimeMillis(),
+                    )
+                }
+            } else {
+                media
+            }
+        }
+        // Also collapse duplicates already stored by older builds, even if this renewal did not
+        // match an entry directly.
+        val deduped = MediaSniffer.dedupe(updated)
+        if (replaced || deduped.size != updated.size) tab.detectedMedia = deduped
+    }
+
     fun destroy() {
         retainedManager?.destroy()
         retainedManager = null
@@ -419,6 +448,23 @@ object BrowserScreen : Screen {
                             }.getOrNull()
                         }
                         if (response?.isSuccessful == true) {
+                            // The master response carries the CDN's signed cookies (CloudFront
+                            // Key-Pair-Id/Policy/Signature, hdntl). Store them in the shared
+                            // WebView jar now, before the player snapshots cookies for this URL;
+                            // without them HLS variants 403 and the first frame never appears.
+                            if (MediaSniffer.isHotstarUrl(candidate.url) ||
+                                MediaSniffer.isAivCdnUrl(candidate.url)
+                            ) {
+                                val setCookies = response.okhttpResponse.headers("Set-Cookie")
+                                if (setCookies.isNotEmpty()) {
+                                    withContext(Dispatchers.Main) {
+                                        runCatching {
+                                            val jar = android.webkit.CookieManager.getInstance()
+                                            setCookies.forEach { jar.setCookie(candidate.url, it) }
+                                        }
+                                    }
+                                }
+                            }
                             val probeType = response.headers["Content-Type"].orEmpty()
                             // A poster/JPEG can share the same extensionless CDN path as the
                             // real video (Xiaoshenke's /i variant). Never send it to the player.
@@ -468,7 +514,7 @@ object BrowserScreen : Screen {
                         if (masterUrl != null) {
                             val candidate = effective.copy(url = masterUrl, name = null, quality = null)
                             val (ok, head, bytes) = probeHead(candidate)
-                            if (ok && head.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                            if (ok && MediaSniffer.hlsVariantCount(head) > 0) {
                                 effective = candidate
                                 bodyHead = head
                                 bodyBytes = bytes
@@ -478,30 +524,6 @@ object BrowserScreen : Screen {
                             manager.resume()
                             showToast(R.string.browser_audio_only_track)
                             return@launch
-                        }
-                    }
-
-                    // Hotstar usually exposes video-only variant playlists (media.m3u8) next to a
-                    // master. Prefer the master so ExoPlayer sees every rendition and audio track.
-                    // Every guess is probed first; a signed URL can reject a different path.
-                    if (effective.kind == MediaKind.HLS &&
-                        MediaSniffer.isHotstarUrl(effective.url) &&
-                        !MediaSniffer.isHlsMasterPlaylist(effective.url)
-                    ) {
-                        val masters = buildList {
-                            MediaSniffer.masterCandidate(effective, allMedia)?.let(::add)
-                            addAll(MediaSniffer.deriveMasterCandidates(effective.url))
-                        }.distinct().filterNot { it.equals(effective.url, ignoreCase = true) }
-                        for (masterUrl in masters) {
-                            val candidate =
-                                effective.copy(url = masterUrl, name = null, quality = null)
-                            val (ok, head, bytes) = probeHead(candidate)
-                            if (ok && head.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                                effective = candidate
-                                bodyHead = head
-                                bodyBytes = bytes
-                                break
-                            }
                         }
                     }
 
@@ -559,6 +581,58 @@ object BrowserScreen : Screen {
                                 manager.resume()
                                 showToast(R.string.browser_media_unavailable)
                                 return@launch
+                            }
+                        }
+                    }
+
+                    // A master playlist is what lets ExoPlayer show every quality. A shorter live
+                    // window is fine: it is only the rewind buffer, not the match length, and the
+                    // signed URL keeps renewing. Prefer the live master that exposes real qualities.
+                    if (effective.kind == MediaKind.HLS) {
+                        val currentVariantCount = MediaSniffer.hlsVariantCount(bodyHead)
+                        if (currentVariantCount < 2) {
+                            val selectedContentType = headContentType
+                            val selectedContentLength = headContentLength
+                            val masterCandidates = buildList {
+                                MediaSniffer.masterCandidate(effective, allMedia)?.let(::add)
+                                addAll(MediaSniffer.deriveMasterCandidates(effective.url))
+                                MediaSniffer.deriveMasterUrl(effective.url)?.let(::add)
+                            }.distinct().filterNot { it.equals(effective.url, ignoreCase = true) }
+
+                            val bestMaster = masterCandidates.mapNotNull { masterUrl ->
+                                // Use the detected observation so its page-reported window survives.
+                                val detected = allMedia.firstOrNull {
+                                    it.url.equals(masterUrl, ignoreCase = true)
+                                }
+                                val candidateWindow = detected?.durationSeconds ?: 0.0
+                                // Keep it live; do not fall back to a short clip/ad just because it
+                                // has renditions. A 5-minute live window is normal and renewable.
+                                if (candidateWindow in 0.001..59.999) return@mapNotNull null
+                                if (!MediaSniffer.isLiveHls(masterUrl) && candidateWindow <= 0.0) {
+                                    return@mapNotNull null
+                                }
+                                val candidate = detected?.copy(name = null, quality = null)
+                                    ?: effective.copy(url = masterUrl, name = null, quality = null)
+                                val (ok, head, bytes) = probeHead(candidate)
+                                if (!ok) {
+                                    null
+                                } else {
+                                    Triple(candidate, MediaSniffer.hlsVariantCount(head), head to bytes)
+                                }
+                            }.filter { it.second > currentVariantCount }
+                                .sortedWith(
+                                    compareBy<Triple<DetectedMedia, Int, Pair<String, ByteArray>>> {
+                                        it.second
+                                    }.thenBy { it.first.durationSeconds }
+                                )
+                                .lastOrNull()
+
+                            headContentType = selectedContentType
+                            headContentLength = selectedContentLength
+                            if (bestMaster != null) {
+                                effective = bestMaster.first
+                                bodyHead = bestMaster.third.first
+                                bodyBytes = bestMaster.third.second
                             }
                         }
                     }

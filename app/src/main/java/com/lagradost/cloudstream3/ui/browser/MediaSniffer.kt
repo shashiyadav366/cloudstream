@@ -112,8 +112,45 @@ object MediaSniffer {
     )
     private val volatileQueryParams = setOf(
         "token", "auth", "sig", "signature", "expires", "expiry", "expires_in",
-        "t", "ts", "stamp", "nonce", "session"
+        "t", "ts", "stamp", "nonce", "session",
+        // Signed-CDN credentials change on every renewal. They must not split the same manifest
+        // into two detections; add() keeps the richer (signed) URL when merging.
+        "hdnea", "hdnts", "hmac", "md5", "key-pair-id", "x-amz-signature",
+        "policy", "access_token", "accesskeyid", "credential"
     )
+
+    private val signedQueryParams = setOf(
+        "hdnea", "hdnts", "signature", "sig", "hmac", "md5", "key-pair-id",
+        "token", "auth", "access_token", "x-amz-signature", "policy"
+    )
+    private val expiryQueryParams = setOf(
+        "expires", "expiry", "expire", "exp", "expires_in"
+    )
+
+    /** Higher means the URL carries real signed-CDN credentials rather than an unrelated query. */
+    private fun signedUrlScore(url: String): Int {
+        val rawQuery = runCatching { URI(url).query }.getOrNull().orEmpty()
+        if (rawQuery.isBlank()) return 0
+        val names = rawQuery.split('&').mapNotNull { part ->
+            part.substringBefore('=').takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT)
+        }
+        var value = 0
+        if (names.any { it in signedQueryParams }) value += 4
+        if (names.any { it in expiryQueryParams }) value += 2
+        // An unrelated query string is not credentials; do not prefer it over a bare copy.
+        if (value == 0) return 0
+        // hdnea/hdnts pack st/exp/hmac into the value; the longer one is the useful token.
+        return value + minOf(rawQuery.length, 512) / 128
+    }
+
+    /**
+     * A page exposes two forms of the same manifest: a bare URL in the DOM and the real signed
+     * request in the network trace. Both share a canonical key, so a naive merge can keep the bare
+     * copy — that is the "half URL without expiry" users see when they copy a detected link.
+     * Always keep the observation that carries the signature/token.
+     */
+    fun preferCompleteUrl(first: String, second: String): String =
+        if (signedUrlScore(second) > signedUrlScore(first)) second else first
 
     /**
      * Xiaoshenke serves progressive MP4s at /vid/<id>/<quality> (plus /b for backup).
@@ -616,9 +653,14 @@ object MediaSniffer {
     }
 
     fun sort(media: List<DetectedMedia>): List<DetectedMedia> = media.sortedWith(
-        // Non-Hotstar media all get 0, so existing ordering is unchanged. For Hotstar, HLS is
-        // deliberately preferred over every other rendition, and a master over a variant.
+        // Hotstar's live master must stay above per-rendition/short-window variants. The old build
+        // got the 20-minute master right; putting the signature score first let a signed 5-minute
+        // variant outrank it. Signature quality only breaks ties inside the same stream class.
         compareByDescending<DetectedMedia> { hotstarHlsPriority(it) }
+            // A longer reported window is the better live master when both look like masters.
+            .thenByDescending { if (isHotstarUrl(it.url)) it.durationSeconds else 0.0 }
+            // Signed URLs outrank bare copies of the same stream (a bare copy returns 403).
+            .thenByDescending { signedUrlScore(it.url) }
             .thenByDescending { it.playbackAt > 0L }
             .thenByDescending { !it.isFallback }
             .thenByDescending { rank(it) }
@@ -698,12 +740,15 @@ object MediaSniffer {
         val uri = runCatching { Uri.parse(media.url) }.getOrNull()
             ?: return canonicalKey(media.url)
         val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        // Hotstar rotates between Akamai and CloudFront hosts for the same live path. Keep one
+        // display identity so a renewed URL cannot appear as a second copy in the media sheet.
+        val identityHost = if (isHotstarUrl(media.url)) "hotstar-cdn" else host
         val parts = uri.path.orEmpty().lowercase(Locale.ROOT)
             .split('/')
             .filter { it.isNotBlank() }
         val parent = parts.dropLast(1).joinToString("/")
         val leaf = parts.lastOrNull().orEmpty().substringBefore('.')
-        return "$host/${parent.ifBlank { leaf }}"
+        return "$identityHost/${parent.ifBlank { leaf }}"
     }
 
     fun add(
@@ -711,13 +756,36 @@ object MediaSniffer {
         incoming: DetectedMedia,
         limit: Int = 40,
     ): List<DetectedMedia> {
-        val key = canonicalKey(incoming.url)
-        val index = current.indexOfFirst { canonicalKey(it.url) == key }
-        if (index < 0) return sort(current + incoming).take(limit)
+        val index = current.indexOfFirst { isSameMediaUrl(it.url, incoming.url) }
+        val next = if (index < 0) {
+            current + incoming
+        } else {
+            current.toMutableList().also { it[index] = mergeObservation(it[index], incoming) }
+        }
+        return dedupe(next).let(::sort).take(limit)
+    }
 
+    /**
+     * Collapses host-rotated observations of the same stream that older builds stored as two
+     * entries. The signed/complete URL wins and headers are merged, so copying never returns a
+     * bare or expired copy.
+     */
+    fun dedupe(media: List<DetectedMedia>): List<DetectedMedia> {
+        val result = ArrayList<DetectedMedia>(media.size)
+        for (item in sort(media)) {
+            val index = result.indexOfFirst { isSameMediaUrl(it.url, item.url) }
+            if (index < 0) result.add(item)
+            else result[index] = mergeObservation(result[index], item)
+        }
+        return result
+    }
+
+    private fun mergeObservation(
+        existing: DetectedMedia,
+        incoming: DetectedMedia,
+    ): DetectedMedia {
         // Prefer the copy that carries request headers: DOM snapshots have no headers of their
         // own, while a later network observation normally does.
-        val existing = current[index]
         val mergedDrm = incoming.drmKey ?: existing.drmKey
         val mergedLicense = incoming.drmLicenseUrl ?: existing.drmLicenseUrl
         val mergedLicenseHeaders = existing.drmLicenseHeaders + incoming.drmLicenseHeaders
@@ -728,8 +796,11 @@ object MediaSniffer {
         val mergedDuration = if (incoming.durationSeconds > 0.0) {
             incoming.durationSeconds
         } else existing.durationSeconds
-        val merged = if (incoming.headers.size > existing.headers.size || incoming.drmLicenseUrl != null) {
+        // Never let a header-count or DRM win replace a signed URL with the same path's bare URL.
+        val mergedUrl = preferCompleteUrl(existing.url, incoming.url)
+        return if (incoming.headers.size > existing.headers.size || incoming.drmLicenseUrl != null) {
             incoming.copy(
+                url = mergedUrl,
                 pageUrl = incoming.pageUrl ?: existing.pageUrl,
                 name = incoming.name ?: existing.name,
                 quality = incoming.quality ?: existing.quality,
@@ -747,6 +818,7 @@ object MediaSniffer {
             )
         } else {
             existing.copy(
+                url = mergedUrl,
                 headers = existing.headers + incoming.headers,
                 drmKey = mergedDrm,
                 drmLicenseUrl = mergedLicense,
@@ -759,7 +831,6 @@ object MediaSniffer {
                 hosted = incoming.hosted && existing.hosted,
             )
         }
-        return current.toMutableList().also { it[index] = merged }.let(::sort).take(limit)
     }
 
     /**
@@ -834,11 +905,23 @@ object MediaSniffer {
         return if (value == "4K") "4K" else "${value}p"
     }
 
-    private fun canonicalKey(url: String): String {
+    /** True when two observations point at the same media, ignoring rotating signed params. */
+    fun isSameMediaUrl(first: String, second: String): Boolean {
+        if (canonicalKey(first) == canonicalKey(second)) return true
+        // Hotstar rotates CDN hosts between renewals (live15p.hotstar.com ->
+        // <id>.live-cf.cdn.hotstar.com) while the stream path stays identical. Without this the
+        // renewed URL would not match the detected entry and the stale token would be copied.
+        if (!isHotstarUrl(first) || !isHotstarUrl(second)) return false
+        return canonicalKey(first, ignoreHotstarHost = true) ==
+                canonicalKey(second, ignoreHotstarHost = true)
+    }
+
+    private fun canonicalKey(url: String, ignoreHotstarHost: Boolean = false): String {
         val clean = url.substringBefore('#').trim()
         val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return clean.lowercase(Locale.ROOT)
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        val host = if (ignoreHotstarHost) "hotstar-cdn" else
+            uri.host?.lowercase(Locale.ROOT).orEmpty()
         val path = uri.path.orEmpty().trimEnd('/')
         val query = uri.query.orEmpty()
             .split('&')
@@ -1010,6 +1093,22 @@ object MediaSniffer {
             if (isHttpUrl(resolved)) found.add(resolved)
         }
         return found.toList()
+    }
+
+    /**
+     * Counts video renditions declared by an HLS multivariant playlist.
+     *
+     * A URL can contain "master" in its filename and still return a single media playlist, so the
+     * response body is authoritative. This is used before playback to prefer the URL that actually
+     * exposes every quality to ExoPlayer instead of one fixed rendition.
+     */
+    fun hlsVariantCount(manifest: String): Int {
+        // Some CDNs prepend a UTF-8 BOM or whitespace before #EXTM3U.
+        val normalized = manifest.trimStart().removePrefix("\uFEFF").trimStart()
+        if (!normalized.startsWith("#EXTM3U", ignoreCase = true)) return 0
+        return normalized.lineSequence().count { line ->
+            line.trimStart().startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)
+        }
     }
 
     private val hlsMimeTypes = setOf(

@@ -781,6 +781,10 @@ class CS3IPlayer : IPlayer {
     companion object {
         private const val CRONET_TIMEOUT_MS = 15_000
 
+        /** Context of the stream currently being played, used for seamless in-place URL swaps. */
+        @Volatile
+        private var activeRequestContext: StreamRequestContext? = null
+
         private val AUDIO_FILE_EXTENSIONS = listOf(
             ".mp3", ".m4a", ".m4b", ".aac", ".flac", ".wav", ".ogg", ".oga",
             ".opus", ".wma", ".aiff", ".aif", ".alac", ".ape", ".amr", ".caf",
@@ -954,6 +958,23 @@ class CS3IPlayer : IPlayer {
             interceptor: Interceptor?,
         ): DataSource.Factory {
             val requestContext = StreamRequestContext.from(link)
+            // The WebView stores the CDN's CloudFront/Akamai signed cookies when the site's own
+            // player loads the master. Re-read them now: the headers saved at detection time were
+            // captured before that response arrived, so variant/segment requests would otherwise
+            // 403 with MissingKey and stall the first frames.
+            val webViewCookies = runCatching {
+                android.webkit.CookieManager.getInstance().getCookie(link.url)
+            }.getOrNull()
+            val mergedCookie = StreamRequestContext.mergeCookieHeaders(
+                StreamRequestContext.findHeader(requestContext.headers, "Cookie"),
+                webViewCookies,
+            )
+            if (!mergedCookie.isNullOrBlank()) {
+                val key = requestContext.headers.keys.firstOrNull { it.equals("Cookie", true) }
+                    ?: "Cookie"
+                requestContext.updateStream(link.url, mapOf(key to mergedCookie))
+            }
+            activeRequestContext = requestContext
             // Provider-supplied UA always wins. Otherwise use the configured identity; Cronet
             // requests bypass OkHttp interceptors, so this also covers that data source.
             val userAgent = requestContext.userAgent ?: DeviceIdentity.userAgent
@@ -2440,6 +2461,10 @@ return exoPlayerBuilder.build().apply {
             Log.e(TAG, "loadOnlinePlayer error", t)
             event(ErrorEvent(t))
         }
+    }
+
+    override fun updateActiveStreamUrl(url: String, headers: Map<String, String>?) {
+        activeRequestContext?.updateStream(url, headers)
     }
 
     override fun reloadPlayer(context: Context) {

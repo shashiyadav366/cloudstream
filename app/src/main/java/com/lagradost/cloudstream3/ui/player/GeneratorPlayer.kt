@@ -86,6 +86,8 @@ import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSearch
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.subtitleProviders
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
+import com.lagradost.cloudstream3.ui.browser.BrowserScreen
+import com.lagradost.cloudstream3.ui.browser.MediaSniffer
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer.Companion.preferredAudioTrackLanguage
@@ -2189,8 +2191,15 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun scheduleSignedUrlRefresh(link: VideoLink) {
         signedUrlRefreshJob?.cancel()
         val current = link.first ?: return
-        val expiry = StreamLinkRenewal.signedExpiryMillis(current.url) ?: return
-        val triggers = StreamLinkRenewal.proactiveRefreshTimes(expiry)
+        val expiry = StreamLinkRenewal.signedExpiryMillis(current.url)
+        // Older saved Hotstar links can be missing their signed query. Check them once so the
+        // hidden-WebView renewal can replace them before the stream dies.
+        val unsignedHotstar = expiry == null && MediaSniffer.isHotstarUrl(current.url)
+        val triggers = if (expiry != null) {
+            StreamLinkRenewal.proactiveRefreshTimes(expiry)
+        } else if (unsignedHotstar) {
+            listOf(System.currentTimeMillis() + 10 * 60_000L)
+        } else return
         if (triggers.isEmpty()) return
 
         val previousLink = link
@@ -2225,7 +2234,13 @@ class GeneratorPlayer : FullScreenPlayer() {
                 )
                 val freshLink = try {
                     val candidates = viewModel.regenerateLinks()
-                    StreamLinkRenewal.pickFreshProactiveCandidate(current, candidates)
+                    if (unsignedHotstar) {
+                        StreamLinkRenewal.pickFreshProactiveCandidateWithoutExpiry(
+                            current, candidates
+                        )
+                    } else {
+                        StreamLinkRenewal.pickFreshProactiveCandidate(current, candidates)
+                    }
                 } catch (t: Throwable) {
                     logError(t)
                     null
@@ -2233,11 +2248,19 @@ class GeneratorPlayer : FullScreenPlayer() {
                 if (!isActive) return@ioSafe
                 if (freshLink == null) continue
 
-                proactiveRefreshBudget.recordRenewed(freshLink.url)
+                // Validate and warm the fresh manifest before flipping the stream credentials.
+                // Media3's next live playlist refresh is then a cache hit and playback continues
+                // without a reload or a visible stall.
+                val warmedLink = OfflinePlaybackHelper.prefetchSignedMedia(freshLink)
+                if (warmedLink == null) {
+                    Log.i(TAG, "signed URL prefetch failed, keeping the current stream")
+                    continue
+                }
+                proactiveRefreshBudget.recordRenewed(warmedLink.url)
                 Log.i(
                     TAG,
-                    "signed URL refreshed before expiry, reloading " +
-                            "target=${StreamRequestContext.safeTarget(freshLink.url)}"
+                    "signed URL refreshed before expiry, installing fresh credentials " +
+                            "target=${StreamRequestContext.safeTarget(warmedLink.url)}"
                 )
 
                 runOnMainThread {
@@ -2252,16 +2275,56 @@ class GeneratorPlayer : FullScreenPlayer() {
                         Log.i(TAG, "proactive refresh finished but the link changed, discarding")
                         return@runOnMainThread
                     }
+                    // A 403 may have started the reactive reload while we were prefetching. Let it
+                    // finish instead of racing two reloads, which can discard the fresh source.
+                    if (streamRenewalJob?.isActive == true) {
+                        Log.i(TAG, "proactive refresh discarded: reactive renewal already active")
+                        return@runOnMainThread
+                    }
 
-                    val freshPair: VideoLink = freshLink to null
-                    viewModel.modifyState { add(freshPair) }
-                    // sameEpisode preserves the playback position; forcePlay keeps an already
-                    // playing stream playing after the short source swap.
-                    loadLink(freshPair, sameEpisode = true, forcePlay = player.getIsPlaying())
+                    installRenewedLinkInPlace(current.url, previousLink, warmedLink)
                 }
                 return@ioSafe
             }
         }
+    }
+
+    /**
+     * Installs a renewed signed link without touching the player instance. The stream resolver
+     * swaps its credentials atomically, so Media3 keeps decoding and its next live playlist
+     * refresh picks up the fresh URL — no source reload and therefore no black frame.
+     */
+    private fun installRenewedLinkInPlace(
+        oldUrl: String,
+        previous: VideoLink?,
+        freshLink: ExtractorLink,
+    ) {
+        val freshPair: VideoLink = freshLink to null
+        viewModel.modifyState {
+            if (previous != null && previous !== freshPair) replace(previous, freshPair)
+            else add(freshPair)
+        }
+        currentSelectedLink = freshPair
+        BrowserScreen.replaceDetectedMediaUrl(oldUrl, freshLink.url, freshLink.headers)
+
+        // A header swap only works while the CDN host and path stay the same. Hotstar rotates
+        // between Akamai (liveNp.hotstar.com) and CloudFront (<id>.live-cf.cdn.hotstar.com) hosts;
+        // the already-loaded HLS variants still point at the old host and cannot be re-pointed
+        // in place. In that case reload once with the warmed fresh URL.
+        if (!StreamRequestContext.isSameLocation(oldUrl, freshLink.url)) {
+            Log.i(
+                TAG,
+                "renewed CDN host/path changed, reloading once " +
+                        "target=${StreamRequestContext.safeTarget(freshLink.url)}"
+            )
+            loadLink(freshPair, sameEpisode = true, forcePlay = true)
+            return
+        }
+
+        player.updateActiveStreamUrl(freshLink.url, freshLink.headers)
+        // The new token needs its own proactive schedule; this call also cancels the job that
+        // is running now, which is safe because the swap has already been committed.
+        scheduleSignedUrlRefresh(freshPair)
     }
 
     /**
@@ -2293,11 +2356,15 @@ class GeneratorPlayer : FullScreenPlayer() {
                 return@ioSafe
             }
 
-            streamRenewalBudget.recordRenewed(freshLink.url)
+            // The player already errored here, so an in-place credential swap cannot restart
+            // it. Warm the fresh manifest first, then reload - this is the last-resort path,
+            // proactive renewal should have kept the stream alive before this point.
+            val warmedLink = OfflinePlaybackHelper.prefetchSignedMedia(freshLink) ?: freshLink
+            streamRenewalBudget.recordRenewed(warmedLink.url)
             Log.i(
                 TAG,
                 "stream re-resolved, reloading with fresh authorization " +
-                        "target=${StreamRequestContext.safeTarget(freshLink.url)}"
+                        "target=${StreamRequestContext.safeTarget(warmedLink.url)}"
             )
 
             runOnMainThread {
@@ -2311,14 +2378,18 @@ class GeneratorPlayer : FullScreenPlayer() {
                     return@runOnMainThread
                 }
 
-                val freshPair: VideoLink = freshLink to null
-                previousLink?.let { oldPair ->
-                    if (oldPair !== freshPair) {
-                        viewModel.modifyState { addError(oldPair) }
+                val freshPair: VideoLink = warmedLink to null
+                if (previousLink != null && previousLink !== freshPair) {
+                    viewModel.modifyState {
+                        addError(previousLink).replace(previousLink, freshPair)
                     }
+                } else {
+                    viewModel.modifyState { add(freshPair) }
                 }
-                viewModel.modifyState { add(freshPair) }
-                loadLink(freshPair, sameEpisode = true)
+                BrowserScreen.replaceDetectedMediaUrl(
+                    current.url, warmedLink.url, warmedLink.headers
+                )
+                loadLink(freshPair, sameEpisode = true, forcePlay = true)
             }
         }
     }

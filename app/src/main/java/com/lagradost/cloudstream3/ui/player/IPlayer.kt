@@ -278,6 +278,12 @@ interface IPlayer {
         forcePlay: Boolean = false,
     )
 
+    /**
+     * Swaps a renewed signed URL into the currently playing stream without rebuilding the
+     * player. Media3 keeps decoding and picks up the fresh token on its next playlist refresh.
+     */
+    fun updateActiveStreamUrl(url: String, headers: Map<String, String>? = null) {}
+
     fun reloadPlayer(context: Context)
 
     fun getPreview(fraction : Float) : Bitmap?
