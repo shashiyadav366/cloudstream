@@ -122,6 +122,16 @@
     <string name="browser_session_refresh_failed" formatted="true">Could not refresh browser session: %s</string>
     <string name="browser_auto_refresh_session">Auto refresh browser session</string>
     <string name="browser_auto_refresh_session_note">On TV and tablet, silently use the newest backup URL to keep Recently played ready.</string>
+    <string name="browser_cookie_import_note">Paste a Netscape cookie file URL, then load it into this device\'s browser WebView.</string>
+    <string name="browser_cookie_import_url">Netscape cookie URL</string>
+    <string name="browser_cookie_import_placeholder">https://example.com/cookies.txt</string>
+    <string name="browser_cookie_import_load">Load cookies</string>
+    <string name="browser_cookie_import_loading">Loading cookies…</string>
+    <string name="browser_cookie_import_success" formatted="true">Loaded %1$d cookies</string>
+    <string name="browser_cookie_import_empty">Enter a cookie URL</string>
+    <string name="browser_cookie_import_invalid_url">Enter a valid http(s) URL</string>
+    <string name="browser_cookie_import_none">No usable cookies found</string>
+    <string name="browser_cookie_import_failed">Could not load cookies</string>
     <string name="browser_save_recent">Save recently played videos</string>
     <string name="browser_recent_saving_enabled">Recently played saving enabled</string>
     <string name="browser_recent_saving_disabled">Recently played saving disabled</string>

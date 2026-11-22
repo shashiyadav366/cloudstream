@@ -35,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -63,6 +64,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -199,6 +201,8 @@ object BrowserScreen : Screen {
         var autoPlay by remember { mutableStateOf(BrowserSettings.autoPlayDetectedMedia) }
         var saveRecent by remember { mutableStateOf(BrowserSettings.saveRecentlyPlayed) }
         var autoRefreshSession by remember { mutableStateOf(BrowserSettings.autoRefreshSession) }
+        var cookieImportUrl by remember { mutableStateOf(BrowserSettings.cookieImportUrl) }
+        var cookieImportBusy by remember { mutableStateOf(false) }
 
         val addressFocus = remember { FocusRequester() }
 
@@ -308,6 +312,41 @@ object BrowserScreen : Screen {
             BrowserSettings.autoRefreshSession = autoRefreshSession
             if (autoRefreshSession) {
                 context.refreshBrowserSessionFromBackup(silent = true) { refreshCollections() }
+            }
+        }
+
+        fun importCookies() {
+            if (cookieImportBusy) return
+            val url = cookieImportUrl.trim()
+            if (url.isBlank()) {
+                showToast(R.string.browser_cookie_import_empty)
+                return
+            }
+            if (!MediaSniffer.isHttpUrl(url)) {
+                showToast(R.string.browser_cookie_import_invalid_url)
+                return
+            }
+            BrowserSettings.cookieImportUrl = url
+            cookieImportBusy = true
+            focusManager.clearFocus()
+            keyboard?.hide()
+            scope.launch {
+                showToast(R.string.browser_cookie_import_loading)
+                val result = runCatching {
+                    BrowserSessionBackup.importNetscapeCookieUrl(context, url)
+                }
+                cookieImportBusy = false
+                result.onSuccess { count ->
+                    if (count == 0) {
+                        showToast(R.string.browser_cookie_import_none)
+                    } else {
+                        showToast(context.getString(R.string.browser_cookie_import_success, count))
+                        manager.reload()
+                        refreshCollections()
+                    }
+                }.onFailure {
+                    showToast(R.string.browser_cookie_import_failed)
+                }
             }
         }
 
@@ -1435,6 +1474,10 @@ object BrowserScreen : Screen {
                     saveRecent = saveRecent,
                     autoRefreshSession = autoRefreshSession,
                     showAutoRefresh = isTv || isTablet,
+                    cookieImportUrl = cookieImportUrl,
+                    cookieImportBusy = cookieImportBusy,
+                    onCookieImportUrlChange = { cookieImportUrl = it },
+                    onImportCookies = ::importCookies,
                     siteAllowed = currentUrl.isNotBlank() && BrowserSettings.isSiteAllowed(currentUrl),
                     antiAdblockBypassed = currentUrl.isNotBlank() &&
                         BrowserSettings.isAntiAdblockBypassed(currentUrl),
@@ -2542,6 +2585,10 @@ private fun SettingsSheetContent(
     saveRecent: Boolean,
     autoRefreshSession: Boolean,
     showAutoRefresh: Boolean,
+    cookieImportUrl: String,
+    cookieImportBusy: Boolean,
+    onCookieImportUrlChange: (String) -> Unit,
+    onImportCookies: () -> Unit,
     siteAllowed: Boolean,
     antiAdblockBypassed: Boolean,
     onToggleAdBlock: () -> Unit,
@@ -2589,6 +2636,36 @@ private fun SettingsSheetContent(
             label = stringResource(R.string.browser_save_recent),
             checked = saveRecent,
             onCheckedChange = { onToggleSaveRecent() },
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = stringResource(R.string.browser_cookie_import_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp),
+        )
+        OutlinedTextField(
+            value = cookieImportUrl,
+            onValueChange = onCookieImportUrlChange,
+            label = { Text(stringResource(R.string.browser_cookie_import_url)) },
+            placeholder = { Text(stringResource(R.string.browser_cookie_import_placeholder)) },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            enabled = !cookieImportBusy,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { onImportCookies() }),
+        )
+        Spacer(Modifier.height(8.dp))
+        WhiteButton(
+            text = stringResource(
+                if (cookieImportBusy) R.string.browser_cookie_import_loading
+                else R.string.browser_cookie_import_load
+            ),
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onImportCookies,
         )
         if (showAutoRefresh) {
             BrowserSwitchRow(

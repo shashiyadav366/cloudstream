@@ -223,6 +223,8 @@ object BrowserSettings {
     private const val OPEN_TABS_KEY = "browser_open_tabs"
     private const val ACTIVE_TAB_KEY = "browser_active_tab"
     private const val AUTO_REFRESH_SESSION_KEY = "browser_auto_refresh_session_v1"
+    private const val COOKIE_IMPORT_URL_KEY = "browser_cookie_import_url"
+    private const val IMPORTED_COOKIE_DOMAINS_KEY = "browser_imported_cookie_domains"
 
     var adBlockEnabled: Boolean
         get() = getKey(ADBLOCK_KEY, true) ?: true
@@ -245,6 +247,25 @@ object BrowserSettings {
     var autoRefreshSession: Boolean
         get() = getKey(AUTO_REFRESH_SESSION_KEY, true) ?: true
         set(value) = setKey(AUTO_REFRESH_SESSION_KEY, value)
+
+    /** User-supplied Netscape cookie file URL. Never hardcoded or bundled with the app. */
+    var cookieImportUrl: String
+        get() = getKey(COOKIE_IMPORT_URL_KEY, "") ?: ""
+        set(value) = setKey(COOKIE_IMPORT_URL_KEY, value.trim())
+
+    /** Domains loaded from a cookie file, so session backups include their WebView cookies. */
+    fun importedCookieDomains(): Set<String> =
+        getKey<Set<String>>(IMPORTED_COOKIE_DOMAINS_KEY).orEmpty()
+
+    fun rememberImportedCookieDomains(domains: Collection<String>) {
+        val current = importedCookieDomains().toMutableSet()
+        current.addAll(
+            domains.mapNotNull { domain ->
+                domain.trim().lowercase().removePrefix(".").trimEnd('.').takeIf { it.isNotBlank() }
+            }
+        )
+        setKey(IMPORTED_COOKIE_DOMAINS_KEY, current.take(60).toSet())
+    }
 
     /** SponsorBlock skips community-marked segments; YouTube's own ads are handled by the ad guard. */
     var sponsorBlockEnabled: Boolean
