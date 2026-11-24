@@ -100,7 +100,7 @@
     <string name="browser_media_unsupported_youtube_stream">This YouTube stream uses the new UMP/SABR format, which CloudStream cannot play directly. Open the YouTube video page or use the YouTube provider instead.</string>
     <string name="browser_media_short_segment" formatted="true">This is a single short video segment (about %1$d s). Open the site page to play the full stream.</string>
     <string name="browser_media_segment_unsupported">This is only one video segment, not a complete video. Open the site page or a master playlist to play the full stream.</string>
-    <string name="browser_media_hotstar_session_required">This Hotstar link needs a signed session. Open Hotstar in the browser, sign in, and play from the site page.</string>
+    <string name="browser_media_signed_session_required">This signed link needs a valid session. Open the provider site in the browser, sign in, and play from the site page.</string>
     <string name="browser_audio_only_track">This is an audio-only track and its main playlist was not found. Open the site page to play the full video.</string>
     <string name="browser_direct_media_title">Ready to play in CloudStream</string>
     <string name="browser_direct_media_hint">This is a direct stream link. It will not start by itself; press play when you are ready.</string>
@@ -123,6 +123,10 @@
     <string name="browser_auto_refresh_session">Auto refresh browser session</string>
     <string name="browser_auto_refresh_session_note">On TV and tablet, silently use the newest backup URL to keep Recently played ready.</string>
     <string name="browser_cookie_import_note">Paste a Netscape cookie file URL, then load it into this device\'s browser WebView.</string>
+    <string name="browser_cookie_import_saved">Saved on this device. It is reused automatically until you clear it or add a new URL.</string>
+    <string name="browser_cookie_import_not_saved">Not saved yet. Load a URL once to reuse it on future visits.</string>
+    <string name="browser_cookie_import_clear">Clear saved URL</string>
+    <string name="browser_cookie_import_cleared">Saved cookie URL cleared</string>
     <string name="browser_cookie_import_url">Netscape cookie URL</string>
     <string name="browser_cookie_import_placeholder">https://example.com/cookies.txt</string>
     <string name="browser_cookie_import_load">Load cookies</string>
@@ -132,6 +136,11 @@
     <string name="browser_cookie_import_invalid_url">Enter a valid http(s) URL</string>
     <string name="browser_cookie_import_none">No usable cookies found</string>
     <string name="browser_cookie_import_failed">Could not load cookies</string>
+    <string name="custom_live_cookie_url_title">Netscape cookie URL (this provider only)</string>
+    <string name="custom_live_cookie_url_empty">Enter a cookie URL</string>
+    <string name="custom_live_cookie_url_invalid">Enter a valid http(s) URL</string>
+    <string name="custom_live_cookie_url_saved">Cookies saved for Custom Live Stream. They will be reapplied automatically.</string>
+    <string name="custom_live_cookie_url_failed">URL saved, but no cookies could be loaded from it yet</string>
     <string name="browser_save_recent">Save recently played videos</string>
     <string name="browser_recent_saving_enabled">Recently played saving enabled</string>
     <string name="browser_recent_saving_disabled">Recently played saving disabled</string>

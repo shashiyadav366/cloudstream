@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.browser
 
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKeySync
 import kotlinx.serialization.Serializable
 import java.util.Locale
 
@@ -251,7 +252,9 @@ object BrowserSettings {
     /** User-supplied Netscape cookie file URL. Never hardcoded or bundled with the app. */
     var cookieImportUrl: String
         get() = getKey(COOKIE_IMPORT_URL_KEY, "") ?: ""
-        set(value) = setKey(COOKIE_IMPORT_URL_KEY, value.trim())
+        // commit() instead of apply(): TV boxes often kill the process immediately on exit,
+        // which can drop a pending async SharedPreferences write.
+        set(value) = setKeySync(COOKIE_IMPORT_URL_KEY, value.trim())
 
     /** Domains loaded from a cookie file, so session backups include their WebView cookies. */
     fun importedCookieDomains(): Set<String> =

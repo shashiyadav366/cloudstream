@@ -37,6 +37,7 @@ import com.lagradost.cloudstream3.utils.DataStore.getKeys
 import com.lagradost.cloudstream3.utils.DataStore.removeKey
 import com.lagradost.cloudstream3.utils.DataStore.removeKeys
 import com.lagradost.cloudstream3.utils.DataStore.setKey
+import com.lagradost.cloudstream3.utils.DataStore.setKeySync
 import com.lagradost.cloudstream3.utils.ImageLoader.buildImageLoader
 import com.lagradost.cloudstream3.utils.LinkBlocker
 import com.lagradost.cloudstream3.utils.PromoPopupFilter
@@ -238,6 +239,10 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
 
         fun <T> setKey(path: String, value: T) {
             context?.setKey(path, value)
+        }
+
+        fun <T> setKeySync(path: String, value: T) {
+            context?.setKeySync(path, value)
         }
 
         fun <T> setKey(folder: String, path: String, value: T) {

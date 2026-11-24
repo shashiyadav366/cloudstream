@@ -543,6 +543,13 @@ abstract class MainAPI {
     /** Name of the plugin that will used in UI */
     open var name = "NONE"
 
+    /**
+     * Optional settings action exposed by a provider itself. Null for nearly every provider;
+     * a self-contained provider can override it to offer a small setup dialog (for example a
+     * private cookie URL) without needing a full plugin package.
+     */
+    open var providerSetupAction: (() -> Unit)? = null
+
     /** Main Url of the plugin that can be used directly in code or to be replaced using Clone site feature in settings */
     open var mainUrl = "NONE"
     open var storedCredentials: String? = null

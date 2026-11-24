@@ -317,7 +317,7 @@ object BrowserScreen : Screen {
 
         fun importCookies() {
             if (cookieImportBusy) return
-            val url = cookieImportUrl.trim()
+            val url = BrowserSessionBackup.normalizeCookieImportUrl(cookieImportUrl)
             if (url.isBlank()) {
                 showToast(R.string.browser_cookie_import_empty)
                 return
@@ -460,15 +460,15 @@ object BrowserScreen : Screen {
                             MediaSniffer.refererFor(candidate.url, candidate.pageUrl)
                                 ?.let { referer ->
                                     // Old history entries may carry a Referer from another site.
-                                    // Hotstar's signed CDN needs the site's own value instead.
-                                    if (MediaSniffer.isHotstarUrl(candidate.url)) {
+                                    // The signed CDN needs the site's own value instead.
+                                    if (MediaSniffer.isSignedCdnUrl(candidate.url)) {
                                         put("Referer", referer)
                                     } else {
                                         putIfAbsent("Referer", referer)
                                     }
-                                    // Signed Hotstar/AIV requests can reject a correct Referer
+                                    // Signed CDN requests can reject a correct Referer
                                     // when Origin is missing from an old saved header set.
-                                    if ((MediaSniffer.isHotstarUrl(candidate.url) ||
+                                    if ((MediaSniffer.isSignedCdnUrl(candidate.url) ||
                                                 MediaSniffer.isAivCdnUrl(candidate.url)) &&
                                         MediaSniffer.isHttpUrl(referer)
                                     ) {
@@ -491,7 +491,7 @@ object BrowserScreen : Screen {
                             // Key-Pair-Id/Policy/Signature, hdntl). Store them in the shared
                             // WebView jar now, before the player snapshots cookies for this URL;
                             // without them HLS variants 403 and the first frame never appears.
-                            if (MediaSniffer.isHotstarUrl(candidate.url) ||
+                            if (MediaSniffer.isSignedCdnUrl(candidate.url) ||
                                 MediaSniffer.isAivCdnUrl(candidate.url)
                             ) {
                                 val setCookies = response.okhttpResponse.headers("Set-Cookie")
@@ -596,8 +596,8 @@ object BrowserScreen : Screen {
                         if (!probe.first) {
                             manager.resume()
                             showToast(
-                                if (MediaSniffer.isHotstarUrl(effective.url)) {
-                                    R.string.browser_media_hotstar_session_required
+                                if (MediaSniffer.isSignedCdnUrl(effective.url)) {
+                                    R.string.browser_media_signed_session_required
                                 } else {
                                     R.string.browser_media_unavailable
                                 }
@@ -1461,10 +1461,16 @@ object BrowserScreen : Screen {
                 )
             }
 
-            BrowserSheet.SETTINGS -> BrowserBottomSheet(onDismiss = { sheet = null }) {
+            BrowserSheet.SETTINGS -> BrowserBottomSheet(onDismiss = {
+                BrowserSettings.cookieImportUrl = cookieImportUrl
+                sheet = null
+            }) {
                 SettingsSheetContent(
                     isTv = isTv,
-                    onDismiss = { sheet = null },
+                    onDismiss = {
+                        BrowserSettings.cookieImportUrl = cookieImportUrl
+                        sheet = null
+                    },
                     adBlockEnabled = adBlockEnabled,
                     filterListsEnabled = filterListsEnabled,
                     sponsorBlockEnabled = sponsorBlockEnabled,
@@ -1476,8 +1482,18 @@ object BrowserScreen : Screen {
                     showAutoRefresh = isTv || isTablet,
                     cookieImportUrl = cookieImportUrl,
                     cookieImportBusy = cookieImportBusy,
-                    onCookieImportUrlChange = { cookieImportUrl = it },
+                    onCookieImportUrlChange = {
+                        cookieImportUrl = it
+                        // Persist while typing: on TV it is easy to leave the sheet before
+                        // finding the Load button, and the field must survive reopening.
+                        BrowserSettings.cookieImportUrl = it
+                    },
                     onImportCookies = ::importCookies,
+                    onClearCookieImportUrl = {
+                        BrowserSettings.cookieImportUrl = ""
+                        cookieImportUrl = ""
+                        showToast(R.string.browser_cookie_import_cleared)
+                    },
                     siteAllowed = currentUrl.isNotBlank() && BrowserSettings.isSiteAllowed(currentUrl),
                     antiAdblockBypassed = currentUrl.isNotBlank() &&
                         BrowserSettings.isAntiAdblockBypassed(currentUrl),
@@ -2589,6 +2605,7 @@ private fun SettingsSheetContent(
     cookieImportBusy: Boolean,
     onCookieImportUrlChange: (String) -> Unit,
     onImportCookies: () -> Unit,
+    onClearCookieImportUrl: () -> Unit,
     siteAllowed: Boolean,
     antiAdblockBypassed: Boolean,
     onToggleAdBlock: () -> Unit,
@@ -2658,6 +2675,28 @@ private fun SettingsSheetContent(
             ),
             keyboardActions = KeyboardActions(onDone = { onImportCookies() }),
         )
+        val cookieUrlSaved = BrowserSettings.cookieImportUrl.isNotBlank()
+        Text(
+            text = stringResource(
+                if (cookieUrlSaved) R.string.browser_cookie_import_saved
+                else R.string.browser_cookie_import_not_saved
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (cookieUrlSaved) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.padding(horizontal = 16.dp),
+        )
+        if (cookieUrlSaved) {
+            Spacer(Modifier.height(8.dp))
+            WhiteButton(
+                text = stringResource(R.string.browser_cookie_import_clear),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onClearCookieImportUrl,
+            )
+        }
         Spacer(Modifier.height(8.dp))
         WhiteButton(
             text = stringResource(

@@ -581,14 +581,18 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         pinIcon.visibility = if (isPinned) View.VISIBLE else View.GONE
 
                         val pluginInstance = providerApi.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
-                        val isDownloadedPluginWithSettings = pluginInstance?.openSettings != null && !isLayout(TV)
+                        val pluginSettings = pluginInstance?.openSettings
+                        val providerSettings = providerApi.providerSetupAction
+                        // A built-in provider can expose its own setup without shipping a plugin.
+                        val hasSettings = (pluginSettings != null || providerSettings != null) && !isLayout(TV)
 
-                        settingsIcon.visibility = if (isDownloadedPluginWithSettings) View.VISIBLE else View.GONE
-                        if (isDownloadedPluginWithSettings) {
+                        settingsIcon.visibility = if (hasSettings) View.VISIBLE else View.GONE
+                        if (hasSettings) {
                             settingsIcon.setOnClickListener {
                                 try {
                                     val activityContext = it.context.getActivity() ?: it.context
-                                    pluginInstance.openSettings?.invoke(activityContext)
+                                    if (pluginSettings != null) pluginSettings.invoke(activityContext)
+                                    else providerSettings?.invoke()
                                 } catch (e: Throwable) {
                                     logError(e)
                                 }
@@ -1255,14 +1259,15 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             }
 
             homePreviewSettingsButton.setOnClickListener { view ->
-                val apiName = homeViewModel.apiName.value
-                val plugin = APIHolder.getApiFromNameNull(apiName)
-                    ?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
-                val openSettings = plugin?.openSettings
-                if (openSettings != null) {
+                val api = APIHolder.getApiFromNameNull(homeViewModel.apiName.value)
+                val plugin = api?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
+                val pluginSettings = plugin?.openSettings
+                val providerSettings = api?.providerSetupAction
+                if (pluginSettings != null || providerSettings != null) {
                     try {
                         val activityContext = view.context.getActivity() ?: view.context
-                        openSettings.invoke(activityContext)
+                        if (pluginSettings != null) pluginSettings.invoke(activityContext)
+                        else providerSettings?.invoke()
                     } catch (e: Throwable) {
                         logError(e)
                     }
@@ -1396,9 +1401,10 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                 homeSwipeRefresh.isRefreshing = false
 
                 if (isLayout(TV or EMULATOR)) {
-                    val plugin = APIHolder.getApiFromNameNull(homeViewModel.apiName.value)
-                        ?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
-                    homePreviewSettingsButton.isGone = plugin?.openSettings == null
+                    val api = APIHolder.getApiFromNameNull(homeViewModel.apiName.value)
+                    val plugin = api?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
+                    homePreviewSettingsButton.isGone =
+                        plugin?.openSettings == null && api?.providerSetupAction == null
                 }
                 
                 when (data) {

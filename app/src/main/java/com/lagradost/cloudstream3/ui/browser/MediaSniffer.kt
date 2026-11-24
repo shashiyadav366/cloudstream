@@ -204,7 +204,7 @@ object MediaSniffer {
 
             // Manifest paths outrank a generic video/* request type. HLS/DASH loaders in a page
             // often send no Content-Type, and Sec-Fetch-Dest:video then produces a misleading
-            // video/mp4 hint. Trusting that hint made Hotstar `.m3u8` URLs play as progressive
+            // video/mp4 hint. Trusting that hint made signed `.m3u8` URLs play as progressive
             // files and fail with error 3003 (invalid HTTP content type).
             extension == "m3u8" || extension == "m3u" || path.contains(".m3u8") ||
                     query.contains("m3u8") || query.contains("format=m3u8") ||
@@ -313,7 +313,7 @@ object MediaSniffer {
 
     /**
      * HLS playlists split a stream into numbered TS pieces. A bare piece is not a complete video:
-     * it either fails with error 3002 or plays only a few seconds. Hotstar pieces carry CMCD data
+     * it either fails with error 3002 or plays only a few seconds. Signed pieces carry CMCD data
      * such as `d=4000` and `nor="segment-9.ts"`, so they are rejected before the player sees them.
      */
     fun isIndividualTsSegment(url: String): Boolean {
@@ -339,15 +339,15 @@ object MediaSniffer {
     }
 
     /**
-     * Hotstar-owned hosts and its Akamai sports CDN expect the site's own Origin and Referer.
+     * The provider's hosts and its Akamai sports CDN expect the site's own Origin and Referer.
      * This is request identity, not a media-format test; it also covers signed VOD/live hosts
-     * that are not under the hotstar.com domain.
+     * that are not under the provider's domain.
      */
-    fun isHotstarUrl(url: String): Boolean {
+    fun isSignedCdnUrl(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host }.getOrNull()
             ?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
         if (host == "hotstar.com" || host.endsWith(".hotstar.com")) return true
-        // e.g. hssportsprepack.akamaized.net serves Hotstar HLS manifests directly.
+        // e.g. hssportsprepack.akamaized.net serves signed HLS manifests directly.
         return host.endsWith(".akamaized.net") &&
                 (host.startsWith("hssports") || host.contains("hotstar"))
     }
@@ -360,8 +360,8 @@ object MediaSniffer {
         return name.startsWith("master") && name.endsWith(".m3u8")
     }
 
-    /** Content identity below a Hotstar CDN root, ignoring the rendition path and query. */
-    private fun hotstarContentPrefix(url: String): String? {
+    /** Content identity below a signed CDN root, ignoring the rendition path and query. */
+    private fun signedContentPrefix(url: String): String? {
         val path = runCatching { Uri.parse(url).path }.getOrNull()
             ?.lowercase(Locale.ROOT).orEmpty()
         val index = path.indexOf("/hls/", ignoreCase = true)
@@ -370,11 +370,11 @@ object MediaSniffer {
     }
 
     /**
-     * Hotstar playback is HLS. Keep the stream the page actually played at the very top, then
-     * prefer a master playlist, then other HLS, then non-HLS. Non-Hotstar media stays unchanged.
+     * Provider playback is HLS. Keep the stream the page actually played at the very top, then
+     * prefer a master playlist, then other HLS, then non-HLS. Other media stays unchanged.
      */
-    private fun hotstarHlsPriority(media: DetectedMedia): Int {
-        if (!isHotstarUrl(media.url)) return 0
+    private fun signedHlsPriority(media: DetectedMedia): Int {
+        if (!isSignedCdnUrl(media.url)) return 0
         val hls = media.kind == MediaKind.HLS
         val played = media.playbackAt > 0L
         return when {
@@ -389,7 +389,7 @@ object MediaSniffer {
     /**
      * True for live/DVR HLS streams, whose duration is only the rolling window. Their playhead
      * always sits near 100%, so they must never be treated as "finished" and removed from
-     * Recently played. A `/live/` path (Hotstar, most broadcasters) or an explicit LIVE media
+     * Recently played. A `/live/` path (the provider, most broadcasters) or an explicit LIVE media
      * playlist type are strong signals; a VOD marker wins over both.
      */
     fun isLiveHls(url: String, playlistHead: String = ""): Boolean {
@@ -459,12 +459,12 @@ object MediaSniffer {
         val host = runCatching { Uri.parse(url).host }.getOrNull()
             ?.lowercase(Locale.ROOT).orEmpty()
         if (host.contains("furiosamedia")) return "https://playdrive.vip/"
-        if (isHotstarUrl(url)) {
+        if (isSignedCdnUrl(url)) {
             val sourceHost = runCatching { Uri.parse(pageUrl.orEmpty()).host }.getOrNull()
                 ?.lowercase(Locale.ROOT).orEmpty()
-            // Only use the current tab when it is actually a Hotstar page. A browser start page
+            // Only use the current tab when it is actually a provider page. A browser start page
             // or another site is not a valid Referer for CloudFront's signed requests.
-            return pageUrl?.takeIf { isHttpUrl(it) && isHotstarUrl(it) && sourceHost.isNotBlank() }
+            return pageUrl?.takeIf { isHttpUrl(it) && isSignedCdnUrl(it) && sourceHost.isNotBlank() }
                 ?: "https://www.hotstar.com/"
         }
         return pageUrl?.takeIf(::isHttpUrl)
@@ -653,12 +653,12 @@ object MediaSniffer {
     }
 
     fun sort(media: List<DetectedMedia>): List<DetectedMedia> = media.sortedWith(
-        // Hotstar's live master must stay above per-rendition/short-window variants. The old build
+        // The provider's live master must stay above per-rendition/short-window variants. The old build
         // got the 20-minute master right; putting the signature score first let a signed 5-minute
         // variant outrank it. Signature quality only breaks ties inside the same stream class.
-        compareByDescending<DetectedMedia> { hotstarHlsPriority(it) }
+        compareByDescending<DetectedMedia> { signedHlsPriority(it) }
             // A longer reported window is the better live master when both look like masters.
-            .thenByDescending { if (isHotstarUrl(it.url)) it.durationSeconds else 0.0 }
+            .thenByDescending { if (isSignedCdnUrl(it.url)) it.durationSeconds else 0.0 }
             // Signed URLs outrank bare copies of the same stream (a bare copy returns 403).
             .thenByDescending { signedUrlScore(it.url) }
             .thenByDescending { it.playbackAt > 0L }
@@ -740,9 +740,9 @@ object MediaSniffer {
         val uri = runCatching { Uri.parse(media.url) }.getOrNull()
             ?: return canonicalKey(media.url)
         val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
-        // Hotstar rotates between Akamai and CloudFront hosts for the same live path. Keep one
+        // The provider rotates between Akamai and CloudFront hosts for the same live path. Keep one
         // display identity so a renewed URL cannot appear as a second copy in the media sheet.
-        val identityHost = if (isHotstarUrl(media.url)) "hotstar-cdn" else host
+        val identityHost = if (isSignedCdnUrl(media.url)) "signed-cdn" else host
         val parts = uri.path.orEmpty().lowercase(Locale.ROOT)
             .split('/')
             .filter { it.isNotBlank() }
@@ -908,19 +908,19 @@ object MediaSniffer {
     /** True when two observations point at the same media, ignoring rotating signed params. */
     fun isSameMediaUrl(first: String, second: String): Boolean {
         if (canonicalKey(first) == canonicalKey(second)) return true
-        // Hotstar rotates CDN hosts between renewals (live15p.hotstar.com ->
-        // <id>.live-cf.cdn.hotstar.com) while the stream path stays identical. Without this the
+        // The provider rotates CDN hosts between renewals (Akamai -> CloudFront) while the
+        // stream path stays identical. Without this the
         // renewed URL would not match the detected entry and the stale token would be copied.
-        if (!isHotstarUrl(first) || !isHotstarUrl(second)) return false
-        return canonicalKey(first, ignoreHotstarHost = true) ==
-                canonicalKey(second, ignoreHotstarHost = true)
+        if (!isSignedCdnUrl(first) || !isSignedCdnUrl(second)) return false
+        return canonicalKey(first, ignoreSignedCdnHost = true) ==
+                canonicalKey(second, ignoreSignedCdnHost = true)
     }
 
-    private fun canonicalKey(url: String, ignoreHotstarHost: Boolean = false): String {
+    private fun canonicalKey(url: String, ignoreSignedCdnHost: Boolean = false): String {
         val clean = url.substringBefore('#').trim()
         val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return clean.lowercase(Locale.ROOT)
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-        val host = if (ignoreHotstarHost) "hotstar-cdn" else
+        val host = if (ignoreSignedCdnHost) "signed-cdn" else
             uri.host?.lowercase(Locale.ROOT).orEmpty()
         val path = uri.path.orEmpty().trimEnd('/')
         val query = uri.query.orEmpty()
@@ -970,20 +970,20 @@ object MediaSniffer {
         }
         if (nearby != null) return nearby.url
 
-        // Hotstar puts master playlists above the per-rendition folders. Match the same content
+        // The provider puts master playlists above the per-rendition folders. Match the same content
         // root so two different matches never borrow each other's signed playlist.
-        if (!isHotstarUrl(media.url)) return null
-        val prefix = hotstarContentPrefix(media.url) ?: return null
+        if (!isSignedCdnUrl(media.url)) return null
+        val prefix = signedContentPrefix(media.url) ?: return null
         return all.firstOrNull { candidate ->
             candidate.kind == MediaKind.HLS &&
-                    isHotstarUrl(candidate.url) &&
+                    isSignedCdnUrl(candidate.url) &&
                     isHlsMasterPlaylist(candidate.url) &&
-                    hotstarContentPrefix(candidate.url) == prefix
+                    signedContentPrefix(candidate.url) == prefix
         }?.url
     }
 
     /**
-     * Best-effort master playlist paths for a Hotstar variant URL. Hotstar masters are usually at
+     * Best-effort master playlist paths for a signed variant URL. Masters are usually at
      * the HLS root or directly under its delivery flavor, not beside the numbered rendition.
      * Each guess must be probed before use; a signed path may reject a different path.
      */

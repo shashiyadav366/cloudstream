@@ -347,10 +347,9 @@ class HomeViewModel : ViewModel() {
     }
 
     /**
-     * A multi-provider extension (Cricify exports SonyLiv and others as their own
-     * providers) shares one extension file with its siblings. Matching by file alone
-     * would check a SonyLiv card against Cricify's home page, which does not list it,
-     * so the provider name has to match as well.
+     * A multi-provider extension can export several live sources under one extension
+     * file. Matching by file alone would check a card from one provider against another
+     * provider's home page, which does not list it, so the provider name has to match.
      */
     private fun DataStoreHelper.ResumeWatchingResult.belongsTo(api: MainAPI): Boolean {
         val sameExtension = sourcePlugin == null || sourcePlugin == api.sourcePlugin

@@ -65,13 +65,32 @@ object BrowserSessionBackup {
     }
 
     /**
+     * Removes whitespace that survived URL copying. A trailing `%20` is especially common when a
+     * file name is copied from a listing; leaving it in produces a 404 even though the real file
+     * exists. Only encoded whitespace at the very end is removed, never query or path content.
+     */
+    fun normalizeCookieImportUrl(raw: String): String {
+        var url = raw.trim()
+        while (
+            url.endsWith("%20", ignoreCase = true) ||
+            url.endsWith("%09", ignoreCase = true) ||
+            url.endsWith("%0A", ignoreCase = true) ||
+            url.endsWith("%0D", ignoreCase = true)
+        ) {
+            url = url.dropLast(3)
+        }
+        return url.trimEnd()
+    }
+
+    /**
      * Fetches a user-supplied Netscape cookie file and loads it into the shared WebView jar.
      * The URL is stored in settings, never hardcoded; cookie values are never logged.
      */
     suspend fun importNetscapeCookieUrl(context: Context, url: String): Int {
-        require(MediaSniffer.isHttpUrl(url)) { "Invalid cookie file URL" }
+        val normalized = normalizeCookieImportUrl(url)
+        require(MediaSniffer.isHttpUrl(normalized)) { "Invalid cookie file URL" }
         val text = withContext(Dispatchers.IO) {
-            val response = app.get(url)
+            val response = app.get(normalized)
             val successful = response.isSuccessful
             val code = response.okhttpResponse.code
             val body = if (successful) response.text else ""
@@ -236,7 +255,7 @@ object BrowserSessionBackup {
         cookie: BrowserImportedCookie,
         nowSeconds: Long,
     ) {
-        // Prefer a domain-scoped cookie: one cookie then covers both hotstar.com and www.
+        // Prefer a domain-scoped cookie: one cookie then covers both the apex domain and www.
         // WebView can silently reject one spelling, so try all safe forms before falling back.
         cookie.domainVariants().filterNotNull().forEach { domain ->
             cookie.hosts().forEach { host ->

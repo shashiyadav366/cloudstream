@@ -1706,6 +1706,13 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         SearchResultBuilder.updateCache(this)
 
         ioSafe {
+            // Built-in, app-only custom live-stream provider. Registered before initAll so it
+            // becomes part of the normal provider list without any external plugin file.
+            allProviders.withLock {
+                if (allProviders.none { it.name == com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi.SOURCE }) {
+                    allProviders.add(com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider())
+                }
+            }
             initAll()
             // No duplicates (which can happen by registerMainAPI)
             apis = allProviders.distinctBy { it }

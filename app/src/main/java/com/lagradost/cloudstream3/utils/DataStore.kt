@@ -180,6 +180,17 @@ object DataStore {
         }
     }
 
+    /** Synchronous variant for values that must survive an immediate app kill (TV devices). */
+    fun <T> Context.setKeySync(path: String, value: T) {
+        try {
+            getSharedPrefs().edit(commit = true) {
+                putString(path, value?.toJsonLiteral())
+            }
+        } catch (e: Exception) {
+            logError(e)
+        }
+    }
+
     fun <T : Any> Context.getKey(path: String, valueType: Class<T>): T? {
         return try {
             val json: String = getSharedPrefs().getString(path, null) ?: return null

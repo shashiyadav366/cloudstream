@@ -16,8 +16,8 @@ object LiveEventSchedule {
      *
      * Matches the provider name loosely (plugin name + "live") instead of the exact display
      * name, so renaming a provider inside the plugin cannot silently drop the live row. The
-     * extra "live" requirement keeps the plugin's other providers (FanCode, SonyLiv, ...)
-     * from being picked as the live source.
+     * extra "live" requirement keeps the plugin's other live sources from being picked
+     * as the live row provider.
      */
     fun findApis(): List<MainAPI> = apis.withLock {
         fun findLiveApi(marker: String) = apis.firstOrNull { api ->

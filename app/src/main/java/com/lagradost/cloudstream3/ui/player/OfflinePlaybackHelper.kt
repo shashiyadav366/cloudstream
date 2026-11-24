@@ -302,7 +302,7 @@ object OfflinePlaybackHelper {
     }.getOrNull()
 
     /**
-     * Idempotent start script for the hidden renewal WebView. Hotstar issues the signed manifest
+     * Idempotent start script for the hidden renewal WebView. The provider issues the signed manifest
      * only after its player starts, so replay the same user gesture the browser used. The script is
      * injected on every intercepted request by WebViewResolver; the guard keeps it harmless.
      */
@@ -499,14 +499,14 @@ object OfflinePlaybackHelper {
                     headers["Referer"] = referer
                 }
             }
-        // Hotstar's CloudFront requests are tied to the site origin. The signed cookies come from
+        // CloudFront requests for the provider are tied to the site origin. The signed cookies come from
         // the WebView session already stored in media.headers; these defaults complete the request.
-        if (MediaSniffer.isHotstarUrl(media.url)) {
+        if (MediaSniffer.isSignedCdnUrl(media.url)) {
             headers.putIfAbsent("Origin", "https://www.hotstar.com")
             val savedReferer = headers.entries.firstOrNull {
                 it.key.equals("Referer", ignoreCase = true)
             }?.value
-            if (savedReferer.isNullOrBlank() || !MediaSniffer.isHotstarUrl(savedReferer)) {
+            if (savedReferer.isNullOrBlank() || !MediaSniffer.isSignedCdnUrl(savedReferer)) {
                 headers["Referer"] = "https://www.hotstar.com/"
             }
         }
@@ -551,10 +551,10 @@ object OfflinePlaybackHelper {
         if (page.equals(currentUrl, ignoreCase = true)) return null
         val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
         val currentMd5 = current.getQueryParameter("md5")
-        // Hotstar/AIV live links may use an Akamai hdnea token (`st~exp~acl~hmac`) instead of
+        // Signed live links may use an Akamai hdnea token (`st~exp~acl~hmac`) instead of
         // CloudFront Expires/Signature/Key-Pair-Id. Both need the same expiry-aware page re-read.
         if (currentMd5 == null && (
-                MediaSniffer.isHotstarUrl(currentUrl) ||
+                MediaSniffer.isSignedCdnUrl(currentUrl) ||
                     MediaSniffer.isAivCdnUrl(currentUrl) ||
                     current.host?.endsWith("cloudfront.net", ignoreCase = true) == true ||
                     StreamLinkRenewal.signedExpiryMillis(currentUrl) != null
@@ -639,7 +639,7 @@ object OfflinePlaybackHelper {
      * Renews an expiry-bearing signed media URL from the page that discovered it.
      *
      * Supports CloudFront (`Expires`/`Signature`/`Key-Pair-Id`), nginx (`expires`/`md5`) and
-     * Akamai tokens (`hdnea`/`hdnts` with `st~exp~acl~hmac`). Hotstar signs its live and VOD
+     * Akamai tokens (`hdnea`/`hdnts` with `st~exp~acl~hmac`). The provider signs its live and VOD
      * manifests with cookies bound to the site session. Reloading the source page with the saved
      * cookies can expose a newer signed URL. Only a still-valid URL that expires later than the
      * saved one is accepted, so an expired session is never recreated here.
@@ -650,10 +650,10 @@ object OfflinePlaybackHelper {
         currentHeaders: Map<String, String>,
     ): Pair<String, Map<String, String>>? {
         val current = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
-        // A bare URL saved by an older build has no token to read. Hotstar/AIV can still be
+        // A bare URL saved by an older build has no token to read. Signed URLs can still be
         // renewed from the live page; other hosts require a readable expiry to stay safe.
         val currentExpiry = StreamLinkRenewal.signedExpiryMillis(currentUrl)
-            ?: if (MediaSniffer.isHotstarUrl(currentUrl) || MediaSniffer.isAivCdnUrl(currentUrl)) {
+            ?: if (MediaSniffer.isSignedCdnUrl(currentUrl) || MediaSniffer.isAivCdnUrl(currentUrl)) {
                 0L
             } else return null
         val currentPath = current.path?.trimEnd('/')?.lowercase(Locale.ROOT).orEmpty()
@@ -668,9 +668,9 @@ object OfflinePlaybackHelper {
             "${pageUri?.scheme?.takeIf { it.isNotBlank() } ?: "https"}://$pageHost"
         } else null
 
-        // Hotstar/AIV mint the token from player JS after a play gesture. A plain HTTP re-read of
+        // The provider and AIV mint the token from player JS after a play gesture. A plain HTTP re-read of
         // the page never sees it, so replay the source page in a hidden WebView first.
-        if (MediaSniffer.isHotstarUrl(currentUrl) || MediaSniffer.isAivCdnUrl(currentUrl)) {
+        if (MediaSniffer.isSignedCdnUrl(currentUrl) || MediaSniffer.isAivCdnUrl(currentUrl)) {
             renewViaHiddenWebView(
                 currentUrl, page, currentHeaders, currentExpiry, currentPath, userAgent, pageOrigin
             )?.let { return it }
@@ -777,7 +777,7 @@ object OfflinePlaybackHelper {
                 put("Accept-Language", "en-US,en;q=0.9")
                 // Do not add a Cookie header here. The WebView already sends the shared
                 // CookieManager cookies for this domain; a manual copy can duplicate/conflict
-                // with the session cookie and make Hotstar report a logged-out session.
+                // with the session cookie and make the provider report a logged-out session.
             },
             method = "GET",
             requestCallBack = { request ->

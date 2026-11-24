@@ -108,6 +108,7 @@ import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.START_ACTION_PLAY_EPISODE_FROM_SOURCE
 import com.lagradost.cloudstream3.ui.result.setLinearListLayout
 import com.lagradost.cloudstream3.ui.setRecycledViewPool
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
 import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
@@ -233,7 +234,23 @@ class GeneratorPlayer : FullScreenPlayer() {
     /** Bounds reactive re-resolution (no error/renewal loops). */
     private val streamRenewalBudget = StreamRenewalBudget()
     /** Bounds proactive refresh separately; a failed pre-expiry scrape is not a playback error. */
-    private val proactiveRefreshBudget = ProactiveRefreshBudget()
+    private val proactiveRefreshBudget = ProactiveRefreshBudget(
+        maxAttemptsPerUrl = 6,
+        minAttemptIntervalMs = 60_000L,
+    )
+    /**
+     * A proactive refresh that finished while a reactive reload was already running. Reusing it
+     * avoids a second provider round trip when the stream actually dies a moment later.
+     */
+    private var pendingWarmedLink: PendingWarmedLink? = null
+
+    private data class PendingWarmedLink(
+        val oldUrl: String,
+        val previous: VideoLink?,
+        val fresh: ExtractorLink,
+        val generation: Long,
+    )
+
     /** Exponential-backoff re-prepare budget for transient playback errors (reference-player tier 1). */
     private val prepareRetryPolicy = PrepareRetryPolicy()
     private var currentSelectedSubtitles: SubtitleData? = null
@@ -813,6 +830,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         prepareRetryPolicy.reset()
         liveSourceSwitchHandler.removeCallbacksAndMessages(null)
         pendingLiveSourceLink = null
+        pendingWarmedLink = null
         if (!sameEpisode) failedSourceKeys.clear()
         isPlayerActive.set(true)
         // manage UI
@@ -910,7 +928,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             player.setSubtitleOffset(0)
         }
 
-        // Signed links (Hotstar/CloudFront, nginx md5, ...) are refreshed before they expire
+        // Signed links (Akamai/CloudFront, nginx md5, ...) are refreshed before they expire
         // so playback never has to hit the reactive 401/403 path. Unsigned links are a no-op.
         scheduleSignedUrlRefresh(link)
     }
@@ -2182,6 +2200,16 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     /**
+     * Re-resolves through the provider with all short-lived caches bypassed. The provider consumes
+     * the signal on its next link load, so a renewal can never receive the URL cached for first
+     * play.
+     */
+    private suspend fun regenerateFreshLinks(): List<ExtractorLink> {
+        CustomLiveStreamApi.requestFreshResolution()
+        return viewModel.regenerateLinks()
+    }
+
+    /**
      * Schedules one or more pre-expiry refreshes for a signed URL.
      *
      * This uses the existing legitimate re-resolution path, but before any HTTP failure occurs.
@@ -2192,13 +2220,20 @@ class GeneratorPlayer : FullScreenPlayer() {
         signedUrlRefreshJob?.cancel()
         val current = link.first ?: return
         val expiry = StreamLinkRenewal.signedExpiryMillis(current.url)
-        // Older saved Hotstar links can be missing their signed query. Check them once so the
+        // Older saved signed links can be missing their signed query. Check them once so the
         // hidden-WebView renewal can replace them before the stream dies.
-        val unsignedHotstar = expiry == null && MediaSniffer.isHotstarUrl(current.url)
+        val unsignedSignedLink = expiry == null && MediaSniffer.isSignedCdnUrl(current.url)
+        val now = System.currentTimeMillis()
         val triggers = if (expiry != null) {
-            StreamLinkRenewal.proactiveRefreshTimes(expiry)
-        } else if (unsignedHotstar) {
-            listOf(System.currentTimeMillis() + 10 * 60_000L)
+            // Keep the helper's late checks as the final safety net, but add earlier windows while
+            // the current URL is still healthy. The budget allows enough attempts to use them.
+            val standard = StreamLinkRenewal.proactiveRefreshTimes(expiry, now)
+            val earlier = listOf(15L, 10L, 5L, 2L)
+                .map { expiry - it * 60_000L }
+                .filter { it - now >= 5_000L && expiry - it >= 5_000L }
+            (standard + earlier).distinct().sorted()
+        } else if (unsignedSignedLink) {
+            listOf(now + 5 * 60_000L)
         } else return
         if (triggers.isEmpty()) return
 
@@ -2233,8 +2268,8 @@ class GeneratorPlayer : FullScreenPlayer() {
                             "target=${StreamRequestContext.safeTarget(current.url)}"
                 )
                 val freshLink = try {
-                    val candidates = viewModel.regenerateLinks()
-                    if (unsignedHotstar) {
+                    val candidates = regenerateFreshLinks()
+                    if (unsignedSignedLink) {
                         StreamLinkRenewal.pickFreshProactiveCandidateWithoutExpiry(
                             current, candidates
                         )
@@ -2278,10 +2313,17 @@ class GeneratorPlayer : FullScreenPlayer() {
                     // A 403 may have started the reactive reload while we were prefetching. Let it
                     // finish instead of racing two reloads, which can discard the fresh source.
                     if (streamRenewalJob?.isActive == true) {
-                        Log.i(TAG, "proactive refresh discarded: reactive renewal already active")
+                        Log.i(TAG, "proactive refresh kept for the active renewal to reuse")
+                        pendingWarmedLink = PendingWarmedLink(
+                            oldUrl = current.url,
+                            previous = previousLink,
+                            fresh = warmedLink,
+                            generation = generation,
+                        )
                         return@runOnMainThread
                     }
 
+                    pendingWarmedLink = null
                     installRenewedLinkInPlace(current.url, previousLink, warmedLink)
                 }
                 return@ioSafe
@@ -2307,8 +2349,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         currentSelectedLink = freshPair
         BrowserScreen.replaceDetectedMediaUrl(oldUrl, freshLink.url, freshLink.headers)
 
-        // A header swap only works while the CDN host and path stay the same. Hotstar rotates
-        // between Akamai (liveNp.hotstar.com) and CloudFront (<id>.live-cf.cdn.hotstar.com) hosts;
+        // A header swap only works while the CDN host and path stay the same. The provider rotates
+        // between Akamai and CloudFront hosts for the same live path;
         // the already-loaded HLS variants still point at the old host and cannot be re-pointed
         // in place. In that case reload once with the warmed fresh URL.
         if (!StreamRequestContext.isSameLocation(oldUrl, freshLink.url)) {
@@ -2339,8 +2381,17 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         streamRenewalJob = ioSafe {
             val freshLink = try {
-                val candidates = viewModel.regenerateLinks()
-                StreamLinkRenewal.pickFreshCandidate(current, candidates)
+                val pending = pendingWarmedLink?.takeIf {
+                    it.oldUrl == current.url && it.generation == generation
+                }
+                pendingWarmedLink = null
+                if (pending != null) {
+                    Log.i(TAG, "stream re-resolution using already warmed fresh link")
+                    pending.fresh
+                } else {
+                    val candidates = regenerateFreshLinks()
+                    StreamLinkRenewal.pickFreshCandidate(current, candidates)
+                }
             } catch (t: Throwable) {
                 logError(t)
                 null
@@ -2380,9 +2431,9 @@ class GeneratorPlayer : FullScreenPlayer() {
 
                 val freshPair: VideoLink = warmedLink to null
                 if (previousLink != null && previousLink !== freshPair) {
-                    viewModel.modifyState {
-                        addError(previousLink).replace(previousLink, freshPair)
-                    }
+                    // Do not mark the old link as broken: it is being replaced by a working one,
+                    // so the UI must not flash an error row or offer it again during recovery.
+                    viewModel.modifyState { replace(previousLink, freshPair) }
                 } else {
                     viewModel.modifyState { add(freshPair) }
                 }
@@ -2403,7 +2454,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         val generation = sourceLoadGeneration
         streamRenewalJob = ioSafe {
             val freshLink = try {
-                viewModel.regenerateLinks().firstOrNull()
+                regenerateFreshLinks().firstOrNull()
             } catch (t: Throwable) {
                 logError(t)
                 null

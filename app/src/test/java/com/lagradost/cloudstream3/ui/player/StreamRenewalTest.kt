@@ -11,7 +11,7 @@ import org.junit.Test
 @Suppress("DEPRECATION")
 private fun renewalTestLink(
     url: String,
-    name: String = "Hotstar",
+    name: String = "Provider",
     source: String = "TestProvider",
     headers: Map<String, String> = emptyMap(),
     referer: String = "",
@@ -75,7 +75,7 @@ class StreamLinkRenewalPickTest {
     @Test
     fun `accepts a new referer with an unchanged url`() {
         val current = renewalTestLink("https://a.example/1.m3u8", referer = "")
-        val fresh = renewalTestLink("https://a.example/1.m3u8", referer = "https://hotstar.com")
+        val fresh = renewalTestLink("https://a.example/1.m3u8", referer = "https://provider.example")
 
         assertEquals(fresh, StreamLinkRenewal.pickFreshCandidate(current, listOf(fresh)))
     }

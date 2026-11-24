@@ -602,16 +602,16 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
 
     private fun headersFor(url: String, pageUrl: String?): Map<String, String> = buildMap {
         put("User-Agent", cachedUserAgent)
-        // Never copy a self-referer onto a direct link, and never send a non-Hotstar page as the
-        // Referer of a signed Hotstar CDN request. Both make signed workers reject the replay.
+        // Never copy a self-referer onto a direct link, and never send an unrelated page as the
+        // Referer of a signed CDN request. Both make signed workers reject the replay.
         pageUrl?.takeIf { source ->
             source.isNotBlank() &&
                     !source.equals(url, ignoreCase = true) &&
-                    (!MediaSniffer.isHotstarUrl(url) || MediaSniffer.isHotstarUrl(source))
+                    (!MediaSniffer.isSignedCdnUrl(url) || MediaSniffer.isSignedCdnUrl(source))
         }?.let { source ->
             put("Referer", source)
-            // Hotstar and AIV/Akamai signed CDNs require the site's own Origin, not just Referer.
-            if ((MediaSniffer.isAivCdnUrl(url) || MediaSniffer.isHotstarUrl(url)) &&
+            // These AIV/Akamai signed CDNs require the site's own Origin, not just Referer.
+            if ((MediaSniffer.isAivCdnUrl(url) || MediaSniffer.isSignedCdnUrl(url)) &&
                 MediaSniffer.isHttpUrl(source)
             ) {
                 runCatching {

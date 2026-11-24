@@ -13,7 +13,7 @@ private fun testLink(
     url: String = "https://cdn.example.com/live/master.m3u8?token=secret",
     referer: String = "",
     headers: Map<String, String> = emptyMap(),
-    name: String = "Hotstar",
+    name: String = "Provider",
     source: String = "TestProvider",
     type: ExtractorLinkType = ExtractorLinkType.M3U8,
 ) = ExtractorLink(source, name, url, referer, 1080, headers, null, type)
@@ -22,10 +22,10 @@ class StreamRequestContextTest {
 
     @Test
     fun `adds the link referer when the provider did not set one`() {
-        val context = StreamRequestContext.from(testLink(referer = "https://hotstar.com/in"))
+        val context = StreamRequestContext.from(testLink(referer = "https://provider.example/in"))
 
-        assertEquals("https://hotstar.com/in", context.referer)
-        assertEquals("https://hotstar.com/in", context.headers["referer"])
+        assertEquals("https://provider.example/in", context.referer)
+        assertEquals("https://provider.example/in", context.headers["referer"])
     }
 
     @Test
@@ -57,15 +57,15 @@ class StreamRequestContextTest {
         val context = StreamRequestContext.from(
             testLink(
                 headers = mapOf(
-                    "User-Agent" to "HotstarApp/1.0",
-                    "Origin" to "https://www.hotstar.com",
+                    "User-Agent" to "ProviderApp/1.0",
+                    "Origin" to "https://www.provider.example",
                     "Cookie" to "session=abc",
                 )
             )
         )
 
-        assertEquals("HotstarApp/1.0", context.userAgent)
-        assertEquals("https://www.hotstar.com", context.origin)
+        assertEquals("ProviderApp/1.0", context.userAgent)
+        assertEquals("https://www.provider.example", context.origin)
         assertEquals("session=abc", context.cookies)
     }
 

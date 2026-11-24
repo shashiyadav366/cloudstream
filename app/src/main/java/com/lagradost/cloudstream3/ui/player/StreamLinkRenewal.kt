@@ -36,9 +36,13 @@ object StreamLinkRenewal {
      */
     fun signedExpiryMillis(url: String): Long? {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        // Opaque URIs (intent:, data:, mailto:, "https:opaque", ...) have no query component.
+        // android.net.Uri throws UnsupportedOperationException for every query accessor on them,
+        // so treat them as "not a signed URL we can reason about" instead of crashing playback.
+        if (!uri.isHierarchical) return null
         val names = uri.queryParameterNames.orEmpty()
 
-        // Akamai tokens pack st/exp/acl/hmac into one query value, e.g. Hotstar live:
+        // Akamai tokens pack st/exp/acl/hmac into one query value, e.g. a signed live stream:
         // ?hdnea=st=1795229100~exp=1795230900~acl=/*~hmac=...
         for (tokenName in arrayOf("hdnea", "hdnts")) {
             expiryFromToken(uri.getQueryParameter(tokenName))?.let { return it }
