@@ -6,6 +6,7 @@ import androidx.compose.ui.res.stringResource
 import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.plugins.NsfwPluginManager
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream4.rememberAppSettings
 import com.mihon.presentation.settings.Preference
 import com.mihon.presentation.settings.SearchableSettings
@@ -55,6 +56,20 @@ object SettingsCustomizationScreen : SearchableSettings {
                         subtitle = stringResource(R.string.live_cricket_events_summary),
                         icon = painterResource(R.drawable.ic_baseline_tv_24),
                         preference = settings.general.liveCricketEvents
+                    ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        title = stringResource(R.string.enable_custom_live_stream),
+                        subtitle = stringResource(R.string.enable_custom_live_stream_summary),
+                        icon = painterResource(R.drawable.ic_baseline_extension_24),
+                        preference = settings.provider.enableCustomLiveStream,
+                        onValueChanged = { enabled ->
+                            // The helper writes the preference exactly once. Returning false
+                            // stops the widget from writing it a second time.
+                            activity?.let {
+                                CustomLiveStreamVisibility.setEnabled(it, enabled)
+                            }
+                            false
+                        }
                     ),
                     Preference.PreferenceItem.SwitchPreference(
                         title = stringResource(R.string.enable_nsfw_on_providers),

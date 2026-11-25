@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.home
 import android.content.Context
 import android.system.Os
 import com.lagradost.cloudstream3.AnimeSearchResponse
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -44,7 +45,7 @@ import kotlin.concurrent.withLock
  * types on read, which also keeps the cache independent of extension versions.
  */
 object HomeCache {
-    private const val CACHE_VERSION = 1
+    private const val CACHE_VERSION = 2
     private const val CACHE_FOLDER = "home_pages"
 
     /**
@@ -338,6 +339,13 @@ object HomeCache {
         dubEpisodes = (this as? AnimeSearchResponse)?.episodes
             ?.mapKeys { it.key.name }
             ?.mapValues { it.value },
+        badge = (this as? CardBadgeSearchResponse)?.badge,
+        meta = (this as? CardBadgeSearchResponse)?.meta,
+        teamLeftLogo = (this as? CardBadgeSearchResponse)?.teamLeftLogo,
+        teamRightLogo = (this as? CardBadgeSearchResponse)?.teamRightLogo,
+        teamLeftName = (this as? CardBadgeSearchResponse)?.teamLeftName,
+        teamRightName = (this as? CardBadgeSearchResponse)?.teamRightName,
+        tournamentName = (this as? CardBadgeSearchResponse)?.tournamentName,
     )
 
     @Suppress("DEPRECATION_ERROR")
@@ -353,7 +361,27 @@ object HomeCache {
             runCatching { DubStatus.valueOf(key) }.getOrNull()?.let { it to value }
         }?.toMap()?.toMutableMap()
 
+        val cardBadge = badge
         val response: SearchResponse = when {
+            !cardBadge.isNullOrBlank() -> CardBadgeSearchResponse(
+                name = name,
+                url = url,
+                apiName = apiName,
+                type = tvType,
+                posterUrl = posterUrl,
+                badge = cardBadge,
+                meta = meta.orEmpty(),
+                teamLeftLogo = teamLeftLogo.orEmpty(),
+                teamRightLogo = teamRightLogo.orEmpty(),
+                teamLeftName = teamLeftName.orEmpty(),
+                teamRightName = teamRightName.orEmpty(),
+                tournamentName = tournamentName.orEmpty(),
+                id = id,
+                quality = searchQuality,
+                posterHeaders = posterHeaders,
+                score = score,
+            )
+
             tvType == TvType.Live -> LiveSearchResponse(
                 name = name,
                 url = url,
@@ -458,6 +486,13 @@ private data class CachedCard(
     val quality: String? = null,
     val score: Score? = null,
     val sourcePlugin: String? = null,
+    val badge: String? = null,
+    val meta: String? = null,
+    val teamLeftLogo: String? = null,
+    val teamRightLogo: String? = null,
+    val teamLeftName: String? = null,
+    val teamRightName: String? = null,
+    val tournamentName: String? = null,
     val year: Int? = null,
     val episodes: Int? = null,
     val lang: String? = null,

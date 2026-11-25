@@ -4,6 +4,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.databinding.SearchResultGridBinding
 import com.lagradost.cloudstream3.databinding.SearchResultGridExpandedBinding
@@ -84,6 +85,11 @@ class SearchAdapter(
             is SearchResultGridBinding -> binding.imageView
             else -> null
         }
+        val backgroundView = when (val binding = holder.view) {
+            is SearchResultGridExpandedBinding -> binding.backgroundCard
+            is SearchResultGridBinding -> binding.backgroundCard
+            else -> null
+        }
 
         if (imageView != null) {
             val params = FrameLayout.LayoutParams(
@@ -94,6 +100,22 @@ class SearchAdapter(
                 imageView.layoutParams = params
             }
         }
+        if (isHorizontal && backgroundView != null) {
+            backgroundView.layoutParams?.let { params ->
+                if (params.height != coverHeight) {
+                    params.height = coverHeight
+                    backgroundView.layoutParams = params
+                }
+            }
+        }
         SearchResultBuilder.bind(clickCallback, item, position, holder.view.root)
+        if (item is CardBadgeSearchResponse) {
+            val density = holder.view.root.resources.displayMetrics.density
+            val widthScale = resView.itemWidth / (190f * density)
+            val heightScale = coverHeight / (140f * density)
+            val scale = (if (widthScale < heightScale) widthScale else heightScale)
+                .coerceIn(0.45f, 1.5f)
+            SearchResultBuilder.scalePublicCard(holder.view.root, scale)
+        }
     }
 }

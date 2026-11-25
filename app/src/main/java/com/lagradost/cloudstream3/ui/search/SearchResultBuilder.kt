@@ -3,19 +3,25 @@ package com.lagradost.cloudstream3.ui.search
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Color
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.cardview.widget.CardView
+import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import androidx.palette.graphics.Palette
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.AnimeSearchResponse
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.LiveSearchResponse
 import com.lagradost.cloudstream3.R
@@ -33,10 +39,57 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.fixVisual
 import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
+import com.lagradost.cloudstream3.utils.UIHelper.toPx
 import com.lagradost.cloudstream3.utils.getImageFromDrawable
+import java.util.Locale
+import kotlin.math.roundToInt
 
 object SearchResultBuilder {
     private val showCache: MutableMap<String, Boolean> = mutableMapOf()
+
+    private enum class CardMode {
+        MATCHUP,
+        SINGLE,
+        FALLBACK,
+    }
+
+    private enum class CardEventType {
+        LIVE,
+        UPCOMING_LEAGUE,
+        INTERNATIONAL,
+        WOMEN,
+        TEST_MATCH,
+        T10,
+        FEATURED,
+        SPECIAL,
+    }
+
+    private val womenEventRegex =
+        Regex("\\b(women|woman|womens?|females?)\\b", RegexOption.IGNORE_CASE)
+    private val internationalEventRegex =
+        Regex("\\b(internationals?|odis?|t20is?)\\b", RegexOption.IGNORE_CASE)
+    private val testEventRegex = Regex("\\btests?\\b", RegexOption.IGNORE_CASE)
+    private val t10EventRegex = Regex("\\bt\\s*10\\b", RegexOption.IGNORE_CASE)
+    private val featuredEventRegex = Regex("\\bfeatureds?\\b", RegexOption.IGNORE_CASE)
+    private val specialEventRegex = Regex("\\bspecials?\\b", RegexOption.IGNORE_CASE)
+    private val leagueEventRegex = Regex("\\bleagues?\\b", RegexOption.IGNORE_CASE)
+
+    /** Classifies only from feed-provided text and the displayed status. */
+    private fun cardEventType(card: CardBadgeSearchResponse): CardEventType {
+        val label = listOf(card.tournamentName, card.name).joinToString(" ").trim()
+        return when {
+            card.badge.equals("LIVE", ignoreCase = true) -> CardEventType.LIVE
+            womenEventRegex.containsMatchIn(label) -> CardEventType.WOMEN
+            internationalEventRegex.containsMatchIn(label) -> CardEventType.INTERNATIONAL
+            testEventRegex.containsMatchIn(label) -> CardEventType.TEST_MATCH
+            t10EventRegex.containsMatchIn(label) -> CardEventType.T10
+            featuredEventRegex.containsMatchIn(label) -> CardEventType.FEATURED
+            specialEventRegex.containsMatchIn(label) -> CardEventType.SPECIAL
+            card.badge.equals("UPCOMING", ignoreCase = true) -> CardEventType.UPCOMING_LEAGUE
+            leagueEventRegex.containsMatchIn(label) -> CardEventType.UPCOMING_LEAGUE
+            else -> CardEventType.UPCOMING_LEAGUE
+        }
+    }
 
     fun updateCache(context: Context?) {
         if (context == null) return
@@ -45,6 +98,175 @@ object SearchResultBuilder {
         for (k in context.resources.getStringArray(R.array.poster_ui_options_values)) {
             showCache[k] = settingsManager.getBoolean(k, showCache[k] ?: true)
         }
+    }
+
+    private val ignoredImageQueryKeys = setOf(
+        "fbclid",
+        "gclid",
+        "igshid",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "ref_src",
+        "source",
+        "timestamp",
+        "ts",
+    )
+
+    /** Canonicalizes image identity without collapsing different image paths. */
+    private fun normalizeCardImageUrl(value: String?): String {
+        val raw = value?.trim().orEmpty()
+        if (raw.isBlank()) return ""
+        return runCatching {
+            val uri = Uri.parse(raw)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            val port = if (uri.port != -1 && uri.port != 80 && uri.port != 443) {
+                ":${uri.port}"
+            } else {
+                ""
+            }
+            val path = Uri.decode(uri.encodedPath.orEmpty()).trimEnd('/')
+            val query = uri.encodedQuery
+                ?.split('&')
+                ?.mapNotNull { pair ->
+                    val key = Uri.decode(pair.substringBefore('=')).lowercase(Locale.ROOT)
+                    if (key.startsWith("utm_") || key in ignoredImageQueryKeys) {
+                        null
+                    } else {
+                        Uri.decode(pair)
+                    }
+                }
+                ?.sorted()
+                ?.joinToString("&")
+                .orEmpty()
+            val fragment = Uri.decode(uri.fragment.orEmpty())
+            buildString {
+                if (scheme.isNotBlank()) append(scheme).append("://")
+                if (host.isNotBlank()) append(host).append(port)
+                append(path)
+                if (query.isNotBlank()) append('?').append(query)
+                if (fragment.isNotBlank()) append('#').append(fragment)
+            }.ifBlank { raw.trimEnd('/') }
+        }.getOrDefault(raw.trimEnd('/'))
+    }
+
+    private fun ImageView.setCardImage(url: String, show: Boolean) {
+        if (!show || url.isBlank()) {
+            loadImage(imageData = null as String?)
+            setImageDrawable(null)
+            isVisible = false
+            return
+        }
+        isVisible = true
+        loadImage(url)
+    }
+
+    /** Public event cards get +3sp over the shared layout defaults. */
+    private fun applyPublicCardTextSizes(
+        badgeView: TextView?,
+        metaView: TextView?,
+        tournamentName: TextView?,
+        teamLeftName: TextView?,
+        teamRightName: TextView?,
+        teamVs: TextView?,
+        singleTeamName: TextView?,
+    ) {
+        fun TextView.bigger(sp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_SP, sp + 3f)
+        badgeView?.bigger(9f)
+        metaView?.bigger(9f)
+        tournamentName?.bigger(8f)
+        teamLeftName?.bigger(9f)
+        teamRightName?.bigger(9f)
+        teamVs?.bigger(16f)
+        singleTeamName?.bigger(8f)
+    }
+
+    /** Scales in-card public event content to the actual bottom-sheet card size. */
+    fun scalePublicCard(itemView: View, scale: Float) {
+        val density = itemView.resources.displayMetrics.density
+        fun px(dp: Float): Int = (dp * scale * density).roundToInt()
+
+        fun View.setSquare(dp: Float) {
+            layoutParams?.let { params ->
+                params.width = px(dp)
+                params.height = px(dp)
+                layoutParams = params
+            }
+        }
+
+        fun View.setTextPx(sp: Float) {
+            (this as? TextView)?.setTextSize(
+                TypedValue.COMPLEX_UNIT_PX,
+                sp * scale * density,
+            )
+        }
+
+        fun View.setTopMargin(dp: Float) {
+            (layoutParams as? ViewGroup.MarginLayoutParams)?.let { params ->
+                params.topMargin = px(dp)
+                layoutParams = params
+            }
+        }
+
+        fun View.setStartMargin(dp: Float) {
+            (layoutParams as? ViewGroup.MarginLayoutParams)?.let { params ->
+                params.leftMargin = px(dp)
+                layoutParams = params
+            }
+        }
+
+        fun View.setEndMargin(dp: Float) {
+            (layoutParams as? ViewGroup.MarginLayoutParams)?.let { params ->
+                params.rightMargin = px(dp)
+                layoutParams = params
+            }
+        }
+
+        listOfNotNull(
+            itemView.findViewById<View>(R.id.card_single_team_ring),
+            itemView.findViewById<View>(R.id.card_team_left_ring),
+            itemView.findViewById<View>(R.id.card_team_right_ring),
+        ).forEach { it.setSquare(90f) }
+
+        itemView.findViewById<View>(R.id.card_team_vs)?.apply {
+            layoutParams?.let { params ->
+                params.width = px(10f)
+                params.height = px(90f)
+                layoutParams = params
+            }
+            setTextPx(19f)
+        }
+        itemView.findViewById<View>(R.id.card_status_dot)?.setSquare(6f)
+        itemView.findViewById<View>(R.id.card_status_row)?.apply {
+            setStartMargin(7f)
+            setTopMargin(6f)
+        }
+        itemView.findViewById<View>(R.id.card_badge)?.apply {
+            setStartMargin(4f)
+            setTextPx(12f)
+        }
+        itemView.findViewById<TextView>(R.id.card_meta)?.apply {
+            setTopMargin(6f)
+            setEndMargin(7f)
+            maxWidth = px(88f)
+            setTextPx(12f)
+        }
+        itemView.findViewById<TextView>(R.id.card_tournament_name)?.apply {
+            layoutParams?.let { params ->
+                params.width = px(164f)
+                layoutParams = params
+            }
+            setTopMargin(15f)
+            setTextPx(11f)
+        }
+        itemView.findViewById<View>(R.id.card_team_matchup)
+            ?.setPadding(0, px(24f), 0, px(2f))
+        itemView.findViewById<View>(R.id.card_single_team_container)
+            ?.setPadding(0, px(24f), 0, px(2f))
+        itemView.findViewById<View>(R.id.card_team_left_name)?.setTextPx(12f)
+        itemView.findViewById<View>(R.id.card_team_right_name)?.setTextPx(12f)
+        itemView.findViewById<View>(R.id.card_single_team_name)?.setTextPx(11f)
     }
 
     @SuppressLint("StringFormatInvalid")
@@ -69,6 +291,21 @@ object SearchResultBuilder {
         val shadow: View? = itemView.findViewById(R.id.title_shadow)
 
         val bg: CardView = itemView.findViewById(R.id.background_card)
+        val thumbBackground: View? = itemView.findViewById(R.id.card_thumbnail_background)
+        val badgeView: TextView? = itemView.findViewById(R.id.card_badge)
+        val statusDot: View? = itemView.findViewById(R.id.card_status_dot)
+        val metaView: TextView? = itemView.findViewById(R.id.card_meta)
+        val teamRow: View? = itemView.findViewById(R.id.card_team_row)
+        val teamLeft: ImageView? = itemView.findViewById(R.id.card_team_left)
+        val teamRight: ImageView? = itemView.findViewById(R.id.card_team_right)
+        val teamVs: TextView? = itemView.findViewById(R.id.card_team_vs)
+        val tournamentName: TextView? = itemView.findViewById(R.id.card_tournament_name)
+        val teamLeftName: TextView? = itemView.findViewById(R.id.card_team_left_name)
+        val teamRightName: TextView? = itemView.findViewById(R.id.card_team_right_name)
+        val teamMatchup: View? = itemView.findViewById(R.id.card_team_matchup)
+        val singleTeamContainer: View? = itemView.findViewById(R.id.card_single_team_container)
+        val singleTeamLogo: ImageView? = itemView.findViewById(R.id.card_single_team_logo)
+        val singleTeamName: TextView? = itemView.findViewById(R.id.card_single_team_name)
 
         val bar: ProgressBar? = itemView.findViewById(R.id.watchProgress)
         val playImg: ImageView? = itemView.findViewById(R.id.search_item_download_play)
@@ -83,6 +320,41 @@ object SearchResultBuilder {
         }
 
         // Do logic
+
+        val badgeCard = card as? CardBadgeSearchResponse
+        if (badgeCard != null) {
+            applyPublicCardTextSizes(
+                badgeView = badgeView,
+                metaView = metaView,
+                tournamentName = tournamentName,
+                teamLeftName = teamLeftName,
+                teamRightName = teamRightName,
+                teamVs = teamVs,
+                singleTeamName = singleTeamName,
+            )
+        }
+        thumbBackground?.isVisible = badgeCard != null
+        badgeView?.isVisible = false
+        statusDot?.isVisible = false
+        metaView?.isVisible = false
+        teamRow?.isVisible = false
+        teamLeft?.isVisible = false
+        teamRight?.isVisible = false
+        teamVs?.isVisible = false
+        tournamentName?.isVisible = false
+        teamLeftName?.isVisible = false
+        teamRightName?.isVisible = false
+        teamMatchup?.isVisible = false
+        singleTeamContainer?.isVisible = false
+        singleTeamLogo?.isVisible = false
+        singleTeamName?.isVisible = false
+        cardView.scaleType = ImageView.ScaleType.CENTER_CROP
+        cardView.setPadding(0, 0, 0, 0)
+        if (badgeCard != null) {
+            bg.setCardBackgroundColor(ContextCompat.getColor(itemView.context, R.color.darkBar))
+        } else {
+            bg.setCardBackgroundColor(itemView.context.colorFromAttribute(R.attr.primaryGrayBackground))
+        }
 
         bar?.isVisible = false
         playImg?.isVisible = false
@@ -115,7 +387,7 @@ object SearchResultBuilder {
             }
         }
 
-        shadow?.isVisible = showTitle
+        shadow?.isVisible = showTitle && badgeCard == null
 
         when (card.quality) {
             SearchQuality.BlueRay -> R.string.quality_blueray
@@ -143,13 +415,18 @@ object SearchResultBuilder {
         }
 
         cardText?.text = card.name
-        cardText?.isVisible = showTitle
-        cardView.isVisible = true
-        if (!card.posterUrl.isNullOrEmpty()) {
-            cardView.loadImage(card.posterUrl, card.posterHeaders) {
-                error { getImageFromDrawable(itemView.context, R.drawable.default_cover) }
-            }
-        } else cardView.loadImage(R.drawable.default_cover)
+        cardText?.isVisible =
+            (showTitle || (badgeCard != null && episodeText != null)) && card.name.isNotBlank()
+        if (badgeCard != null) {
+            cardView.setCardImage("", false)
+        } else {
+            cardView.isVisible = true
+            if (!card.posterUrl.isNullOrEmpty()) {
+                cardView.loadImage(card.posterUrl, card.posterHeaders) {
+                    error { getImageFromDrawable(itemView.context, R.drawable.default_cover) }
+                }
+            } else cardView.loadImage(R.drawable.default_cover)
+        }
 
         fun click(view: View?) {
             clickCallback.invoke(
@@ -269,6 +546,122 @@ object SearchResultBuilder {
                     textFlag?.apply {
                         isVisible = true
                         text = flagEmoji
+                    }
+                }
+            }
+
+            is CardBadgeSearchResponse -> {
+                val isLive = card.badge.equals("LIVE", ignoreCase = true)
+                if (card.badge.isNotBlank()) {
+                    statusDot?.apply {
+                        isVisible = true
+                        backgroundTintList = ColorStateList.valueOf(
+                            Color.parseColor(if (isLive) "#FFFF4438" else "#FF7C5CFF"),
+                        )
+                    }
+                    badgeView?.apply {
+                        text = card.badge
+                        background = null
+                        isVisible = true
+                    }
+                }
+                if (card.meta.isNotBlank()) {
+                    metaView?.apply {
+                        text = card.meta.replace('\n', ' ').replace("  ", " ").trim()
+                        isVisible = true
+                    }
+                }
+
+                val logoUrl = card.posterUrl.orEmpty().trim()
+                val left = card.teamLeftLogo.trim()
+                val right = card.teamRightLogo.trim()
+                val logoKey = normalizeCardImageUrl(logoUrl)
+                val leftKey = normalizeCardImageUrl(left)
+                val rightKey = normalizeCardImageUrl(right)
+
+                val distinctImages = listOf(logoKey, leftKey, rightKey)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .size
+
+                // Team flags always get their own circles, even when both sides share one image.
+                val mode = when {
+                    distinctImages == 0 -> CardMode.FALLBACK
+                    leftKey.isNotBlank() && rightKey.isNotBlank() -> CardMode.MATCHUP
+                    else -> CardMode.SINGLE
+                }
+
+                val backgroundStyle = when (cardEventType(card)) {
+                    CardEventType.LIVE -> CardBackgroundView.Style.ROYAL_PURPLE
+                    CardEventType.UPCOMING_LEAGUE -> CardBackgroundView.Style.EMERALD
+                    CardEventType.INTERNATIONAL -> CardBackgroundView.Style.BLUE_ORANGE
+                    CardEventType.WOMEN -> CardBackgroundView.Style.NEON_MAGENTA
+                    CardEventType.TEST_MATCH -> CardBackgroundView.Style.MIDNIGHT_INDIGO
+                    CardEventType.T10 -> CardBackgroundView.Style.GOLDEN_ARENA
+                    CardEventType.FEATURED -> CardBackgroundView.Style.RUBY_STADIUM
+                    CardEventType.SPECIAL -> CardBackgroundView.Style.TEAL_PULSE
+                }
+                (thumbBackground as? CardBackgroundView)?.setStyle(backgroundStyle)
+                thumbBackground?.isVisible = true
+
+                val tournament = card.tournamentName.trim()
+                tournamentName?.apply {
+                    text = tournament
+                    isVisible = tournament.isNotBlank()
+                }
+
+                teamRow?.isVisible = true
+
+                when (mode) {
+                    CardMode.SINGLE -> {
+                        teamMatchup?.isVisible = false
+                        teamVs?.isVisible = false
+                        teamLeft?.isVisible = false
+                        teamRight?.isVisible = false
+                        teamLeftName?.isVisible = false
+                        teamRightName?.isVisible = false
+
+                        val singleUrl = when {
+                            logoKey.isNotBlank() -> logoUrl
+                            leftKey.isNotBlank() -> left
+                            else -> right
+                        }
+                        singleTeamContainer?.isVisible = true
+                        singleTeamLogo?.setCardImage(singleUrl, true)
+                        val singleName = card.name.trim()
+                        singleTeamName?.apply {
+                            text = singleName
+                            isVisible = singleName.isNotBlank()
+                        }
+                    }
+
+                    CardMode.MATCHUP -> {
+                        teamMatchup?.isVisible = true
+                        teamVs?.isVisible = true
+                        teamLeft?.setCardImage(left, leftKey.isNotBlank())
+                        teamRight?.setCardImage(right, rightKey.isNotBlank())
+
+                        val leftName = card.teamLeftName.trim()
+                        teamLeftName?.apply {
+                            text = leftName
+                            isVisible = leftName.isNotBlank()
+                        }
+                        val rightName = card.teamRightName.trim()
+                        teamRightName?.apply {
+                            text = rightName
+                            isVisible = rightName.isNotBlank()
+                        }
+                    }
+
+                    CardMode.FALLBACK -> {
+                        teamMatchup?.isVisible = false
+                        teamVs?.isVisible = false
+                        teamLeft?.isVisible = false
+                        teamRight?.isVisible = false
+                        teamLeftName?.isVisible = false
+                        teamRightName?.isVisible = false
+                        singleTeamLogo?.isVisible = false
+                        singleTeamName?.isVisible = false
                     }
                 }
             }

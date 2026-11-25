@@ -30,14 +30,6 @@ class CloudflareKiller : Interceptor {
         }
     }
 
-    init {
-        // Needs to clear cookies between sessions to generate new cookies.
-        safe {
-            // This can throw an exception on unsupported devices :(
-            CookieManager.getInstance().removeAllCookies(null)
-        }
-    }
-
     val savedCookies: MutableMap<String, Map<String, String>> = mutableMapOf()
 
     /**

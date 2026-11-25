@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.providers.customlivestream
 
 import android.util.Log
 import com.lagradost.cloudstream3.CommonActivity
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -17,8 +18,10 @@ import com.lagradost.cloudstream3.newLiveSearchResponse
 import com.lagradost.cloudstream3.newLiveStreamLoadResponse
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -34,9 +37,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 class CustomLiveStreamProvider : MainAPI() {
     companion object {
         private const val TAG = "CustomLiveStream"
+        private val MONTHS = listOf(
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        )
         private const val TOKEN_TTL_MS = 60_000L
         private const val CHANNEL_TTL_MS = 60_000L
         private const val UPCOMING_TTL_MS = 10 * 60_000L
+        private const val COOKIE_REFRESH_MS = 24 * 60 * 60 * 1000L
+        private const val SESSION_REFRESH_MARGIN_MS = 10 * 60_000L
 
         // Short-lived in-memory caches. They remove repeat work between opening the home rows and
         // tapping a card, but are never allowed to serve a renewal: the player sets a
@@ -51,6 +60,19 @@ class CustomLiveStreamProvider : MainAPI() {
         private var lastAutoImportAt = 0L
         /** Forces one cache-bypassing session read on first play without re-importing cookies. */
         private val initialSessionRefresh = AtomicBoolean(true)
+
+        /** Setup starts on first Home load, not when the visibility switch is flipped. */
+        private val setupPending = AtomicBoolean(false)
+
+        fun markSetupPending() {
+            val needsSetup = runCatching {
+                CustomLiveStreamSession.cookieUrl.isBlank() &&
+                    !CustomLiveStreamSession.hasSavedCookies()
+            }.getOrDefault(false)
+            if (needsSetup) setupPending.set(true)
+        }
+
+        internal fun consumeSetupPending(): Boolean = setupPending.getAndSet(false)
 
         private fun consumeInitialSessionRefresh(): Boolean =
             initialSessionRefresh.getAndSet(false)
@@ -67,6 +89,15 @@ class CustomLiveStreamProvider : MainAPI() {
             initialSessionRefresh.set(true)
             CustomLiveStreamApi.clearUpcoming()
             CustomLiveStreamApi.requestFreshResolution()
+        }
+
+        /** Saves the current browser session for the next session read. */
+        fun captureBrowserSession(): Boolean {
+            val activity = CommonActivity.activity ?: return false
+            if (!CustomLiveStreamVisibility.isEnabled(activity)) return false
+            val saved = CustomLiveStreamSession.captureBrowserCookies()
+            if (saved) invalidateCaches()
+            return saved
         }
     }
 
@@ -117,20 +148,26 @@ class CustomLiveStreamProvider : MainAPI() {
     }
 
     /**
-     * Imported account cookies are always used first. Only when they are missing or expired
-     * does the provider re-import the saved cookie URL, and only then fall back to the guest
-     * session. The guest token lives in memory and never touches the shared cookie store, so
-     * it can never overwrite the imported account cookies.
+     * The inbuilt browser session is the primary cookie source: whatever the user logged in
+     * with is extracted on every session read. The saved cookie URL is only a fallback when
+     * the browser has no usable session. The guest token lives in memory only.
      */
     private suspend fun sessionToken(
         retry: Boolean = false,
         force: Boolean = false,
         bypassCache: Boolean = false,
     ): String {
-        // Re-install this provider's private copy of the account cookies on every open. This is
-        // independent of the browser: even if its cookies were cleared, playback still works.
+        // Re-install the private copy, then extract the freshest session from the inbuilt
+        // browser. If the browser is logged in, it wins over the saved URL.
         CustomLiveStreamSession.restoreCookies()
+        CustomLiveStreamSession.captureCookies()
         val now = System.currentTimeMillis()
+        var sessionExpiry = CustomLiveStreamSession.sessionExpiresAt
+        var stale = if (sessionExpiry > 0L) {
+            now >= sessionExpiry - SESSION_REFRESH_MARGIN_MS
+        } else {
+            now - CustomLiveStreamSession.lastRefreshAt > COOKIE_REFRESH_MS
+        }
         if (!retry && !force && !bypassCache &&
             cachedToken.isNotBlank() && now - cachedTokenAt < TOKEN_TTL_MS
         ) {
@@ -145,11 +182,21 @@ class CustomLiveStreamProvider : MainAPI() {
             "session token: present=${token.isNotBlank()} len=${token.length} " +
                 "savedImportUrl=${url.isNotBlank()} hasSavedCookies=" +
                 "${CustomLiveStreamSession.hasSavedCookies()} retry=$retry force=$force " +
-                "bypass=$bypassCache",
+                "bypass=$bypassCache stale=$stale",
         )
-        if (token.isBlank() || retry || force) {
+        // The site may have already refreshed the browser session. Extract once more before
+        // considering the saved URL. A valid browser session always wins and is never replaced.
+        if (stale && token.isNotBlank()) {
+            CustomLiveStreamSession.captureCookies()
+            token = CustomLiveStreamApi.userToken()
+            sessionExpiry = CustomLiveStreamSession.sessionExpiresAt
+            stale = sessionExpiry <= 0L || now >= sessionExpiry - SESSION_REFRESH_MARGIN_MS
+        }
+        val expired = sessionExpiry > 0L && now >= sessionExpiry
+        val needsImport = token.isBlank() || retry || force || expired
+        if (needsImport) {
             val context = CloudStreamApp.context
-            val allowed = retry || force || now - lastAutoImportAt > 60_000L
+            val allowed = retry || force || expired || now - lastAutoImportAt > 60_000L
             if (url.isNotBlank() && context != null && allowed) {
                 lastAutoImportAt = now
                 val imported = runCatching {
@@ -158,6 +205,7 @@ class CustomLiveStreamProvider : MainAPI() {
                     Log.i(TAG, "auto import failed: ${error.javaClass.simpleName}")
                     0
                 }
+                if (imported > 0) CustomLiveStreamSession.lastRefreshAt = System.currentTimeMillis()
                 token = CustomLiveStreamApi.userToken()
                 Log.i(TAG, "auto import: cookies=$imported tokenPresent=${token.isNotBlank()}")
             } else if (token.isBlank()) {
@@ -236,8 +284,10 @@ class CustomLiveStreamProvider : MainAPI() {
         val extra = extraCall.await()
         val merged = LinkedHashMap<String, CustomLiveStreamApi.LiveEvent>()
         for (event in found + other + extra) {
-            val key = event.line2.trim().lowercase()
-            if (key.isBlank() || merged.containsKey(key)) continue
+            val title = event.line2.trim().lowercase()
+            if (title.isBlank()) continue
+            val key = event.upcomingOrigin() + "|" + title
+            if (merged.containsKey(key)) continue
             merged[key] = event
         }
         val events = merged.values.toList()
@@ -253,11 +303,13 @@ class CustomLiveStreamProvider : MainAPI() {
         request: MainPageRequest,
     ): HomePageResponse? {
         if (request.data != "live") return null
+        if (CommonActivity.activity != null && consumeSetupPending()) {
+            withContext(Dispatchers.Main) { providerSetupAction?.invoke() }
+        }
         val all = channels()
         val future = upcoming()
-        // Shows and general TV stay with the first source. Cricket and sports combine both
-        // live sources; their non-sport leftovers stay in their own row. Every row uses
-        // horizontal cards.
+        // Each row stays with its own source: first-source cards keep their category rows,
+        // secondary cards stay together, and public cards stay in their own row. All horizontal.
         val first = all.filterNot {
             "sonyliv.com" in it.url || CustomExtraLiveApi.isExtra(it.url)
         }
@@ -265,32 +317,40 @@ class CustomLiveStreamProvider : MainAPI() {
         val public = all.filter {
             CustomExtraLiveApi.isExtra(it.url) && CustomExtraLiveApi.isCricketEvent(it.url)
         }
-        val live = first + second
         val rows = buildList {
             fun addRow(
                 name: String,
                 events: List<CustomLiveStreamApi.LiveEvent>,
-                horizontal: Boolean = true,
+                badge: String = "",
+                withStartTime: Boolean = false,
             ) {
                 if (events.isNotEmpty()) {
-                    add(HomePageList(name, events.map { it.toSearchResponse() }, horizontal))
+                    val cards = events.map { event ->
+                        if (badge.isBlank()) {
+                            event.toSearchResponse()
+                        } else {
+                            event.toBadgeSearchResponse(badge, withStartTime)
+                        }
+                    }
+                    // This provider only exposes landscape cards; keep every row horizontal.
+                    add(HomePageList(name, cards, true))
                 }
             }
-            addRow("Live Cricket", live.filter { it.row() == "cricket" })
-            addRow(
-                "More Live Events",
-                second.filter {
-                    it.row() != "cricket" && it.row() != "sports" && it.row() != "vijay"
-                },
-            )
-            addRow("Public Live Events", public)
+            addRow("Live Cricket", first.filter { it.row() == "cricket" })
+            addRow("More Live Events", second)
+            addRow("Public Live Events", public, badge = "LIVE")
             addRow("Live Shows", first.filter { it.row() == "shows" })
             addRow("Live TV", first.filter { it.row() == "tv" })
-            addRow("Live Sports", live.filter { it.row() == "sports" })
-            addRow("Live Vijay", live.filter { it.row() == "vijay" })
+            addRow("Live Sports", first.filter { it.row() == "sports" })
+            addRow("Live Vijay", first.filter { it.row() == "vijay" })
             addRow("Upcoming Cricket", future.filter { it.upcomingOrigin() == "1" })
             addRow("Upcoming Events", future.filter { it.upcomingOrigin() == "2" })
-            addRow("Upcoming Public Events", future.filter { it.upcomingOrigin() == "3" })
+            addRow(
+                "Upcoming Public Events",
+                future.filter { it.upcomingOrigin() == "3" },
+                badge = "UPCOMING",
+                withStartTime = true,
+            )
         }
         Log.i(TAG, "main page rows=${rows.size} cards=${rows.sumOf { it.list.size }}")
         return newHomePageResponse(rows, false)
@@ -393,6 +453,51 @@ class CustomLiveStreamProvider : MainAPI() {
         }
         links.forEach(callback)
         return links.isNotEmpty()
+    }
+
+    private fun formatStartTime(raw: String): String {
+        val value = raw.trim()
+        if (value.isBlank()) return ""
+        val parts = value.split(' ').filter { it.isNotBlank() }
+        val date = parts.getOrNull(0)?.split('-')
+        val time = parts.getOrNull(1)?.split(':')
+        val day = date?.getOrNull(2)?.toIntOrNull()?.toString()
+            ?: date?.getOrNull(2)
+        val monthNumber = date?.getOrNull(1)?.toIntOrNull()
+        val month = if (monthNumber != null && monthNumber in 1..12) {
+            MONTHS[monthNumber - 1]
+        } else {
+            date?.getOrNull(1)
+        }
+        val hour = time?.getOrNull(0)
+        val minute = time?.getOrNull(1)
+        if (day != null && month != null && hour != null && minute != null) {
+            val zone = parts.getOrNull(2).orEmpty()
+            val clock = if (zone.isBlank()) "$hour:$minute" else "$hour:$minute $zone"
+            return "$day $month\n$clock".trim()
+        }
+        return value
+    }
+
+    private fun CustomLiveStreamApi.LiveEvent.toBadgeSearchResponse(
+        badge: String,
+        withStartTime: Boolean,
+    ): CardBadgeSearchResponse {
+        val title = line2.ifBlank { line1 }
+        return CardBadgeSearchResponse(
+            name = title,
+            url = url,
+            apiName = this@CustomLiveStreamProvider.name,
+            type = TvType.Live,
+            posterUrl = logo,
+            badge = badge,
+            meta = if (withStartTime) formatStartTime(startTime) else "",
+            teamLeftLogo = teamLeftLogo,
+            teamRightLogo = teamRightLogo,
+            teamLeftName = this.teamLeftName,
+            teamRightName = this.teamRightName,
+            tournamentName = line1,
+        )
     }
 
     private fun CustomLiveStreamApi.LiveEvent.toSearchResponse(): SearchResponse {

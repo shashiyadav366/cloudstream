@@ -64,6 +64,11 @@ class APIRepository(val api: MainAPI) {
             }
         }
 
+        /** Targeted invalidation for a single provider being added or removed. */
+        fun clearCache() {
+            cache.clear()
+        }
+
         private var cacheIndex: Int = 0
         const val CACHE_SIZE = 20
 

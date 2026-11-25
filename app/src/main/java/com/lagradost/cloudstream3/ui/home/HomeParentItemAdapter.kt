@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewbinding.ViewBinding
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.databinding.HomepageParentBinding
@@ -97,6 +98,11 @@ open class ParentItemAdapter(
         val binding = holder.view
         if (binding !is HomepageParentBinding) return
         val info = item.list
+        val targetLandscapeScale = if (info.list.firstOrNull() is CardBadgeSearchResponse) {
+            200f / 180f
+        } else {
+            1f
+        }
         binding.apply {
             val currentAdapter = homeChildRecyclerview.adapter as? HomeChildItemAdapter
             if (currentAdapter == null) {
@@ -108,7 +114,7 @@ open class ParentItemAdapter(
                     nextFocusDown = homeChildRecyclerview.nextFocusDownId,
                 ).apply {
                     isHorizontal = info.isHorizontalImages
-                    landscapeScale = 1f
+                    landscapeScale = targetLandscapeScale
                     portraitScale = 1f
                     hasNext = item.hasNext
                     submitList(item.list.list)
@@ -116,7 +122,7 @@ open class ParentItemAdapter(
             } else {
                 currentAdapter.apply {
                     isHorizontal = info.isHorizontalImages
-                    landscapeScale = 1f
+                    landscapeScale = targetLandscapeScale
                     portraitScale = 1f
                     hasNext = item.hasNext
                     this.clickCallback = this@ParentItemAdapter.clickCallback

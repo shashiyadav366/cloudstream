@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.providers.customlivestream
 
 import android.app.Activity
 import android.text.InputType
+import androidx.appcompat.app.AlertDialog
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
@@ -15,6 +16,31 @@ import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showNginxTextInput
  */
 object CustomLiveStreamSettings {
     fun showCookieUrlDialog(context: Activity) {
+        if (CustomLiveStreamSession.cookieUrl.isBlank()) {
+            showUrlInput(context)
+            return
+        }
+        AlertDialog.Builder(context, R.style.AlertDialogCustom)
+            .setTitle(R.string.custom_live_cookie_url_title)
+            .setItems(
+                arrayOf(
+                    context.getString(R.string.custom_live_cookie_url_change),
+                    context.getString(R.string.custom_live_cookie_url_clear),
+                )
+            ) { _, which ->
+                if (which == 0) showUrlInput(context) else clearUrl(context)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun clearUrl(context: Activity) {
+        CustomLiveStreamSession.clear()
+        CustomLiveStreamProvider.invalidateCaches()
+        showToast(R.string.custom_live_cookie_url_cleared)
+    }
+
+    private fun showUrlInput(context: Activity) {
         context.showNginxTextInputDialog(
             name = context.getString(R.string.custom_live_cookie_url_title),
             value = CustomLiveStreamSession.cookieUrl,

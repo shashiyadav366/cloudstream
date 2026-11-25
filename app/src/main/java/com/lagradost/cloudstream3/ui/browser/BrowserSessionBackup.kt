@@ -56,6 +56,7 @@ object BrowserSessionBackup {
     private const val COOKIE_FILE_CHAR_LIMIT = 1_000_000
     private const val COOKIE_LINE_LIMIT = 2_000
     private const val COOKIE_COUNT_LIMIT = 400
+    private const val RESTORED_COOKIE_MAX_AGE_SECONDS = 365L * 24 * 3600
 
     private val cookieDateFormat = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat =
@@ -110,7 +111,8 @@ object BrowserSessionBackup {
         val storedCount = withContext(Dispatchers.Main) {
             val manager = runCatching { CookieManager.getInstance() }.getOrNull()
                 ?: throw IllegalStateException("CookieManager unavailable")
-            clearStaleCookies(manager, cookies)
+            // Additive upsert: never clear other cookies for the host. A fresh inbuilt-browser
+            // login must survive an import of an older saved file.
             cookies.forEach { cookie -> installCookie(manager, cookie, nowSeconds) }
             runCatching { manager.flush() }
             cookies.count { cookie -> cookieStored(manager, cookie) }
@@ -187,40 +189,6 @@ object BrowserSessionBackup {
         val path = raw.trim().ifBlank { "/" }
         if (path.any { it == ';' || it.isWhitespace() }) return null
         return if (path.startsWith("/")) path else "/$path"
-    }
-
-    /** Removes old guest/account cookies for the same domains before installing a fresh file. */
-    private fun clearStaleCookies(manager: CookieManager, cookies: List<BrowserImportedCookie>) {
-        val hosts = cookies.map { it.host() }.distinct()
-        val paths = (cookies.map { it.path } + "/").distinct()
-        hosts.forEach { host ->
-            val wwwHost = if (host.startsWith("www.")) host else "www.$host"
-            listOf(
-                "https://$host/",
-                "http://$host/",
-                "https://$wwwHost/",
-                "http://$wwwHost/",
-            ).distinct().forEach { url ->
-                val existing = runCatching { manager.getCookie(url) }.getOrNull().orEmpty()
-                val names = existing.split(';')
-                    .mapNotNull { pair ->
-                        pair.trim().takeIf { it.contains('=') }?.substringBefore('=')?.trim()
-                    }
-                    .filter { it.isNotBlank() }
-                    .distinct()
-                names.forEach { name ->
-                    paths.forEach { path ->
-                        runCatching { manager.setCookie(url, "$name=; Path=$path; Max-Age=0") }
-                        runCatching {
-                            manager.setCookie(url, "$name=; Domain=$host; Path=$path; Max-Age=0")
-                        }
-                        runCatching {
-                            manager.setCookie(url, "$name=; Domain=.$host; Path=$path; Max-Age=0")
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private fun BrowserImportedCookie.host(): String = domain.removePrefix(".").trimEnd('.')
@@ -368,9 +336,12 @@ object BrowserSessionBackup {
                 .map { it.trim() }
                 .filter { it.contains('=') && it.length <= COOKIE_LIMIT }
                 .forEach { pair ->
-                    runCatching { manager.setCookie(entry.url, "$pair; Path=/") }
+                    val persistent = "$pair; Path=/; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS"
+                    runCatching { manager.setCookie(entry.url, persistent) }
                     if (host.isNotBlank()) {
-                        runCatching { manager.setCookie(entry.url, "$pair; Path=/; Domain=$host") }
+                        runCatching {
+                            manager.setCookie(entry.url, "$persistent; Domain=$host")
+                        }
                     }
                 }
         }

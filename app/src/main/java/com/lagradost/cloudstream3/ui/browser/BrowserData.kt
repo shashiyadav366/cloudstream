@@ -216,14 +216,14 @@ object BrowserSettings {
     private const val ANTI_ADBLOCK_BYPASS_KEY = "browser_anti_adblock_bypass_sites"
     private const val FILTER_LISTS_KEY = "browser_adblock_filter_lists"
     private const val DESKTOP_UA_KEY = "browser_desktop_user_agent"
-    private const val THIRD_PARTY_COOKIES_KEY = "browser_third_party_cookies"
+    private const val THIRD_PARTY_COOKIES_KEY = "browser_third_party_cookies_v2"
     private const val SPONSOR_BLOCK_KEY = "browser_sponsorblock_enabled"
     // New key makes the disabled default apply to existing installs as well as clean installs.
     private const val AUTO_PLAY_KEY = "browser_auto_play_media_v2"
     private const val SAVE_RECENT_MEDIA_KEY = "browser_save_recent_media_v2"
     private const val OPEN_TABS_KEY = "browser_open_tabs"
     private const val ACTIVE_TAB_KEY = "browser_active_tab"
-    private const val AUTO_REFRESH_SESSION_KEY = "browser_auto_refresh_session_v1"
+    private const val AUTO_REFRESH_SESSION_KEY = "browser_auto_refresh_session_v2"
     private const val COOKIE_IMPORT_URL_KEY = "browser_cookie_import_url"
     private const val IMPORTED_COOKIE_DOMAINS_KEY = "browser_imported_cookie_domains"
 
@@ -241,12 +241,12 @@ object BrowserSettings {
         set(value) = setKey(DESKTOP_UA_KEY, value)
 
     var thirdPartyCookiesEnabled: Boolean
-        get() = getKey(THIRD_PARTY_COOKIES_KEY, false) ?: false
+        get() = getKey(THIRD_PARTY_COOKIES_KEY, true) ?: true
         set(value) = setKey(THIRD_PARTY_COOKIES_KEY, value)
 
-    /** TV/tablet devices silently pull a fresh browser session from the configured backup URL. */
+    /** Opt-in: only an explicit refresh may replace the current inbuilt-browser session. */
     var autoRefreshSession: Boolean
-        get() = getKey(AUTO_REFRESH_SESSION_KEY, true) ?: true
+        get() = getKey(AUTO_REFRESH_SESSION_KEY, false) ?: false
         set(value) = setKey(AUTO_REFRESH_SESSION_KEY, value)
 
     /** User-supplied Netscape cookie file URL. Never hardcoded or bundled with the app. */

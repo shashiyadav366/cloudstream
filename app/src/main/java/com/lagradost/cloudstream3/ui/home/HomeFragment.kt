@@ -53,6 +53,7 @@ import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.AllLanguagesName
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
@@ -927,6 +928,8 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
     }
 
     private val apiChangeClickListener = View.OnClickListener { view ->
+        // A deferred cold start may not have loaded providers yet.
+        (activity as? MainActivity)?.ensurePluginsLoaded()
         view.context.selectHomepage(currentApiName, DataStoreHelper.currentHomeSource) { api ->
             homeViewModel.loadAndCancel(api, forceReload = true, fromUI = true)
         }
@@ -1533,7 +1536,9 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
         }
 
         homeViewModel.reloadStored()
-        homeViewModel.loadAndCancel(DataStoreHelper.currentHomePage, false)
+        if (!MainActivity.deferPluginsOnEmptyHome) {
+            homeViewModel.loadAndCancel(DataStoreHelper.currentHomePage, false)
+        }
         //loadHomePage(false)
 
         // nice profile pic on homepage

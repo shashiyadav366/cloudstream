@@ -162,6 +162,11 @@ class ProviderPreferences(preferences: PreferenceStore) {
         "enable_nsfw_on_providers_key", false
     )
 
+    /** Show the in-app live stream provider. Off by default. */
+    val enableCustomLiveStream = preferences.getBoolean(
+        "enable_custom_live_stream_key", false
+    )
+
     val displayDubSub = preferences.getStringSet(
         "display_sub_key", defaultDub
     )

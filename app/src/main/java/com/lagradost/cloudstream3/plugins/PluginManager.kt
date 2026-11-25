@@ -349,6 +349,12 @@ object PluginManager {
     var loadedOnlinePlugins = false
         private set
 
+    /** Called when startup deliberately skips plugin work so waiting consumers can continue. */
+    fun markPluginsLoaded() {
+        loadedOnlinePlugins = true
+        loadedLocalPlugins = true
+    }
+
     private suspend fun maybeLoadPlugin(context: Context, file: File) {
         val name = file.name
         if (file.extension == "zip" || file.extension == "cs3") {

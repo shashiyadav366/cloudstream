@@ -74,6 +74,9 @@ import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.utils.BackupUtils.refreshBrowserSessionFromBackup
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_PLAYER
 import coil3.compose.AsyncImage
@@ -348,6 +351,36 @@ object BrowserScreen : Screen {
                     showToast(R.string.browser_cookie_import_failed)
                 }
             }
+        }
+
+        fun extractCookies() {
+            if (!CustomLiveStreamVisibility.isEnabled(context)) return
+            val saved = CustomLiveStreamProvider.captureBrowserSession()
+            showToast(
+                if (saved) R.string.browser_cookie_extract_success
+                else R.string.browser_cookie_extract_none
+            )
+        }
+
+        fun copyCookies() {
+            if (!CustomLiveStreamVisibility.isEnabled(context)) return
+            val header = CustomLiveStreamSession.savedCookieHeader()
+            if (header.isBlank()) {
+                showToast(R.string.browser_cookie_copy_none)
+                return
+            }
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (clipboard == null) {
+                showToast(R.string.browser_cookie_copy_failed)
+                return
+            }
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText(
+                    context.getString(R.string.browser_cookie_copy_label),
+                    header,
+                )
+            )
+            showToast(R.string.browser_cookie_copy_success)
         }
 
         manager.onAppLink = onAppLink@ { url ->
@@ -939,6 +972,8 @@ object BrowserScreen : Screen {
             manager.resume()
             onDispose {
                 manager.pause()
+                // Snapshot the still-valid session so a cold start can restore it into WebView.
+                BrowserSessionBackup.capture(context)
                 if (!BrowserFullscreenChrome.isActive) BrowserFullscreenChrome.bind(null)
             }
         }
@@ -1480,6 +1515,7 @@ object BrowserScreen : Screen {
                     saveRecent = saveRecent,
                     autoRefreshSession = autoRefreshSession,
                     showAutoRefresh = isTv || isTablet,
+                    customLiveStreamEnabled = CustomLiveStreamVisibility.isEnabled(context),
                     cookieImportUrl = cookieImportUrl,
                     cookieImportBusy = cookieImportBusy,
                     onCookieImportUrlChange = {
@@ -1494,6 +1530,8 @@ object BrowserScreen : Screen {
                         cookieImportUrl = ""
                         showToast(R.string.browser_cookie_import_cleared)
                     },
+                    onExtractCookies = ::extractCookies,
+                    onCopyCookies = ::copyCookies,
                     siteAllowed = currentUrl.isNotBlank() && BrowserSettings.isSiteAllowed(currentUrl),
                     antiAdblockBypassed = currentUrl.isNotBlank() &&
                         BrowserSettings.isAntiAdblockBypassed(currentUrl),
@@ -2601,11 +2639,14 @@ private fun SettingsSheetContent(
     saveRecent: Boolean,
     autoRefreshSession: Boolean,
     showAutoRefresh: Boolean,
+    customLiveStreamEnabled: Boolean,
     cookieImportUrl: String,
     cookieImportBusy: Boolean,
     onCookieImportUrlChange: (String) -> Unit,
     onImportCookies: () -> Unit,
     onClearCookieImportUrl: () -> Unit,
+    onExtractCookies: () -> Unit,
+    onCopyCookies: () -> Unit,
     siteAllowed: Boolean,
     antiAdblockBypassed: Boolean,
     onToggleAdBlock: () -> Unit,
@@ -2706,6 +2747,26 @@ private fun SettingsSheetContent(
             modifier = Modifier.fillMaxWidth(),
             onClick = onImportCookies,
         )
+        if (customLiveStreamEnabled) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = stringResource(R.string.browser_cookie_extract_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+            WhiteButton(
+                text = stringResource(R.string.browser_cookie_extract),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onExtractCookies,
+            )
+            Spacer(Modifier.height(8.dp))
+            WhiteButton(
+                text = stringResource(R.string.browser_cookie_copy),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onCopyCookies,
+            )
+        }
         if (showAutoRefresh) {
             BrowserSwitchRow(
                 label = stringResource(R.string.browser_auto_refresh_session),

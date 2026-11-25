@@ -1200,6 +1200,13 @@ class HomeViewModel : ViewModel() {
     }
 
     private fun reloadHome(unused: Boolean = false) {
+        if (MainActivity.deferPluginsOnEmptyHome &&
+            DataStoreHelper.currentHomePage.let {
+                it == null || it == APIRepository.noneApi.name
+            }
+        ) {
+            return
+        }
         // A reload means "give me the current provider data", not the saved page.
         loadAndCancel(DataStoreHelper.currentHomePage, true, skipCache = true)
         loadCricketLive(force = true)
@@ -1245,7 +1252,10 @@ class HomeViewModel : ViewModel() {
             PreferenceManager.getDefaultSharedPreferences(it)
                 .registerOnSharedPreferenceChangeListener(watchHistoryPreferenceListener)
         }
-        loadCricketLive()
+        // Cold start with no selected provider must not fetch schedules.
+        if (!MainActivity.deferPluginsOnEmptyHome) {
+            loadCricketLive()
+        }
     }
 
     override fun onCleared() {

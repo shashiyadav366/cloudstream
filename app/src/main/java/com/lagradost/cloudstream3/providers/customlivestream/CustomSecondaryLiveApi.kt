@@ -244,7 +244,12 @@ object CustomSecondaryLiveApi {
         if (title.isBlank() || NON_LIVE.containsMatchIn(title)) return false
         if (!e.live || e.isShow) return false
         val ctype = e.ctype.uppercase()
-        if (ctype in setOf("SHOW", "SERIES", "TVSHOW", "EPISODE", "CLIP", "VOD", "HIGHLIGHT")) return false
+        if (ctype in setOf(
+                "SHOW", "SERIES", "TVSHOW", "TVSERIES", "EPISODE", "CLIP",
+                "SPORTS_CLIP", "SPORTS_CLIPS", "VIDEO", "VIDEO_CLIP", "VOD",
+                "HIGHLIGHT", "HIGHLIGHTS", "NEWS", "NEWS_CLIP",
+            )
+        ) return false
         val lower = title.lowercase()
         val hasVs = lower.contains(" vs ") || lower.contains(" v ") || lower.contains(" vs. ")
         if (ctype in setOf("LIVE_SPORT", "LIVE", "EVENT", "MATCH") || hasVs) return true
@@ -269,9 +274,7 @@ object CustomSecondaryLiveApi {
                 ?.optJSONObject("resultObj")
             collectContainers(data?.optJSONArray("containers"), found)
         }
-        val live = found.values.filter(::isRealLive).ifEmpty {
-            found.values.filter { it.live && !NON_LIVE.containsMatchIn(it.title) }
-        }.take(20)
+        val live = found.values.filter(::isRealLive).take(20)
         Log.i(TAG, "secondary discovery items=${found.size} live=${live.size}")
         return live.map { event ->
             CustomLiveStreamApi.LiveEvent(

@@ -121,7 +121,7 @@
     <string name="browser_session_refreshed">Browser session refreshed</string>
     <string name="browser_session_refresh_failed" formatted="true">Could not refresh browser session: %s</string>
     <string name="browser_auto_refresh_session">Auto refresh browser session</string>
-    <string name="browser_auto_refresh_session_note">On TV and tablet, silently use the newest backup URL to keep Recently played ready.</string>
+    <string name="browser_auto_refresh_session_note">Optional on TV and tablet: use the newest backup URL only when you ask for a refresh.</string>
     <string name="browser_cookie_import_note">Paste a Netscape cookie file URL, then load it into this device\'s browser WebView.</string>
     <string name="browser_cookie_import_saved">Saved on this device. It is reused automatically until you clear it or add a new URL.</string>
     <string name="browser_cookie_import_not_saved">Not saved yet. Load a URL once to reuse it on future visits.</string>
@@ -136,7 +136,19 @@
     <string name="browser_cookie_import_invalid_url">Enter a valid http(s) URL</string>
     <string name="browser_cookie_import_none">No usable cookies found</string>
     <string name="browser_cookie_import_failed">Could not load cookies</string>
+    <string name="browser_cookie_extract_note">After signing in, save or copy the current browser session here. It is refreshed automatically while the browser stays logged in.</string>
+    <string name="browser_cookie_extract">Extract cookies</string>
+    <string name="browser_cookie_extract_success">Session cookies saved on this device</string>
+    <string name="browser_cookie_extract_none">No session cookies found</string>
+    <string name="browser_cookie_copy">Copy cookies</string>
+    <string name="browser_cookie_copy_label">Session cookies</string>
+    <string name="browser_cookie_copy_success">Cookies copied</string>
+    <string name="browser_cookie_copy_none">No cookies to copy</string>
+    <string name="browser_cookie_copy_failed">Clipboard unavailable</string>
     <string name="custom_live_cookie_url_title">Netscape cookie URL (this provider only)</string>
+    <string name="custom_live_cookie_url_change">Change URL</string>
+    <string name="custom_live_cookie_url_clear">Remove saved URL</string>
+    <string name="custom_live_cookie_url_cleared">Saved URL removed</string>
     <string name="custom_live_cookie_url_empty">Enter a cookie URL</string>
     <string name="custom_live_cookie_url_invalid">Enter a valid http(s) URL</string>
     <string name="custom_live_cookie_url_saved">Cookies saved for Custom Live Stream. They will be reapplied automatically.</string>
@@ -650,6 +662,8 @@
     <string name="category_customization">Customization</string>
     <string name="customization_home_title">Home screen</string>
     <string name="customization_home_description">Choose what appears on the home screen and how it is loaded</string>
+    <string name="enable_custom_live_stream">Custom live stream</string>
+    <string name="enable_custom_live_stream_summary">Show the in-app live stream provider. Off by default; nothing loads while hidden.</string>
     <string name="customization_playlists_title">Playlists</string>
     <string name="customization_playlists_description">Manage your M3U playlist sources</string>
     <string name="m3u_playlists_title">Playlists</string>

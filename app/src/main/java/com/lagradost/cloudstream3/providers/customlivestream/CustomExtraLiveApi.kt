@@ -56,6 +56,11 @@ object CustomExtraLiveApi {
         val streams: List<Stream>,
         val status: String,
         val category: String,
+        val startTime: String,
+        val teamLeftLogo: String,
+        val teamRightLogo: String,
+        val teamLeftName: String,
+        val teamRightName: String,
     )
 
     private val eventsById = ConcurrentHashMap<String, Event>()
@@ -166,6 +171,11 @@ object CustomExtraLiveApi {
                     streams = parseStreams(item.optJSONArray("streams")),
                     status = item.optString("status", ""),
                     category = category,
+                    startTime = meta.optString("startTimeIST", ""),
+                    teamLeftLogo = httpUrl(meta.optString("teamAFlag", "")),
+                    teamRightLogo = httpUrl(meta.optString("teamBFlag", "")),
+                    teamLeftName = meta.optString("teamA", "").trim(),
+                    teamRightName = meta.optString("teamB", "").trim(),
                 )
             }
             cachedFeed = found
@@ -190,6 +200,11 @@ object CustomExtraLiveApi {
                 line2 = event.title,
                 url = "$PREFIX${event.id}",
                 logo = event.poster,
+                startTime = event.startTime,
+                teamLeftLogo = event.teamLeftLogo,
+                teamRightLogo = event.teamRightLogo,
+                teamLeftName = event.teamLeftName,
+                teamRightName = event.teamRightName,
             )
         }
     }
@@ -206,6 +221,11 @@ object CustomExtraLiveApi {
                 line2 = event.title,
                 url = CustomLiveStreamApi.upcomingUrl("3", event.id),
                 logo = event.poster,
+                startTime = event.startTime,
+                teamLeftLogo = event.teamLeftLogo,
+                teamRightLogo = event.teamRightLogo,
+                teamLeftName = event.teamLeftName,
+                teamRightName = event.teamRightName,
             )
         }
     }

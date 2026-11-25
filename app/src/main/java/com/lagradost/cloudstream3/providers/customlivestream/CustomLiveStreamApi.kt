@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.providers.customlivestream
 
 import android.util.Base64
 import android.util.Log
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -53,6 +54,8 @@ object CustomLiveStreamApi {
     private val freshResolutionRequested = AtomicBoolean(false)
 
     fun requestFreshResolution() {
+        val activity = CommonActivity.activity ?: return
+        if (!CustomLiveStreamVisibility.isEnabled(activity)) return
         freshResolutionRequested.set(true)
         CustomSecondaryLiveApi.invalidateCaches()
     }
@@ -169,7 +172,7 @@ object CustomLiveStreamApi {
     private const val MIN_EVENTS = 4
     private const val MAX_MORE_PAGES = 20
 
-    private val CATEGORY_SEARCH_QUERIES = listOf("live show", "live tv")
+    private val CATEGORY_SEARCH_QUERIES = listOf("live show", "live tv", "football")
     private val SEARCH_QUERIES = listOf(
         "Live",
         "live show",
@@ -237,6 +240,11 @@ object CustomLiveStreamApi {
         val line2: String,
         val url: String,
         val logo: String,
+        val startTime: String = "",
+        val teamLeftLogo: String = "",
+        val teamRightLogo: String = "",
+        val teamLeftName: String = "",
+        val teamRightName: String = "",
     )
 
     private data class MoreRequest(
@@ -446,8 +454,11 @@ object CustomLiveStreamApi {
         merge(editorial)
         Log.i(TAG, "discovery editorial=${editorial.size} merged=${merged.size}")
 
-        // The editorial feed currently contains only sports. Search is still needed to
-        // populate shows and TV channels, so run those lookups together with discovery.
+        // Sports cards can be live while the general feed is empty, and the general queries
+        // do not surface every fixture. Run this lookup alongside search instead of gating it.
+        val sportsCall = async {
+            runCatching { fetchSportsLive(token) }.getOrDefault(emptyList())
+        }
         val categoryCalls = CATEGORY_SEARCH_QUERIES.map { query ->
             query to async {
                 runCatching { fetchLiveFromSearch(query, token) }.getOrDefault(emptyList())
@@ -458,12 +469,9 @@ object CustomLiveStreamApi {
             merge(found)
             Log.i(TAG, "discovery category[$query]=${found.size} merged=${merged.size}")
         }
-
-        if (merged.size < MIN_EVENTS) {
-            val sports = fetchSportsLive(token)
-            merge(sports)
-            Log.i(TAG, "discovery sports=${sports.size} merged=${merged.size}")
-        }
+        val sports = sportsCall.await()
+        merge(sports)
+        Log.i(TAG, "discovery sports=${sports.size} merged=${merged.size}")
         if (merged.size < MIN_EVENTS) {
             for (query in SEARCH_QUERIES) {
                 val found = fetchLiveFromSearch(query, token)

@@ -25,6 +25,7 @@ import com.lagradost.cloudstream3.mvvm.safeAsync
 import com.lagradost.cloudstream3.network.PhoneIdentitySettings
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
+import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.home.LIVE_CRICKET_EVENTS_PREF_KEY
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
@@ -115,6 +116,9 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
         // Publish the persisted device identity before any client, WebView or extension can
         // read it. The shared networking interceptors read this snapshot on every request.
         PhoneIdentitySettings.apply(this)
+        // Put the last inbuilt-browser session back before any WebView is created. Cookies
+        // captured on exit are otherwise lost when Android kills the app between visits.
+        runCatching { BrowserSessionBackup.restore(this) }
         // If we want to initialize Coil as early as possible, maybe when
         // loading an image or GIF in a splash screen activity.
         // buildImageLoader(applicationContext)

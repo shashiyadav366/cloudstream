@@ -66,6 +66,7 @@ import com.jaredrummler.android.colorpicker.ColorPickerDialogListener
 import com.lagradost.cloudstream3.APIHolder.allProviders
 import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.APIHolder.initAll
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
@@ -157,6 +158,7 @@ import com.lagradost.cloudstream3.utils.DataStore.setKey
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.DataStoreHelper.accounts
 import com.lagradost.cloudstream3.utils.DataStoreHelper.migrateResumeWatching
+import java.util.concurrent.atomic.AtomicBoolean
 import com.lagradost.cloudstream3.utils.Event
 import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
 import com.lagradost.cloudstream3.utils.LinkBlocker
@@ -243,6 +245,12 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         const val TAG = "MAINACT"
         const val ANIMATED_OUTLINE: Boolean = false
         var lastError: String? = null
+
+        /** True only when cold start skipped plugin work because Home has no provider. */
+        var deferPluginsOnEmptyHome = false
+
+        private val deferredPluginsPending = AtomicBoolean(false)
+        private val pluginsLoadedAfterDefer = AtomicBoolean(false)
 
         /** Update lastError variable based on error file, to check if app crashed.
          * Can be called multiple times without changing the lastError variable changing.
@@ -952,6 +960,68 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         }
     }
 
+    /**
+     * Cold start with no provider selected does not need extension/plugin work.
+     * This applies to every device. Setup must already be complete and the app must
+     * not be in safe/crash recovery.
+     */
+    private fun shouldDeferPluginsOnEmptyHome(): Boolean =
+        !pluginsLoadedAfterDefer.get() &&
+            getKey<Boolean>(HAS_DONE_SETUP_KEY, false) == true &&
+            lastError == null &&
+            !PluginManager.checkSafeModeFile() &&
+            DataStoreHelper.currentHomePage.let {
+                it == null || it == APIRepository.noneApi.name
+            }
+
+    private fun loadStartupPlugins() {
+        ioSafe {
+            val preferences = PreferenceManager.getDefaultSharedPreferences(this@MainActivity)
+            try {
+                // 1. Live-event providers first.
+                PluginManager.loadLiveEventPlugins(this@MainActivity)
+
+                // 2. The selected home provider.
+                DataStoreHelper.currentHomePage?.let { homeApi ->
+                    mainPluginsLoadedEvent.invoke(loadSinglePlugin(this@MainActivity, homeApi))
+                } ?: run {
+                    mainPluginsLoadedEvent.invoke(false)
+                }
+
+                // 3. Remaining online plugins.
+                if (preferences.getBoolean(
+                        getString(R.string.auto_update_plugins_key),
+                        true
+                    )
+                ) {
+                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
+                    afterPluginsLoadedEvent.invoke(false)
+                    PluginHardRefresh.runIfNeeded(this@MainActivity)
+                } else {
+                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
+                }
+
+                // 4. Local plugins last.
+                PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(
+                    this@MainActivity,
+                    false
+                )
+            } finally {
+                // Download queue and Home must never wait on a skipped/late load.
+                PluginManager.markPluginsLoaded()
+                pluginsLoadedAfterDefer.set(true)
+            }
+        }
+    }
+
+    /** One-shot loader for the work skipped during an empty-Home cold start. */
+    fun ensurePluginsLoaded() {
+        if (!deferredPluginsPending.getAndSet(false)) return
+        deferPluginsOnEmptyHome = false
+        pluginsLoadedAfterDefer.set(true)
+        loadStartupPlugins()
+    }
+
     lateinit var viewModel: ResultViewModel2
     private var libraryViewModel: LibraryViewModel? = null
 
@@ -1319,6 +1389,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         updateTv()
+        deferPluginsOnEmptyHome = shouldDeferPluginsOnEmptyHome()
 
         // Backups are manual only. A version change still recompiles plugin oat files,
         // but it must never upload a backup on its own.
@@ -1437,7 +1508,10 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         }
 
         // Automatically enable jsdelivr if cant connect to raw.githubusercontent.com
-        if (this.getKey<Boolean>(getString(R.string.jsdelivr_proxy_key)) == null && isNetworkAvailable()) {
+        if (!deferPluginsOnEmptyHome &&
+            this.getKey<Boolean>(getString(R.string.jsdelivr_proxy_key)) == null &&
+            isNetworkAvailable()
+        ) {
             main {
                 if (checkGithubConnectivity()) {
                     this.setKey(getString(R.string.jsdelivr_proxy_key), false)
@@ -1474,42 +1548,16 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
             safe {
                 showToast(R.string.safe_mode_file, Toast.LENGTH_LONG)
             }
+        } else if (deferPluginsOnEmptyHome) {
+            // Home has no provider selected. Skip all plugin work here; it is loaded
+            // once on first navigation or provider choice.
+            deferredPluginsPending.set(true)
+            PluginManager.markPluginsLoaded()
         } else if (lastError == null) {
-            ioSafe {
-                // 1. Live-event providers first: PlayFy, then Cricify.
-                PluginManager.loadLiveEventPlugins(this@MainActivity)
-
-                // 2. The selected home provider.
-                DataStoreHelper.currentHomePage?.let { homeApi ->
-                    mainPluginsLoadedEvent.invoke(loadSinglePlugin(this@MainActivity, homeApi))
-                } ?: run {
-                    mainPluginsLoadedEvent.invoke(false)
-                }
-
-                // 3. The remaining online plugins.
-                if (settingsManager.getBoolean(
-                        getString(R.string.auto_update_plugins_key),
-                        true
-                    )
-                ) {
-                    // Load plugins first, then use the automatic-update setting to replace only
-                    // outdated plugins. Current plugins and their files are left untouched.
-                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
-                    afterPluginsLoadedEvent.invoke(false)
-                    PluginHardRefresh.runIfNeeded(this@MainActivity)
-                } else {
-                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
-                }
-
-                // 4. Local plugins last.
-                PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(
-                    this@MainActivity,
-                    false
-                )
+            loadStartupPlugins()
 
 // Add your channel creation here
 
-            }
         } else {
             val builder: AlertDialog.Builder = AlertDialog.Builder(this)
             builder.setTitle(R.string.safe_mode_title)
@@ -1706,13 +1754,9 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         SearchResultBuilder.updateCache(this)
 
         ioSafe {
-            // Built-in, app-only custom live-stream provider. Registered before initAll so it
-            // becomes part of the normal provider list without any external plugin file.
-            allProviders.withLock {
-                if (allProviders.none { it.name == com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi.SOURCE }) {
-                    allProviders.add(com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider())
-                }
-            }
+            // The in-app provider is only added when its customization switch is on.
+            // With the switch off it is never constructed or initialized.
+            CustomLiveStreamVisibility.syncOnStartup(this@MainActivity)
             initAll()
             // No duplicates (which can happen by registerMainAPI)
             apis = allProviders.distinctBy { it }
@@ -1727,6 +1771,18 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         val navController = navHostFragment.navController
 
         navController.addOnDestinationChangedListener { _: NavController, navDestination: NavDestination, bundle: Bundle? ->
+            // If cold start skipped plugin work, load it before a screen that needs providers.
+            if (navDestination.matchDestination(R.id.navigation_search) ||
+                navDestination.matchDestination(R.id.navigation_browser) ||
+                navDestination.matchDestination(R.id.navigation_settings_plugins) ||
+                navDestination.matchDestination(R.id.navigation_settings_extensions) ||
+                navDestination.matchDestination(R.id.navigation_settings_updates) ||
+                navDestination.matchDestination(R.id.navigation_downloads) ||
+                navDestination.matchDestination(R.id.navigation_download_queue)
+            ) {
+                ensurePluginsLoaded()
+            }
+
             // Intercept search and add a query
             updateNavBar(navDestination)
             if (navDestination.matchDestination(R.id.navigation_search) && !nextSearchQuery.isNullOrBlank()) {
