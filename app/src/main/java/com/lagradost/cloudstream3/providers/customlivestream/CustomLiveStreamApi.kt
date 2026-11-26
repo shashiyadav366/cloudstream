@@ -49,7 +49,7 @@ object CustomLiveStreamApi {
     /**
      * Set by the player immediately before a cache-bypassing re-resolution. The provider consumes
      * it on the next link load so renewal cannot be handed a link that was cached for the first
-     * play. The secondary source's short-lived token cache is dropped at the same time.
+     * play. The public feed has no token cache to drop.
      */
     private val freshResolutionRequested = AtomicBoolean(false)
 
@@ -57,7 +57,6 @@ object CustomLiveStreamApi {
         val activity = CommonActivity.activity ?: return
         if (!CustomLiveStreamVisibility.isEnabled(activity)) return
         freshResolutionRequested.set(true)
-        CustomSecondaryLiveApi.invalidateCaches()
     }
 
     internal fun consumeFreshResolution(): Boolean = freshResolutionRequested.getAndSet(false)
@@ -967,7 +966,6 @@ object CustomLiveStreamApi {
 
     /** Cold plays have no reusable signed link and need the forced fresh path. */
     fun hasCached(url: String, token: String): Boolean {
-        if ("sonyliv.com" in url) return false
         val slug = extractSlugPath(url) ?: return false
         val sessionClass = if (isGuestToken(token)) "guest" else "account"
         val languageProfile = LANGUAGES.take(3).joinToString(",") { it.first }
@@ -982,14 +980,6 @@ object CustomLiveStreamApi {
         token: String,
         forceRefresh: Boolean = false,
     ): List<ExtractorLink> = coroutineScope {
-        if ("sonyliv.com" in url) {
-            val id = CustomSecondaryLiveApi.contentIdFrom(url)
-            if (id == null) {
-                Log.i(TAG, "secondary resolve failed: no content id in ${url.take(120)}")
-                return@coroutineScope emptyList()
-            }
-            return@coroutineScope CustomSecondaryLiveApi.resolveStreams(id)
-        }
         val slug = extractSlugPath(url) ?: run {
             Log.i(TAG, "resolve failed: no slug from ${url.take(160)}")
             return@coroutineScope emptyList()

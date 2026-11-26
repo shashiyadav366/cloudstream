@@ -499,6 +499,9 @@ object OfflinePlaybackHelper {
                     headers["Referer"] = referer
                 }
             }
+        // MovieLinkBD's HLS worker checks Origin too. Keep it tied to the same MovieLinkBD page
+        // used for the Referer so an unrelated tab can never become the request identity.
+        MediaSniffer.movieLinkBdOrigin(media.url, media.pageUrl)?.let { headers.putIfAbsent("Origin", it) }
         // CloudFront requests for the provider are tied to the site origin. The signed cookies come from
         // the WebView session already stored in media.headers; these defaults complete the request.
         if (MediaSniffer.isSignedCdnUrl(media.url)) {

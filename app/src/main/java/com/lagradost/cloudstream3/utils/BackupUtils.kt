@@ -29,6 +29,9 @@ import com.lagradost.cloudstream3.syncproviders.providers.KitsuApi.Companion.KIT
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMedia
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
+import com.lagradost.cloudstream3.ui.browser.BrowserSessionCookie
+import com.lagradost.cloudstream3.ui.browser.BrowserSessionCookies
+import com.lagradost.cloudstream3.ui.browser.BrowserVisit
 import com.lagradost.cloudstream3.ui.home.HomeCategorySettings
 import com.lagradost.cloudstream3.ui.home.ChildProviderSettings
 import com.lagradost.cloudstream3.ui.home.CustomHomeSources
@@ -218,6 +221,112 @@ object BackupUtils {
     private fun String.isHeaderCacheKey(): Boolean =
         startsWith("$DOWNLOAD_HEADER_CACHE/") || startsWith("$DOWNLOAD_HEADER_CACHE_BACKUP/")
 
+    private const val BACKUP_LIST_LIMIT = 10
+    private const val BACKUP_SESSION_ENTRY_LIMIT = 12
+    private val backupTokenCookieNames = setOf("userUP", "sessionUserUP")
+    private val backupSessionHosts = setOf("hotstar.com", "www.hotstar.com")
+
+    private fun String.mentionsHotstar(): Boolean = contains("hotstar", ignoreCase = true)
+
+    private fun backupHostOf(url: String): String? =
+        runCatching { Uri.parse(url).host?.lowercase(Locale.ROOT)?.trimEnd('.') }.getOrNull()
+
+    private fun isBackupSessionHost(host: String?): Boolean =
+        host?.let { it in backupSessionHosts } == true
+
+    private fun keepBackupTokenPairs(header: String): String = header.split(';')
+        .map { it.trim() }
+        .filter { pair ->
+            pair.contains('=') && backupTokenCookieNames.any {
+                it.equals(pair.substringBefore("=").trim(), ignoreCase = true)
+            }
+        }
+        .joinToString("; ")
+
+    private inline fun <reified T : Any> capBackupList(
+        raw: String?,
+        crossinline timestamp: (T) -> Long = { 0L },
+    ): String? {
+        if (raw == null) return null
+        val items = runCatching { parseJson<List<T>>(raw) }.getOrElse { emptyList() }
+        return items
+            .filterNot { it.toJson().mentionsHotstar() }
+            .sortedByDescending(timestamp)
+            .take(BACKUP_LIST_LIMIT)
+            .toJson()
+    }
+
+    private fun capBackupPrefix(
+        data: Map<String, Any?>,
+        prefix: String,
+    ): Map<String, Any?> {
+        val keys = data.keys.filter { it.startsWith(prefix) }.toList()
+        if (keys.isEmpty()) return data
+        val kept = keys.mapNotNull { key ->
+            (data[key] as? String)?.takeIf { !it.mentionsHotstar() }?.let { key to it }
+        }.sortedBy { it.first }.take(BACKUP_LIST_LIMIT)
+        return data.toMutableMap().apply {
+            keys.forEach { remove(it) }
+            kept.forEach { (key, value) -> put(key, value) }
+        }
+    }
+
+    private fun cleanBackupSessionCookies(raw: String?): String {
+        val stored = runCatching { parseJson<BrowserSessionCookies>(raw.orEmpty()) }
+            .getOrElse { BrowserSessionCookies() }
+        val entries = stored.entries.mapNotNull { entry ->
+            val host = backupHostOf(entry.url)
+            if (host != null && host.mentionsHotstar() && !isBackupSessionHost(host)) {
+                return@mapNotNull null
+            }
+            val header = if (isBackupSessionHost(host)) {
+                keepBackupTokenPairs(entry.cookie)
+            } else {
+                entry.cookie
+            }
+            header.takeIf { it.isNotBlank() }?.let { entry.copy(cookie = it) }
+        }.sortedByDescending { isBackupSessionHost(backupHostOf(it.url)) }
+            .take(BACKUP_SESSION_ENTRY_LIMIT)
+        return BrowserSessionCookies(entries).toJson()
+    }
+
+    /** Keeps a small, regenerable browser snapshot while preserving the account session. */
+    private fun cleanBackupData(data: Map<String, Any?>): Map<String, Any?> {
+        val cleaned = data.toMutableMap()
+        cleaned.remove("ES_HOTSTAR_FEED")
+
+        capBackupList<BrowserRecentMedia>(cleaned[BrowserRecentMediaStore.BACKUP_KEY] as? String) {
+            it.playedAt
+        }?.let { cleaned[BrowserRecentMediaStore.BACKUP_KEY] = it }
+        capBackupList<BrowserVisit>(cleaned["browser_history"] as? String) {
+            it.visitedAt
+        }?.let { cleaned["browser_history"] = it }
+        capBackupList<String>(cleaned["browser_open_tabs"] as? String)?.let {
+            cleaned["browser_open_tabs"] = it
+        }
+
+        cleaned[BrowserSessionBackup.BACKUP_KEY] =
+            cleanBackupSessionCookies(cleaned[BrowserSessionBackup.BACKUP_KEY] as? String)
+        (cleaned["customlivestream_cookie_header"] as? String)?.let { header ->
+            cleaned["customlivestream_cookie_header"] = keepBackupTokenPairs(header)
+        }
+
+        val domains = when (val raw = cleaned["browser_imported_cookie_domains"]) {
+            is Set<*> -> raw.filterIsInstance<String>()
+            is List<*> -> raw.filterIsInstance<String>()
+            else -> emptyList()
+        }.distinct().filter { it.equals("hotstar.com", ignoreCase = true) || !it.mentionsHotstar() }
+        val orderedDomains = domains.filter { it.equals("hotstar.com", ignoreCase = true) } +
+            domains.filterNot { it.equals("hotstar.com", ignoreCase = true) }
+        cleaned["browser_imported_cookie_domains"] = orderedDomains.take(BACKUP_LIST_LIMIT).toSet()
+
+        var result: Map<String, Any?> = cleaned
+        listOf("browser_standalone_media_", "remembered_stream_source/").forEach { prefix ->
+            result = capBackupPrefix(result, prefix)
+        }
+        return result
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun getBackup(context: Context): BackupFile {
         // Snapshot the live browser session before reading preferences so Recently played entries
@@ -244,7 +353,7 @@ object BackupUtils {
             header?.apiName == STANDALONE_MEDIA_API_NAME
         }
 
-        val allData = dataPrefs.filter { (key, _) ->
+        val allData = cleanBackupData(dataPrefs.filter { (key, _) ->
             val suffix = key.substringAfterLast('/')
             when {
                 key.isHeaderCacheKey() ->
@@ -255,7 +364,7 @@ object BackupUtils {
                     suffix !in standaloneSuffixes
                 else -> key.isTransferable() || key in mustBackupKeys
             }
-        }
+        })
         val allSettings = context.getDefaultSharedPrefs().all.filter {
             // Category rules travel with the regular settings section and are
             // explicitly whitelisted so they cannot be dropped by future filters.

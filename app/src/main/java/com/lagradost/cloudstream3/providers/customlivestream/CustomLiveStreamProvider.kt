@@ -40,7 +40,6 @@ class CustomLiveStreamProvider : MainAPI() {
         private const val TAG = "CustomLiveStream"
         private const val TOKEN_TTL_MS = 60_000L
         private const val CHANNEL_TTL_MS = 60_000L
-        private const val UPCOMING_TTL_MS = 10 * 60_000L
         private const val COOKIE_REFRESH_MS = 24 * 60 * 60 * 1000L
         private const val SESSION_REFRESH_MARGIN_MS = 10 * 60_000L
 
@@ -52,8 +51,6 @@ class CustomLiveStreamProvider : MainAPI() {
         private var cachedTokenAt = 0L
         private var cachedChannels: List<CustomLiveStreamApi.LiveEvent> = emptyList()
         private var cachedChannelsAt = 0L
-        private var cachedUpcoming: List<CustomLiveStreamApi.LiveEvent> = emptyList()
-        private var cachedUpcomingAt = 0L
         private var lastAutoImportAt = 0L
         /** Forces one cache-bypassing session read on first play without re-importing cookies. */
         private val initialSessionRefresh = AtomicBoolean(true)
@@ -88,8 +85,6 @@ class CustomLiveStreamProvider : MainAPI() {
             cachedTokenAt = 0L
             cachedChannels = emptyList()
             cachedChannelsAt = 0L
-            cachedUpcoming = emptyList()
-            cachedUpcomingAt = 0L
             initialSessionRefresh.set(true)
             CustomLiveStreamApi.clearUpcoming()
             CustomLiveStreamApi.requestFreshResolution()
@@ -127,27 +122,16 @@ class CustomLiveStreamProvider : MainAPI() {
         "bigg boss", "biggboss", "reality", "serial", "episode", "live show",
     )
 
-    private fun CustomLiveStreamApi.LiveEvent.upcomingOrigin(): String =
-        url.substringAfter(CustomLiveStreamApi.UPCOMING_PREFIX, "").substringBefore("/")
-
     /** Splits live events into rows using their public URL instead of title guesses. */
     private fun CustomLiveStreamApi.LiveEvent.row(): String {
         val url = this.url.lowercase()
         val title = "$line1 $line2".lowercase()
-        val otherLiveSource = "sonyliv.com" in url
         val channelPath = "/tv/" in url
         val vijay = "vijay" in url || "vijay" in title
         // TV channel cards stay in the TV row even when the channel name mentions a sport.
-        val cricket = if (otherLiveSource) {
-            "cricket" in url
-        } else {
-            !channelPath && ("/cricket/" in url || CustomLiveStreamApi.hasCricketContext(title))
-        }
-        val sports = if (otherLiveSource) {
-            "live-sport" in url || "/sports/" in url
-        } else {
-            "/sports/" in url
-        }
+        val cricket = !channelPath &&
+            ("/cricket/" in url || CustomLiveStreamApi.hasCricketContext(title))
+        val sports = "/sports/" in url
         return when {
             vijay -> "vijay"
             cricket -> "cricket"
@@ -216,7 +200,7 @@ class CustomLiveStreamProvider : MainAPI() {
                     // them before each additive import so a fresh file is not shadowed.
                     CustomLiveStreamSession.clearStaleSessionCookies()
                     imported += runCatching {
-                        BrowserSessionBackup.importNetscapeCookieUrl(context, candidate)
+                        BrowserSessionBackup.importCustomLiveCookieUrl(context, candidate)
                     }.getOrElse { error ->
                         Log.i(TAG, "auto import failed: ${error.javaClass.simpleName}")
                         0
@@ -257,11 +241,6 @@ class CustomLiveStreamProvider : MainAPI() {
         if (cachedChannels.isNotEmpty() && now - cachedChannelsAt < CHANNEL_TTL_MS) {
             return@coroutineScope cachedChannels
         }
-        val secondaryCall = async {
-            runCatching { CustomSecondaryLiveApi.fetchLiveEvents() }
-                .onFailure { Log.i(TAG, "secondary discovery failed: ${it.javaClass.simpleName}") }
-                .getOrDefault(emptyList())
-        }
         val extraCall = async {
             runCatching { CustomExtraLiveApi.fetchLiveEvents() }
                 .onFailure { Log.i(TAG, "additional discovery failed: ${it.javaClass.simpleName}") }
@@ -277,57 +256,13 @@ class CustomLiveStreamProvider : MainAPI() {
             val guest = CustomLiveStreamApi.guestToken()
             if (guest.isNotBlank()) events = CustomLiveStreamApi.fetchLiveEvents(guest)
         }
-        // Both cookie-free sources are always merged in; their links are long-lived.
-        val secondary = secondaryCall.await()
+        // The cookie-free public feed is always merged in; its links are long-lived.
         val extra = extraCall.await()
-        if (secondary.isNotEmpty()) events = events + secondary
         if (extra.isNotEmpty()) events = events + extra
         CustomLiveStreamApi.rememberEvents(events)
         cachedChannels = events
         cachedChannelsAt = System.currentTimeMillis()
-        Log.i(
-            TAG,
-            "channels ready: ${events.size} secondary=${secondary.size} extra=${extra.size}",
-        )
-        events
-    }
-
-    /** Optional future fixtures. No matches means no row, never placeholders or recaps. */
-    private suspend fun upcoming(): List<CustomLiveStreamApi.LiveEvent> = coroutineScope {
-        val now = System.currentTimeMillis()
-        if (cachedUpcoming.isNotEmpty() && now - cachedUpcomingAt < UPCOMING_TTL_MS) {
-            return@coroutineScope cachedUpcoming
-        }
-        val secondaryCall = async {
-            runCatching { CustomSecondaryLiveApi.fetchUpcomingCricket() }
-                .onFailure { Log.i(TAG, "secondary upcoming failed: ${it.javaClass.simpleName}") }
-                .getOrDefault(emptyList())
-        }
-        val extraCall = async {
-            runCatching { CustomExtraLiveApi.fetchUpcomingEvents() }
-                .onFailure { Log.i(TAG, "additional upcoming failed: ${it.javaClass.simpleName}") }
-                .getOrDefault(emptyList())
-        }
-        var found = CustomLiveStreamApi.fetchUpcomingCricket(sessionToken())
-        if (found.isEmpty()) {
-            val guest = CustomLiveStreamApi.guestToken()
-            if (guest.isNotBlank()) found = CustomLiveStreamApi.fetchUpcomingCricket(guest)
-        }
-        val other = secondaryCall.await()
-        val extra = extraCall.await()
-        val merged = LinkedHashMap<String, CustomLiveStreamApi.LiveEvent>()
-        for (event in found + other + extra) {
-            val title = event.line2.trim().lowercase()
-            if (title.isBlank()) continue
-            val key = event.upcomingOrigin() + "|" + title
-            if (merged.containsKey(key)) continue
-            merged[key] = event
-        }
-        val events = merged.values.toList()
-        CustomLiveStreamApi.rememberUpcoming(events)
-        cachedUpcoming = events
-        cachedUpcomingAt = System.currentTimeMillis()
-        Log.i(TAG, "upcoming ready: ${events.size} extra=${extra.size}")
+        Log.i(TAG, "channels ready: ${events.size} extra=${extra.size}")
         events
     }
 
@@ -340,13 +275,9 @@ class CustomLiveStreamProvider : MainAPI() {
             withContext(Dispatchers.Main) { providerSetupAction?.invoke() }
         }
         val all = channels()
-        val future = upcoming()
-        // Each row stays with its own source: first-source cards keep their category rows,
-        // secondary cards stay together, and public cards stay in their own row. All horizontal.
-        val first = all.filterNot {
-            "sonyliv.com" in it.url || CustomExtraLiveApi.isExtra(it.url)
-        }
-        val second = all.filter { "sonyliv.com" in it.url }
+        // First-source cards keep their category rows; public feed cards stay in their own row.
+        // All rows are horizontal.
+        val first = all.filterNot { CustomExtraLiveApi.isExtra(it.url) }
         val public = all.filter { CustomExtraLiveApi.isExtra(it.url) }
         val rows = buildList {
             fun addRow(
@@ -367,21 +298,13 @@ class CustomLiveStreamProvider : MainAPI() {
                 }
             }
             addRow("Live Cricket", first.filter { it.row() == "cricket" })
-            addRow("More Live Events", second)
-            // Public feed cards use the team matchup badge design for both live and
-            // upcoming rows. Their URLs still identify them so live cards can start playback.
+            // Public feed cards use the team matchup badge design. Their URLs still identify
+            // them so live cards can start playback.
             addRow("Public Live Events", public, badge = "LIVE")
             addRow("Live Shows", first.filter { it.row() == "shows" })
             addRow("Live TV", first.filter { it.row() == "tv" })
             addRow("Live Sports", first.filter { it.row() == "sports" })
             addRow("Live Vijay", first.filter { it.row() == "vijay" })
-            addRow("Upcoming Cricket", future.filter { it.upcomingOrigin() == "1" })
-            addRow("Upcoming Events", future.filter { it.upcomingOrigin() == "2" })
-            addRow(
-                "Upcoming Public Events",
-                future.filter { it.upcomingOrigin() == "3" },
-                badge = "UPCOMING",
-            )
         }
         Log.i(TAG, "main page rows=${rows.size} cards=${rows.sumOf { it.list.size }}")
         return newHomePageResponse(rows, false)
@@ -462,7 +385,7 @@ class CustomLiveStreamProvider : MainAPI() {
         val renewed = CustomLiveStreamApi.consumeFreshResolution()
         val initial = consumeInitialSessionRefresh()
         val currentToken = sessionToken()
-        val cold = "sonyliv.com" !in data && !CustomLiveStreamApi.hasCached(data, currentToken)
+        val cold = !CustomLiveStreamApi.hasCached(data, currentToken)
         val fresh = renewed || cold
         val token = if (fresh) {
             sessionToken(bypassCache = true, force = true)

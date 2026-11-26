@@ -107,6 +107,7 @@ import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.localLi
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.account.AccountHelper.showAccountSelectLinear
 import com.lagradost.cloudstream3.ui.browser.BrowserFullscreenChrome
+import com.lagradost.cloudstream3.ui.browser.BrowserScreen
 import com.lagradost.cloudstream3.ui.download.DOWNLOAD_NAVIGATE_TO
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.ui.library.LibraryViewModel
@@ -738,8 +739,24 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         CommonActivity.onKeyDown(this, keyCode, event) ?: super.onKeyDown(keyCode, event)
 
 
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode)
+        BrowserScreen.onPictureInPictureModeChanged(this, isInPictureInPictureMode)
+    }
+
+    private fun isBrowserDestination(): Boolean {
+        val navHost =
+            supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
+                ?: return false
+        return navHost.navController.currentDestination?.matchDestination(R.id.navigation_browser) == true
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // The in-app browser is a full-screen WebView. Entering PiP with this Activity would
+        // resize the page into the PiP window and leave half the screen black. Site video and
+        // CloudStream's own player manage their PiP independently, so do not force PiP here.
+        if (BrowserFullscreenChrome.isActive || isBrowserDestination()) return
         onUserLeaveHint(this)
     }
 

@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getAndUnpack
 import com.lagradost.cloudstream3.utils.loadExtractor
@@ -24,7 +25,7 @@ open class UniversalFileHostExtractor(
         callback: (ExtractorLink) -> Unit
     ) {
         val source = clean(url) ?: return
-        if (emitResolved(source, callback)) return
+        if (emitResolved(source, callback, referer)) return
 
         val response = runCatching { app.get(source) }.getOrNull() ?: return
         val html = runCatching { getAndUnpack(response.text) }.getOrDefault(response.text)
@@ -59,14 +60,18 @@ open class UniversalFileHostExtractor(
 
         candidates.forEach { candidate ->
             if (candidate == source) return@forEach
-            if (emitResolved(candidate, callback)) return@forEach
+            if (emitResolved(candidate, callback, referer)) return@forEach
             if (isNestedExtractor(candidate) && !isSameFamily(candidate, source)) {
                 runCatching { loadExtractor(candidate, source, subtitleCallback, callback) }
             }
         }
     }
 
-    private suspend fun emitResolved(url: String, callback: (ExtractorLink) -> Unit): Boolean {
+    private suspend fun emitResolved(
+        url: String,
+        callback: (ExtractorLink) -> Unit,
+        pageReferer: String?,
+    ): Boolean {
         val host = hostOf(url)
 
         val googleId = Regex("""/(?:file/d/|open\?id=|uc\?.*?id=|id=)([\w-]{20,})""")
@@ -86,6 +91,24 @@ open class UniversalFileHostExtractor(
             return true
         }
 
+        // MovieLinkBD serves extensionless HLS manifests from this worker. The CDN rejects a bare
+        // request, so attach the page that exposed it. The site changes TLD, so only trust a page
+        // whose host still contains `movielinkbd`; never invent a domain.
+        if (host == "mlbd-hls.fsldownload-worker.workers.dev" ||
+            (host.endsWith(".fsldownload-worker.workers.dev") && url.contains("/hls/", ignoreCase = true))
+        ) {
+            val sitePage = pageReferer?.takeIf { hostOf(it).contains("movielinkbd", ignoreCase = true) }
+                ?: ""
+            emit(
+                "MovieLinkBD",
+                url,
+                sitePage,
+                callback,
+                ExtractorLinkType.M3U8,
+            )
+            return true
+        }
+
         if (isDirectMedia(url) || host.endsWith("r2.dev") ||
             host.contains("googleusercontent.com") || host.contains("pixeldrain")
         ) {
@@ -100,7 +123,8 @@ open class UniversalFileHostExtractor(
         sourceName: String,
         link: String,
         pageUrl: String,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        type: ExtractorLinkType? = null,
     ) {
         val quality = Regex("(2160|1440|1080|720|480|360)[pP]").find(link)
             ?.groupValues?.getOrNull(1)?.toIntOrNull()
@@ -109,6 +133,7 @@ open class UniversalFileHostExtractor(
                 sourceName,
                 sourceName,
                 link,
+                type,
             ) {
                 this.referer = pageUrl
                 this.quality = when (quality) {
@@ -218,5 +243,6 @@ class DropboxHost : UniversalFileHostExtractor("Dropbox", "https://dropbox")
 class WorkuploadHost : UniversalFileHostExtractor("WorkUpload", "https://workupload")
 class FilerioHost : UniversalFileHostExtractor("FileRio", "https://filerio")
 class BayfilesHost : UniversalFileHostExtractor("BayFiles", "https://bayfiles")
-class MovieLinkBdHost : UniversalFileHostExtractor("MovieLinkBD", "https://movielinkbd.at")
+// Only `movielinkbd` is stable; the TLD changes, so keep the match domain-agnostic.
+class MovieLinkBdHost : UniversalFileHostExtractor("MovieLinkBD", "https://movielinkbd")
 class FreshLinksHost : UniversalFileHostExtractor("FreshLinks", "https://freshlinks")

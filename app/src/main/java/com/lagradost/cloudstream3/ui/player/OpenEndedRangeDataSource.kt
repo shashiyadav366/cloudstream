@@ -37,12 +37,11 @@ internal class OpenEndedRangeDataSource(private val delegate: DataSource) : Data
         val isHttp = dataSpec.uri.scheme?.equals("http", ignoreCase = true) == true ||
             dataSpec.uri.scheme?.equals("https", ignoreCase = true) == true
         val bounded = isHttp && dataSpec.length != LENGTH_UNSET && dataSpec.length >= 0L
-        // MovieLinkBD's HLS worker only serves the exact byte ranges advertised in its
-        // playlists. An open-ended or missing Range gets 500/416, so finite DataSpecs for
-        // these hosts must keep their original bounded request.
-        val exactRangesRequired = bounded && EXACT_RANGE_HOSTS.contains(
-            dataSpec.uri.host?.lowercase(Locale.ROOT).orEmpty()
-        )
+        // MovieLinkBD's HLS worker and MovieLink/FSL only serve the exact byte ranges advertised
+        // in their playlists. An open-ended or missing Range gets 500/416, so finite DataSpecs
+        // for these hosts must keep their original bounded request.
+        val host = dataSpec.uri.host?.lowercase(Locale.ROOT).orEmpty()
+        val exactRangesRequired = bounded && requiresExactRange(host)
 
         remaining = if (bounded) dataSpec.length else LENGTH_UNSET
         val upstreamSpec = if (bounded && !exactRangesRequired) {
@@ -104,6 +103,13 @@ internal class OpenEndedRangeDataSource(private val delegate: DataSource) : Data
     private companion object {
         /** CDNs that reject open-ended ranges and require the playlist's exact byte range. */
         val EXACT_RANGE_HOSTS = setOf("watch.movielink.tv", "fsl.movielink.tv")
+
+        /** MovieLinkBD changes its site TLD, but its worker keeps `mlbd` in the hostname. */
+        fun requiresExactRange(host: String): Boolean =
+            host in EXACT_RANGE_HOSTS ||
+                host == "mlbd-hls.fsldownload-worker.workers.dev" ||
+                (host.contains("mlbd", ignoreCase = true) &&
+                    host.endsWith(".fsldownload-worker.workers.dev"))
 
         /** [C.LENGTH_UNSET] is an Int in Media3, while DataSpec.length is a Long. */
         val LENGTH_UNSET = C.LENGTH_UNSET.toLong()

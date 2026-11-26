@@ -69,7 +69,7 @@ object CustomLiveStreamSettings {
 
             ioSafe {
                 val loaded = runCatching {
-                    BrowserSessionBackup.importNetscapeCookieUrl(context, url)
+                    BrowserSessionBackup.importCustomLiveCookieUrl(context, url)
                 }.getOrDefault(0)
                 CustomLiveStreamSession.captureCookies()
                 CustomLiveStreamRenewalWorker.enqueue(context)

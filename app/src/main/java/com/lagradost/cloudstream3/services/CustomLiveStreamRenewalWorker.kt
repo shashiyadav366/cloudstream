@@ -170,7 +170,7 @@ class CustomLiveStreamRenewalWorker(
         for (candidate in urls) {
             CustomLiveStreamSession.clearStaleSessionCookies()
             runCatching {
-                BrowserSessionBackup.importNetscapeCookieUrl(applicationContext, candidate)
+                BrowserSessionBackup.importCustomLiveCookieUrl(applicationContext, candidate)
             }
             CustomLiveStreamSession.captureCookies()
             if (hasFreshToken() &&

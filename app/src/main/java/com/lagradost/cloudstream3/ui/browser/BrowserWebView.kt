@@ -56,6 +56,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
 
     /** Tablets need the wide layout even when Desktop site is off, or pages render half-width. */
     private val largeScreen = context.resources.configuration.smallestScreenWidthDp >= 600
+    private var pipActive = false
 
     /** History flings are only claimed in this strip, so page carousels keep normal swipes. */
     private val historyEdgePx =
@@ -131,16 +132,74 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             pendingPauseCallback = null
         }
     }
-    /** Tablets can keep stale WebView tiles after a resize/resume; repaint twice, not in software. */
+    /** Normal tablet repaints stay hardware-accelerated; PiP uses [forceFullSurfaceRepaint]. */
     private val delayedRepaintRunnable = Runnable { postInvalidate() }
+    private val restoreHardwareLayerRunnable = Runnable {
+        setLayerType(View.LAYER_TYPE_NONE, null)
+        requestFullRepaint()
+    }
 
     private fun requestFullRepaint() {
         postInvalidateOnAnimation()
-        (parent as? android.view.View)?.postInvalidateOnAnimation()
+        (parent as? View)?.postInvalidateOnAnimation()
         if (largeScreen) {
             mainHandler.removeCallbacks(delayedRepaintRunnable)
             mainHandler.postDelayed(delayedRepaintRunnable, 120L)
         }
+    }
+
+    /**
+     * PiP plus scrolling can leave a tablet WebView with a half-height surface: only the top tiles
+     * are invalidated and the rest stays black. Reassert full-size layout and briefly toggle the
+     * layer so Android rebuilds the whole surface instead of repainting stale tiles.
+     */
+    private fun forceFullSurfaceRepaint() {
+        (parent as? ViewGroup)?.let { parent ->
+            val params = layoutParams
+            if (params == null ||
+                params.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                params.height != ViewGroup.LayoutParams.MATCH_PARENT
+            ) {
+                layoutParams = fullscreenLayoutParams(parent)
+            }
+        }
+        requestLayout()
+        (parent as? View)?.requestLayout()
+        postInvalidate()
+        (parent as? View)?.postInvalidate()
+        if (largeScreen) {
+            mainHandler.removeCallbacks(restoreHardwareLayerRunnable)
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            mainHandler.postDelayed(restoreHardwareLayerRunnable, 150L)
+        }
+        post { requestFullRepaint() }
+    }
+
+    private fun fullscreenLayoutParams(parent: ViewGroup): ViewGroup.LayoutParams =
+        if (parent is FrameLayout) {
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        } else {
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+    /**
+     * Reasserts edge-to-edge layout after a PiP transition. Without this, the WebView or its
+     * fullscreen video view can keep the smaller PiP bounds and only paint the top half.
+     */
+    fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
+        pipActive = isInPictureInPictureMode
+        customView?.let { view ->
+            val parent = view.parent as? ViewGroup ?: fullscreenHost
+            if (parent != null) view.layoutParams = fullscreenLayoutParams(parent)
+            view.bringToFront()
+        }
+        forceFullSurfaceRepaint()
     }
     /** Playback can start long after page load, so keep observing while the tab is visible. */
     private val periodicSnapshotRunnable = object : Runnable {
@@ -191,7 +250,9 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 if (scrollY == oldScrollY) return@setOnScrollChangeListener
                 settleRedraw?.let { mainHandler.removeCallbacks(it) }
-                val runnable = Runnable { requestFullRepaint() }
+                val runnable = Runnable {
+                    if (pipActive) forceFullSurfaceRepaint() else requestFullRepaint()
+                }
                 settleRedraw = runnable
                 mainHandler.postDelayed(runnable, 90L)
             }
@@ -571,7 +632,8 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                 host == "cinesrc.st" || host.endsWith(".cinesrc.st") ||
                 host == "vidfast.vc" || host.endsWith(".vidfast.vc") ||
                 host == "footlinks.pages.dev" ||
-                host.endsWith(".movielinkbd.at") ||
+                // MovieLinkBD keeps only `movielinkbd` stable across TLD changes.
+                host.contains("movielinkbd", ignoreCase = true) ||
                 host == "watch.movielink.tv" || host == "fsl.movielink.tv"
         setAcceptThirdPartyCookies(thirdPartyCookiesEnabled || embedHost)
     }
@@ -621,6 +683,9 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                 }.getOrNull()?.let { putIfAbsent("Origin", it) }
             }
         }
+        // MovieLinkBD's HLS worker needs the site's Origin as well as Referer. Derive both from
+        // the MovieLinkBD page when available, never from an unrelated browser tab.
+        MediaSniffer.movieLinkBdOrigin(url, pageUrl)?.let { putIfAbsent("Origin", it) }
         runCatching { CookieManager.getInstance().getCookie(url) }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -923,18 +988,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             fullscreenActivity = activity
             activity?.hideSystemUI()
             BrowserFullscreenChrome.enter(activity)
-            val params = if (host is FrameLayout) {
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            } else {
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            }
-            host.addView(view, params)
+            host.addView(view, fullscreenLayoutParams(host))
             view.bringToFront()
             listener?.onFullscreenChanged(true)
         }

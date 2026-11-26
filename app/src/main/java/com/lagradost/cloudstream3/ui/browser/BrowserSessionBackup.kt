@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.browser
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import android.webkit.CookieManager
 import androidx.core.content.edit
 import com.lagradost.cloudstream3.app
@@ -11,6 +12,7 @@ import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -26,6 +28,25 @@ data class BrowserSessionCookie(
 @Serializable
 data class BrowserSessionCookies(
     val entries: List<BrowserSessionCookie> = emptyList(),
+)
+
+@Serializable
+private data class GithubCommitEntry(
+    val sha: String? = null,
+    val files: List<GithubCommitFile>? = null,
+)
+
+@Serializable
+private data class GithubCommitFile(
+    val filename: String? = null,
+    val status: String? = null,
+)
+
+private data class GithubCookieSource(
+    val owner: String,
+    val repo: String,
+    val ref: String? = null,
+    val path: String? = null,
 )
 
 /**
@@ -57,6 +78,14 @@ object BrowserSessionBackup {
     private const val COOKIE_LINE_LIMIT = 2_000
     private const val COOKIE_COUNT_LIMIT = 400
     private const val RESTORED_COOKIE_MAX_AGE_SECONDS = 365L * 24 * 3600
+    private const val BACKUP_URL_LIMIT = 24
+    private const val CANDIDATE_LIMIT = 12
+    private const val COMMIT_PAGE_LIMIT = 20
+    private const val COMMIT_DETAIL_LIMIT = 6
+
+    private val managedCookieNames = setOf("userUP", "sessionUserUP")
+    private val sessionHosts = setOf("hotstar.com", "www.hotstar.com")
+    private val changedFileStatuses = setOf("added", "modified", "renamed")
 
     private val cookieDateFormat = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat =
@@ -83,15 +112,14 @@ object BrowserSessionBackup {
         return url.trimEnd()
     }
 
-    /**
-     * Fetches a user-supplied Netscape cookie file and loads it into the shared WebView jar.
-     * The URL is stored in settings, never hardcoded; cookie values are never logged.
-     */
-    suspend fun importNetscapeCookieUrl(context: Context, url: String): Int {
-        val normalized = normalizeCookieImportUrl(url)
-        require(MediaSniffer.isHttpUrl(normalized)) { "Invalid cookie file URL" }
-        val text = withContext(Dispatchers.IO) {
-            val response = app.get(normalized)
+    private suspend fun fetchText(url: String, githubApi: Boolean = false): String =
+        withContext(Dispatchers.IO) {
+            val headers = if (githubApi) {
+                mapOf("Accept" to "application/vnd.github+json")
+            } else {
+                emptyMap()
+            }
+            val response = app.get(url, headers = headers)
             val successful = response.isSuccessful
             val code = response.okhttpResponse.code
             val body = if (successful) response.text else ""
@@ -99,14 +127,189 @@ object BrowserSessionBackup {
             if (!successful) throw IOException("HTTP $code")
             body
         }
-        return importNetscapeCookieText(context, text)
+
+    /**
+     * Fetches a user-supplied Netscape cookie file and loads it into the shared WebView jar.
+     * The URL is stored in settings, never hardcoded; cookie values are never logged.
+     */
+    suspend fun importNetscapeCookieUrl(context: Context, url: String): Int {
+        val normalized = normalizeCookieImportUrl(url)
+        require(MediaSniffer.isHttpUrl(normalized)) { "Invalid cookie file URL" }
+        return importNetscapeCookieText(context, fetchText(normalized))
+    }
+
+    /**
+     * Browser import accepts either a direct file URL or a repository URL entered by the user.
+     * Only repository URLs use the managed-cookie resolver; direct files keep the old behavior.
+     */
+    suspend fun importBrowserCookieUrl(context: Context, url: String): Int {
+        val normalized = normalizeCookieImportUrl(url)
+        require(MediaSniffer.isHttpUrl(normalized)) { "Invalid cookie file URL" }
+        return if (parseGithubSource(normalized) != null) {
+            importCustomLiveCookieUrl(context, normalized)
+        } else {
+            importNetscapeCookieUrl(context, normalized)
+        }
+    }
+
+    /**
+     * Resolves the newest usable file from a user-supplied URL and installs only the two account
+     * token cookies. Older candidates are skipped when their token is expired.
+     */
+    suspend fun importCustomLiveCookieUrl(context: Context, url: String): Int {
+        val normalized = normalizeCookieImportUrl(url)
+        require(MediaSniffer.isHttpUrl(normalized)) { "Invalid cookie file URL" }
+
+        for (candidate in resolveCookieCandidates(normalized)) {
+            val text = runCatching { fetchText(candidate) }.getOrNull() ?: continue
+            val nowSeconds = System.currentTimeMillis() / 1000L
+            val managed = parseNetscapeCookies(text, nowSeconds)
+                .filter { isFreshManagedCookie(it, nowSeconds) }
+            if (managed.isEmpty()) continue
+
+            val stored = installNetscapeCookies(context, managed)
+            if (stored > 0) {
+                BrowserSettings.rememberImportedCookieDomains(managed.map { it.host() })
+                return stored
+            }
+        }
+        return 0
+    }
+
+    private suspend fun resolveCookieCandidates(url: String): List<String> {
+        val source = parseGithubSource(url)
+            ?: return listOf(url).filter { it.endsWith(".txt", ignoreCase = true) }
+
+        if (source.ref != null && source.path != null && url.contains("/blob/", ignoreCase = true)) {
+            return listOf(rawUrl(source.owner, source.repo, source.ref, source.path))
+        }
+
+        val candidates = collectCookieCandidates(source, source.path ?: "cookies")
+        if (candidates.isEmpty() && source.path == null) {
+            candidates.addAll(collectCookieCandidates(source, null))
+        }
+        return candidates.take(CANDIDATE_LIMIT).toList()
+    }
+
+    private suspend fun collectCookieCandidates(
+        source: GithubCookieSource,
+        path: String?,
+    ): LinkedHashSet<String> {
+        val commitsUrl = buildString {
+            append("https://api.github.com/repos/")
+            append(source.owner)
+            append('/')
+            append(source.repo)
+            append("/commits?per_page=")
+            append(COMMIT_PAGE_LIMIT)
+            source.ref?.let { append("&sha=").append(Uri.encode(it)) }
+            path?.let { append("&path=").append(Uri.encode(it)) }
+        }
+        val commits = runCatching {
+            parseJson<List<GithubCommitEntry>>(fetchText(commitsUrl, githubApi = true))
+        }.getOrElse { emptyList<GithubCommitEntry>() }
+
+        val candidates = linkedSetOf<String>()
+        val seenPaths = hashSetOf<String>()
+        for (commit in commits.take(COMMIT_DETAIL_LIMIT)) {
+            val sha = commit.sha?.takeIf { it.isNotBlank() } ?: continue
+            val detailUrl = "https://api.github.com/repos/${source.owner}/${source.repo}/commits/$sha"
+            val detail = runCatching {
+                parseJson<GithubCommitEntry>(fetchText(detailUrl, githubApi = true))
+            }.getOrNull() ?: continue
+
+            detail.files.orEmpty().forEach { file ->
+                val filePath = file.filename?.trim().orEmpty()
+                val status = file.status?.lowercase(Locale.ROOT).orEmpty()
+                if (status in changedFileStatuses && isCookieFilePath(filePath) &&
+                    seenPaths.add(filePath)
+                ) {
+                    candidates += rawUrl(source.owner, source.repo, sha, filePath)
+                }
+            }
+            if (candidates.size >= CANDIDATE_LIMIT) break
+        }
+        return candidates
+    }
+
+    private fun parseGithubSource(url: String): GithubCookieSource? {
+        val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        val host = parsed.host?.lowercase(Locale.ROOT).orEmpty()
+        val parts = parsed.pathSegments.filter { it.isNotBlank() }
+        if (parts.isEmpty()) return null
+
+        return when (host) {
+            "github.com", "www.github.com" -> {
+                if (parts.size < 2) return null
+                val ref = parts.getOrNull(3)?.takeIf { marker ->
+                    marker.equals("tree", ignoreCase = true) || marker.equals("blob", ignoreCase = true)
+                }
+                val path = if (ref != null) parts.drop(4).joinToString("/").takeIf { it.isNotBlank() } else null
+                GithubCookieSource(parts[0], parts[1].removeSuffix(".git"), ref, path)
+            }
+
+            "api.github.com" -> {
+                if (parts.size < 3 || !parts[0].equals("repos", ignoreCase = true)) return null
+                GithubCookieSource(parts[1], parts[2].removeSuffix(".git"))
+            }
+
+            "raw.githubusercontent.com" -> {
+                if (parts.size < 2) return null
+                GithubCookieSource(
+                    parts[0],
+                    parts[1].removeSuffix(".git"),
+                    parts.getOrNull(2),
+                    parts.drop(3).joinToString("/").takeIf { it.isNotBlank() },
+                )
+            }
+
+            else -> null
+        }
+    }
+
+    private fun rawUrl(owner: String, repo: String, ref: String, path: String): String =
+        path.split('/').joinToString("/") { Uri.encode(it) }.let { encoded ->
+            "https://raw.githubusercontent.com/$owner/$repo/${Uri.encode(ref)}/$encoded"
+        }
+
+    private fun isCookieFilePath(path: String): Boolean =
+        path.endsWith(".txt", ignoreCase = true) &&
+            (path.equals("cookies.txt", ignoreCase = true) ||
+                path.startsWith("cookies/", ignoreCase = true))
+
+    private fun jwtPayload(value: String): String? {
+        val segment = value.split('.').getOrNull(1) ?: return null
+        val padded = segment + "=".repeat((4 - segment.length % 4) % 4)
+        return runCatching {
+            String(
+                Base64.decode(padded, Base64.URL_SAFE or Base64.NO_WRAP),
+                Charsets.UTF_8,
+            )
+        }.getOrNull()
+    }
+
+    private fun isFreshManagedCookie(cookie: BrowserImportedCookie, nowSeconds: Long): Boolean {
+        if (managedCookieNames.none { it.equals(cookie.name, ignoreCase = true) }) return false
+        val payload = jwtPayload(cookie.value) ?: return false
+        if (payload.contains("guest", ignoreCase = true) ||
+            payload.contains("\"accountType\":1", ignoreCase = true)
+        ) return false
+        val exp = runCatching { JSONObject(payload).optLong("exp", 0L) }.getOrDefault(0L)
+        return exp <= 0L || exp > nowSeconds
     }
 
     /** Parses and installs cookies from Netscape content, returning the number loaded. */
     suspend fun importNetscapeCookieText(context: Context, text: String): Int {
         val nowSeconds = System.currentTimeMillis() / 1000L
-        val cookies = parseNetscapeCookies(text, nowSeconds)
+        return installNetscapeCookies(context, parseNetscapeCookies(text, nowSeconds))
+    }
+
+    private suspend fun installNetscapeCookies(
+        context: Context,
+        cookies: List<BrowserImportedCookie>,
+    ): Int {
         if (cookies.isEmpty()) return 0
+        val nowSeconds = System.currentTimeMillis() / 1000L
 
         val storedCount = withContext(Dispatchers.Main) {
             val manager = runCatching { CookieManager.getInstance() }.getOrNull()
@@ -190,6 +393,20 @@ object BrowserSessionBackup {
         if (path.any { it == ';' || it.isWhitespace() }) return null
         return if (path.startsWith("/")) path else "/$path"
     }
+
+    private fun hostOf(url: String): String? =
+        runCatching { Uri.parse(url).host?.lowercase(Locale.ROOT)?.trimEnd('.') }.getOrNull()
+
+    private fun isSessionUrl(url: String): Boolean = hostOf(url)?.let { it in sessionHosts } == true
+
+    private fun filterManagedPairs(header: String): String = header.split(';')
+        .map { it.trim() }
+        .filter { pair ->
+            pair.contains('=') && managedCookieNames.any {
+                it.equals(pair.substringBefore("=").trim(), ignoreCase = true)
+            }
+        }
+        .joinToString("; ")
 
     private fun BrowserImportedCookie.host(): String = domain.removePrefix(".").trimEnd('.')
 
@@ -288,20 +505,29 @@ object BrowserSessionBackup {
 
         fun remember(url: String?) {
             if (url.isNullOrBlank() || !MediaSniffer.isHttpUrl(url)) return
-            val value = runCatching { manager.getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
+            val host = hostOf(url)
+            if (host != null && host.contains("hotstar", ignoreCase = true) && !isSessionUrl(url)) {
+                return
+            }
+            val raw = runCatching { manager.getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: return
+            val value = if (isSessionUrl(url)) filterManagedPairs(raw) else raw
+            if (value.isBlank()) return
             cookies[url] = value.take(COOKIE_LIMIT)
         }
 
+        // Account token cookies are first so link caps can never push them out of a backup.
+        listOf("https://www.hotstar.com/", "https://hotstar.com/").forEach(::remember)
+
         val recent = BrowserRecentMediaStore.getAll()
-        recent.take(60).forEach { item ->
+        recent.take(10).forEach { item ->
             remember(item.pageUrl)
             remember(item.url)
         }
-        BrowserSettings.savedTabs().take(30).forEach(::remember)
+        BrowserSettings.savedTabs().take(10).forEach(::remember)
         // Cookie files contain domains rather than page URLs. Remember them so the imported
         // session still travels in the next backup even before the site is reopened.
-        BrowserSettings.importedCookieDomains().forEach { domain ->
+        BrowserSettings.importedCookieDomains().take(10).forEach { domain ->
             remember("https://$domain/")
             remember("http://$domain/")
         }
@@ -311,7 +537,10 @@ object BrowserSessionBackup {
         BrowserRecentMediaStore.attachSessionCookies { url -> cookies[url] }
 
         val json = BrowserSessionCookies(
-            cookies.entries.take(URL_LIMIT).map { BrowserSessionCookie(it.key, it.value) }
+            cookies.entries
+                .sortedByDescending { isSessionUrl(it.key) }
+                .take(BACKUP_URL_LIMIT)
+                .map { BrowserSessionCookie(it.key, it.value) }
         ).toJson()
         runCatching {
             context.getSharedPrefs().edit(commit = true) { putString(KEY, json) }
@@ -330,9 +559,13 @@ object BrowserSessionBackup {
 
         stored.entries.take(URL_LIMIT).forEach { entry ->
             if (!MediaSniffer.isHttpUrl(entry.url)) return@forEach
-            val host = runCatching { Uri.parse(entry.url).host }.getOrNull()
-                ?.lowercase()?.trimEnd('.').orEmpty()
-            entry.cookie.split(';')
+            val host = hostOf(entry.url).orEmpty()
+            val header = if (isSessionUrl(entry.url)) {
+                filterManagedPairs(entry.cookie)
+            } else {
+                entry.cookie
+            }
+            header.split(';')
                 .map { it.trim() }
                 .filter { it.contains('=') && it.length <= COOKIE_LIMIT }
                 .forEach { pair ->

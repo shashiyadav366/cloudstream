@@ -159,6 +159,50 @@ object MediaSniffer {
      */
     private val xiaoshenkeVideoPath = Regex("""^/vid/[a-z0-9]+/\d+(?:/b)?/?$""")
 
+    /** MovieLinkBD changes its TLD; only `movielinkbd` is stable in the site URL. */
+    private fun isMovieLinkBdPage(url: String?): Boolean {
+        val value = url?.takeIf(::isHttpUrl).orEmpty()
+        val host = runCatching { Uri.parse(value).host }.getOrNull()
+            ?.lowercase(Locale.ROOT).orEmpty()
+        return host.contains("movielinkbd", ignoreCase = true)
+    }
+
+    /** Last MovieLinkBD page seen in this browser, newest first; the domain may have changed. */
+    private fun rememberedMovieLinkBdPage(): String? =
+        BrowserHistory.getAll().firstOrNull { isMovieLinkBdPage(it.url) }?.url
+            ?: BrowserRecentMediaStore.getAll().firstNotNullOfOrNull { item ->
+                item.pageUrl?.takeIf(::isMovieLinkBdPage)
+            }
+
+    /** MovieLinkBD's worker serves extensionless HLS manifests under `/hls/`. */
+    fun isMovieLinkBdHlsUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
+        val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
+        return host == "mlbd-hls.fsldownload-worker.workers.dev" ||
+            (host.endsWith(".fsldownload-worker.workers.dev") && path.startsWith("/hls/"))
+    }
+
+    /**
+     * The HLS worker rejects bare requests. Derive the Referer from the MovieLinkBD page that
+     * exposed the stream, including older pages whose TLD has since changed. Never invent a domain
+     * and never use an unrelated browser tab as the request identity.
+     */
+    fun movieLinkBdReferer(url: String, pageUrl: String?): String? {
+        if (!isMovieLinkBdHlsUrl(url)) return null
+        return pageUrl?.takeIf(::isMovieLinkBdPage)
+            ?: rememberedMovieLinkBdPage()
+    }
+
+    /** Origin matching the MovieLinkBD referer; some Cloudflare rules require both. */
+    fun movieLinkBdOrigin(url: String, pageUrl: String?): String? =
+        movieLinkBdReferer(url, pageUrl)?.let { referer ->
+            runCatching { Uri.parse(referer) }.getOrNull()?.let { uri ->
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return@let null
+                "${uri.scheme ?: "https"}://$host"
+            }
+        }
+
     fun detect(
         rawUrl: String?,
         contentType: String? = null,
@@ -191,7 +235,7 @@ object MediaSniffer {
         val type = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
         // Only a URL recognised *solely* as a share/embed page is handed to extractors. A stream
         // identified by MIME type, extension or a known bare endpoint stays on the direct path,
-        // even when it happens to live on a file-host domain (e.g. the movielinkbd player).
+        // even when it happens to live on a file-host domain (e.g. the MovieLink/FSL player).
         var hosted = false
         val kind = when {
             // Audio-only renditions must be recognised before the HLS extension rules: a separate
@@ -459,6 +503,7 @@ object MediaSniffer {
         val host = runCatching { Uri.parse(url).host }.getOrNull()
             ?.lowercase(Locale.ROOT).orEmpty()
         if (host.contains("furiosamedia")) return "https://playdrive.vip/"
+        movieLinkBdReferer(url, pageUrl)?.let { return it }
         if (isSignedCdnUrl(url)) {
             val sourceHost = runCatching { Uri.parse(pageUrl.orEmpty()).host }.getOrNull()
                 ?.lowercase(Locale.ROOT).orEmpty()

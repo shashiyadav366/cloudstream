@@ -12,7 +12,8 @@ import com.lagradost.cloudstream3.R
  */
 object BrowserFullscreenChrome {
     private val savedVisibility = mutableMapOf<Int, Int>()
-    private var savedNavHostMarginStart: Int? = null
+    private data class NavHostBounds(val width: Int, val height: Int, val marginStart: Int)
+    private var savedNavHostBounds: NavHostBounds? = null
 
     @Volatile
     var isActive: Boolean = false
@@ -39,7 +40,13 @@ object BrowserFullscreenChrome {
                 if (!savedVisibility.containsKey(id)) savedVisibility[id] = view.visibility
             }
             navHostParams(activity)?.let { (_, params) ->
-                if (savedNavHostMarginStart == null) savedNavHostMarginStart = params.marginStart
+                if (savedNavHostBounds == null) {
+                    savedNavHostBounds = NavHostBounds(
+                        params.width,
+                        params.height,
+                        params.marginStart,
+                    )
+                }
             }
         }
 
@@ -48,21 +55,40 @@ object BrowserFullscreenChrome {
         for (id in CHROME_IDS) {
             activity.findViewById<View>(id)?.visibility = View.GONE
         }
-        setNavHostMargin(activity, 0)
+        setNavHostFullscreen(activity)
     }
 
     fun exit(activity: Activity?) {
-        if (!isActive && savedVisibility.isEmpty() && savedNavHostMarginStart == null) return
+        if (!isActive && savedVisibility.isEmpty() && savedNavHostBounds == null) return
 
         isActive = false
         if (activity != null) {
             for ((id, visibility) in savedVisibility) {
                 activity.findViewById<View>(id)?.visibility = visibility
             }
-            savedNavHostMarginStart?.let { setNavHostMargin(activity, it) }
+            savedNavHostBounds?.let { bounds ->
+                val (host, params) = navHostParams(activity) ?: return@let
+                params.width = bounds.width
+                params.height = bounds.height
+                params.marginStart = bounds.marginStart
+                host.layoutParams = params
+            }
         }
         savedVisibility.clear()
-        savedNavHostMarginStart = null
+        savedNavHostBounds = null
+    }
+
+    /**
+     * PiP transitions resize the hosting window and can leave the browser surface half-sized.
+     * Reapply fullscreen bounds now and once after layout settles so the page/video returns
+     * edge-to-edge instead of showing a black lower half.
+     */
+    fun refreshAfterPictureInPicture(activity: Activity?) {
+        if (!isActive) return
+        enter(activity)
+        activity?.window?.decorView?.post {
+            if (isActive) enter(activity)
+        }
     }
 
     private fun navHostParams(activity: Activity): Pair<View, ViewGroup.MarginLayoutParams>? {
@@ -71,9 +97,11 @@ object BrowserFullscreenChrome {
         return host to params
     }
 
-    private fun setNavHostMargin(activity: Activity, marginStart: Int) {
+    private fun setNavHostFullscreen(activity: Activity) {
         val (host, params) = navHostParams(activity) ?: return
-        params.marginStart = marginStart
+        params.width = ViewGroup.LayoutParams.MATCH_PARENT
+        params.height = ViewGroup.LayoutParams.MATCH_PARENT
+        params.marginStart = 0
         host.layoutParams = params
     }
 

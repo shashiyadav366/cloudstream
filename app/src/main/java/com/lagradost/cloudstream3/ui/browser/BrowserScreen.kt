@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.ui.browser
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -119,6 +120,12 @@ object BrowserScreen : Screen {
     fun pause() = retainedManager?.pause()
 
     fun resume() = retainedManager?.resume()
+
+    /** Keep the browser full-screen when the Activity enters or leaves Android PiP. */
+    fun onPictureInPictureModeChanged(activity: Activity?, isInPictureInPictureMode: Boolean) {
+        retainedManager?.onPictureInPictureModeChanged(isInPictureInPictureMode)
+        BrowserFullscreenChrome.refreshAfterPictureInPicture(activity)
+    }
 
     /**
      * Replaces a renewed signed URL in the detected list and drops older duplicate observations
@@ -343,7 +350,7 @@ object BrowserScreen : Screen {
             scope.launch {
                 showToast(R.string.browser_cookie_import_loading)
                 val result = runCatching {
-                    BrowserSessionBackup.importNetscapeCookieUrl(context, url)
+                    BrowserSessionBackup.importBrowserCookieUrl(context, url)
                 }
                 cookieImportBusy = false
                 result.onSuccess { count ->
@@ -525,6 +532,10 @@ object BrowserScreen : Screen {
                                             }?.let { putIfAbsent("Origin", it) }
                                     }
                                 }
+                            // Same identity as the WebView request: a bare probe is rejected by
+                            // MovieLinkBD even when the manifest itself is still alive.
+                            MediaSniffer.movieLinkBdOrigin(candidate.url, candidate.pageUrl)
+                                ?.let { putIfAbsent("Origin", it) }
                         }
                         val response = withContext(Dispatchers.IO) {
                             runCatching {

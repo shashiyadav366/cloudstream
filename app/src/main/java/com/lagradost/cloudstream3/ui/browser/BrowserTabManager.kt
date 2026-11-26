@@ -444,6 +444,12 @@ class BrowserTabManager(context: Context) {
         view.post { attachActiveView() }
     }
 
+    /** PiP can resize the browser window; restore every WebView to full width/height and repaint. */
+    fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
+        views.values.forEach { it.onPictureInPictureModeChanged(isInPictureInPictureMode) }
+        container?.post { attachActiveView() }
+    }
+
     fun destroy() {
         scope.cancel()
         container = null
