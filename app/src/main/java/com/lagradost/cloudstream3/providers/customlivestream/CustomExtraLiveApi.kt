@@ -31,7 +31,8 @@ object CustomExtraLiveApi {
 
     private const val TAG = "CustomLiveStream"
     private const val DATA_ORIGIN = "https://sonujson-v6.pages.dev"
-    private const val DATA_URL = "$DATA_ORIGIN/Data/events/allinone.json"
+    const val DATA_URL = "$DATA_ORIGIN/Data/events/allinone.json"
+    const val DATA_LABEL = "Public live events"
     private const val FEED_TTL_MS = 60_000L
 
     private val NON_UPCOMING = Regex(
@@ -79,14 +80,24 @@ object CustomExtraLiveApi {
 
     fun isExtra(url: String): Boolean = url.contains(PREFIX, ignoreCase = true)
 
+    private fun isCricketCategory(category: String): Boolean =
+        category.contains("cricket", ignoreCase = true)
+
+    /** Uses the feed's own category, never a title guess. */
+    internal fun isCricketEvent(event: Event): Boolean = isCricketCategory(event.category)
+
     private fun eventId(url: String): String =
         url.substringAfter(PREFIX, "").substringBefore("/").trim()
 
     internal fun eventFor(url: String): Event? = eventsById[eventId(url)]
 
-    /** Uses the feed's own category, never a title guess. */
-    fun isCricketEvent(url: String): Boolean =
-        eventFor(url)?.category?.contains("cricket", ignoreCase = true) == true
+    /** A public event that has become live can be played from its old upcoming card. */
+    internal fun liveDetailsForId(id: String): Event? =
+        eventsById[id.trim()]?.takeIf {
+            it.status.equals("live", ignoreCase = true) && it.streams.isNotEmpty()
+        }
+
+    fun isCricketEvent(url: String): Boolean = eventFor(url)?.let { isCricketEvent(it) } == true
 
     internal suspend fun detailsFor(url: String): Event? {
         eventFor(url)?.let { return it }
@@ -135,63 +146,72 @@ object CustomExtraLiveApi {
         return result
     }
 
-    private suspend fun feedEvents(): List<Event> = withContext(Dispatchers.IO) {
-        feedLock.withLock {
-            val now = System.currentTimeMillis()
-            if (cachedFeed.isNotEmpty() && now - cachedFeedAt < FEED_TTL_MS) {
-                return@withLock cachedFeed
-            }
-            val text = runCatching {
-                http.newCall(Request.Builder().url(DATA_URL).addHeader("Accept", "application/json").build())
-                    .execute().use { response ->
+    private suspend fun feedEvents(forceRefresh: Boolean = false): List<Event> =
+        withContext(Dispatchers.IO) {
+            feedLock.withLock {
+                val now = System.currentTimeMillis()
+                if (!forceRefresh && cachedFeed.isNotEmpty() && now - cachedFeedAt < FEED_TTL_MS) {
+                    return@withLock cachedFeed
+                }
+                val text = runCatching {
+                    http.newCall(
+                        Request.Builder()
+                            .url(DATA_URL)
+                            .addHeader("Accept", "application/json")
+                            .build()
+                    ).execute().use { response ->
                         if (response.isSuccessful) response.body?.string().orEmpty() else ""
                     }
-            }.getOrDefault("")
-            if (text.isBlank()) return@withLock cachedFeed
-            val array: JSONArray = runCatching { JSONObject(text).optJSONArray("events") }.getOrNull()
-                ?: return@withLock cachedFeed
-            val found = ArrayList<Event>()
-            for (i in 0 until array.length()) {
-                val item = array.optJSONObject(i) ?: continue
-                val id = item.optString("id", "").ifBlank { item.optString("slug", "") }
-                val title = item.optString("title", "").trim()
-                if (id.isBlank() || title.isBlank()) continue
-                val meta = item.optJSONObject("event") ?: JSONObject()
-                val category = item.optString("cat", "")
-                    .ifBlank { meta.optString("category", "") }
-                val subtitle = meta.optString("name", "")
-                    .ifBlank { category }
-                    .ifBlank { "Live Event" }
-                val poster = httpUrl(meta.optString("logo", ""))
-                found += Event(
-                    id = id,
-                    title = title,
-                    subtitle = subtitle,
-                    poster = poster,
-                    streams = parseStreams(item.optJSONArray("streams")),
-                    status = item.optString("status", ""),
-                    category = category,
-                    startTime = meta.optString("startTimeIST", ""),
-                    teamLeftLogo = httpUrl(meta.optString("teamAFlag", "")),
-                    teamRightLogo = httpUrl(meta.optString("teamBFlag", "")),
-                    teamLeftName = meta.optString("teamA", "").trim(),
-                    teamRightName = meta.optString("teamB", "").trim(),
-                )
+                }.getOrDefault("")
+                if (text.isBlank()) return@withLock cachedFeed
+                val array: JSONArray = runCatching {
+                    JSONObject(text).optJSONArray("events")
+                }.getOrNull() ?: return@withLock cachedFeed
+                val found = ArrayList<Event>()
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val id = item.optString("id", "").ifBlank { item.optString("slug", "") }
+                    val title = item.optString("title", "").trim()
+                    if (id.isBlank() || title.isBlank()) continue
+                    val meta = item.optJSONObject("event") ?: JSONObject()
+                    val category = item.optString("cat", "")
+                        .ifBlank { meta.optString("category", "") }
+                    val subtitle = meta.optString("name", "")
+                        .ifBlank { category }
+                        .ifBlank { "Live Event" }
+                    val poster = httpUrl(meta.optString("logo", ""))
+                    found += Event(
+                        id = id,
+                        title = title,
+                        subtitle = subtitle,
+                        poster = poster,
+                        streams = parseStreams(item.optJSONArray("streams")),
+                        status = item.optString("status", ""),
+                        category = category,
+                        startTime = meta.optString("startTimeIST", ""),
+                        teamLeftLogo = httpUrl(meta.optString("teamAFlag", "")),
+                        teamRightLogo = httpUrl(meta.optString("teamBFlag", "")),
+                        teamLeftName = meta.optString("teamA", "").trim(),
+                        teamRightName = meta.optString("teamB", "").trim(),
+                    )
+                }
+                cachedFeed = found
+                cachedFeedAt = now
+                found
             }
-            cachedFeed = found
-            cachedFeedAt = now
-            found
         }
+
+    private suspend fun fetchEvents(
+        status: String,
+        requireStreams: Boolean = true,
+        forceRefresh: Boolean = false,
+    ): List<Event> = feedEvents(forceRefresh).filter { event ->
+        event.status.equals(status, ignoreCase = true) &&
+            (!requireStreams || event.streams.isNotEmpty())
     }
 
-    private suspend fun fetchEvents(status: String, requireStreams: Boolean = true): List<Event> =
-        feedEvents().filter { event ->
-            event.status.equals(status, ignoreCase = true) &&
-                (!requireStreams || event.streams.isNotEmpty())
-        }
-
-    suspend fun fetchLiveEvents(): List<CustomLiveStreamApi.LiveEvent> {
-        val events = fetchEvents("live")
+    suspend fun fetchLiveEvents(forceRefresh: Boolean = false): List<CustomLiveStreamApi.LiveEvent> {
+        val events = fetchEvents("live", forceRefresh = forceRefresh).filter { isCricketEvent(it) }
         events.forEach { eventsById[it.id] = it }
         Log.i(TAG, "additional discovery events=${events.size}")
         return events.map { event ->
@@ -209,9 +229,9 @@ object CustomExtraLiveApi {
         }
     }
 
-    suspend fun fetchUpcomingCricket(): List<CustomLiveStreamApi.LiveEvent> {
+    suspend fun fetchUpcomingEvents(): List<CustomLiveStreamApi.LiveEvent> {
         val found = fetchEvents("upcoming", requireStreams = false).filter { event ->
-            event.category.contains("cricket", ignoreCase = true) &&
+            isCricketEvent(event) &&
                 !NON_UPCOMING.containsMatchIn("${event.title} ${event.subtitle}")
         }
         Log.i(TAG, "additional upcoming events=${found.size}")

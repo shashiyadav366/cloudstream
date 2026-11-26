@@ -3,11 +3,14 @@ package com.lagradost.cloudstream3.ui.search
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import com.lagradost.cloudstream3.CommonActivity.activity
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.isLiveStream
 import com.lagradost.cloudstream3.isMovieType
+import com.lagradost.cloudstream3.providers.customlivestream.CustomExtraLiveApi
 import com.lagradost.cloudstream3.ui.download.DOWNLOAD_ACTION_PLAY_FILE
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup.handleDownloadClick
@@ -71,11 +74,27 @@ object SearchHelper {
         return true
     }
 
+    /** Live cards from the bundled live source start their stream straight from the card. */
+    private fun startsPlaybackFromCard(card: SearchResponse): Boolean {
+        if (card is CardBadgeSearchResponse &&
+            card.badge.equals("LIVE", ignoreCase = true)
+        ) {
+            return true
+        }
+        return CustomExtraLiveApi.isExtra(card.url)
+    }
+
     fun handleSearchClickCallback(callback: SearchClickCallback) {
         val card = callback.card
         when (callback.action) {
             SEARCH_ACTION_LOAD -> {
-                loadSearchResult(card)
+                // Live custom cards open the first fresh stream immediately. Upcoming
+                // cards stay on the result page until they are live.
+                if (startsPlaybackFromCard(card)) {
+                    loadSearchResult(card, START_ACTION_RESUME_LATEST)
+                } else {
+                    loadSearchResult(card)
+                }
             }
 
             SEARCH_ACTION_PLAY_FILE -> {

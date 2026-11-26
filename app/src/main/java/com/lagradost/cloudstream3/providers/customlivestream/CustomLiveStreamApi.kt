@@ -332,14 +332,14 @@ object CustomLiveStreamApi {
     }
 
     /** True for the guest token the website creates before any login. */
-    private fun isGuestToken(token: String): Boolean {
+    internal fun isGuestToken(token: String): Boolean {
         val decoded = jwtPayload(token) ?: return false
         return decoded.contains("guest", ignoreCase = true) ||
             decoded.contains("\"accountType\":1", ignoreCase = true)
     }
 
     /** JWT exp claim (with a little clock-skew slack); tokens without exp never count as expired. */
-    private fun isExpiredToken(token: String): Boolean {
+    internal fun isExpiredToken(token: String): Boolean {
         val decoded = jwtPayload(token) ?: return false
         val exp = runCatching { JSONObject(decoded).optLong("exp", 0L) }.getOrDefault(0L)
         if (exp <= 0L) return false

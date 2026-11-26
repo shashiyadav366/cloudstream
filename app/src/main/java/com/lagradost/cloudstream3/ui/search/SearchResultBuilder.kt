@@ -64,6 +64,10 @@ object SearchResultBuilder {
         SPECIAL,
     }
 
+    /** The shared landscape card size the badge overlay was designed for. */
+    private const val PUBLIC_CARD_REFERENCE_WIDTH_DP = 200f
+    private const val PUBLIC_CARD_REFERENCE_HEIGHT_DP = 127f
+
     private val womenEventRegex =
         Regex("\\b(women|woman|womens?|females?)\\b", RegexOption.IGNORE_CASE)
     private val internationalEventRegex =
@@ -162,30 +166,24 @@ object SearchResultBuilder {
         loadImage(url)
     }
 
-    /** Public event cards get +3sp over the shared layout defaults. */
-    private fun applyPublicCardTextSizes(
-        badgeView: TextView?,
-        metaView: TextView?,
-        tournamentName: TextView?,
-        teamLeftName: TextView?,
-        teamRightName: TextView?,
-        teamVs: TextView?,
-        singleTeamName: TextView?,
-    ) {
-        fun TextView.bigger(sp: Float) = setTextSize(TypedValue.COMPLEX_UNIT_SP, sp + 3f)
-        badgeView?.bigger(9f)
-        metaView?.bigger(9f)
-        tournamentName?.bigger(8f)
-        teamLeftName?.bigger(9f)
-        teamRightName?.bigger(9f)
-        teamVs?.bigger(16f)
-        singleTeamName?.bigger(8f)
+    /**
+     * Returns how much the in-card badge overlay must shrink to fit the actual card.
+     * It is capped at 1f so a badge card can never become larger than a normal card.
+     */
+    fun getPublicCardScale(widthPx: Int, heightPx: Int, density: Float): Float {
+        if (widthPx <= 0 || heightPx <= 0 || density <= 0f) return 1f
+        val widthScale = widthPx / (PUBLIC_CARD_REFERENCE_WIDTH_DP * density)
+        val heightScale = heightPx / (PUBLIC_CARD_REFERENCE_HEIGHT_DP * density)
+        val scale = if (widthScale < heightScale) widthScale else heightScale
+        return scale.coerceIn(0.45f, 1f)
     }
 
-    /** Scales in-card public event content to the actual bottom-sheet card size. */
+    /** Fits in-card public event content to the shared landscape card size. */
     fun scalePublicCard(itemView: View, scale: Float) {
         val density = itemView.resources.displayMetrics.density
-        fun px(dp: Float): Int = (dp * scale * density).roundToInt()
+        val safeScale = scale.coerceIn(0.45f, 1f)
+
+        fun px(dp: Float): Int = (dp * safeScale * density).roundToInt()
 
         fun View.setSquare(dp: Float) {
             layoutParams?.let { params ->
@@ -198,7 +196,7 @@ object SearchResultBuilder {
         fun View.setTextPx(sp: Float) {
             (this as? TextView)?.setTextSize(
                 TypedValue.COMPLEX_UNIT_PX,
-                sp * scale * density,
+                sp * safeScale * density,
             )
         }
 
@@ -235,7 +233,7 @@ object SearchResultBuilder {
                 params.height = px(90f)
                 layoutParams = params
             }
-            setTextPx(19f)
+            setTextPx(16f)
         }
         itemView.findViewById<View>(R.id.card_status_dot)?.setSquare(6f)
         itemView.findViewById<View>(R.id.card_status_row)?.apply {
@@ -244,29 +242,29 @@ object SearchResultBuilder {
         }
         itemView.findViewById<View>(R.id.card_badge)?.apply {
             setStartMargin(4f)
-            setTextPx(12f)
+            setTextPx(9f)
         }
         itemView.findViewById<TextView>(R.id.card_meta)?.apply {
             setTopMargin(6f)
             setEndMargin(7f)
             maxWidth = px(88f)
-            setTextPx(12f)
+            setTextPx(9f)
         }
         itemView.findViewById<TextView>(R.id.card_tournament_name)?.apply {
             layoutParams?.let { params ->
                 params.width = px(164f)
                 layoutParams = params
             }
-            setTopMargin(15f)
-            setTextPx(11f)
+            setTopMargin(18f)
+            setTextPx(8f)
         }
         itemView.findViewById<View>(R.id.card_team_matchup)
-            ?.setPadding(0, px(24f), 0, px(2f))
+            ?.setPadding(0, px(18f), 0, px(2f))
         itemView.findViewById<View>(R.id.card_single_team_container)
-            ?.setPadding(0, px(24f), 0, px(2f))
-        itemView.findViewById<View>(R.id.card_team_left_name)?.setTextPx(12f)
-        itemView.findViewById<View>(R.id.card_team_right_name)?.setTextPx(12f)
-        itemView.findViewById<View>(R.id.card_single_team_name)?.setTextPx(11f)
+            ?.setPadding(0, px(18f), 0, px(2f))
+        itemView.findViewById<View>(R.id.card_team_left_name)?.setTextPx(9f)
+        itemView.findViewById<View>(R.id.card_team_right_name)?.setTextPx(9f)
+        itemView.findViewById<View>(R.id.card_single_team_name)?.setTextPx(8f)
     }
 
     @SuppressLint("StringFormatInvalid")
@@ -322,17 +320,6 @@ object SearchResultBuilder {
         // Do logic
 
         val badgeCard = card as? CardBadgeSearchResponse
-        if (badgeCard != null) {
-            applyPublicCardTextSizes(
-                badgeView = badgeView,
-                metaView = metaView,
-                tournamentName = tournamentName,
-                teamLeftName = teamLeftName,
-                teamRightName = teamRightName,
-                teamVs = teamVs,
-                singleTeamName = singleTeamName,
-            )
-        }
         thumbBackground?.isVisible = badgeCard != null
         badgeView?.isVisible = false
         statusDot?.isVisible = false

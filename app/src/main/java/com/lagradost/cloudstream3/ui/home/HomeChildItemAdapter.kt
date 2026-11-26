@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.preference.PreferenceManager
 import androidx.viewbinding.ViewBinding
+import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.databinding.HomeRemoveGridBinding
@@ -149,8 +150,7 @@ open class HomeChildItemAdapter(
 
     private fun updateCachedPosterSize() {
         if (isHorizontal) {
-            // Keep the original landscape dimensions for plugin rows. Only rows
-            // that opt into landscapeScale (Cricket Live) are resized.
+            // Every horizontal row, including badge cards, uses the same dimensions.
             setWidth = (landscapeWidth * landscapeScale).roundToInt()
             setHeight = (landscapeHeight * landscapeScale).roundToInt()
         } else {
@@ -260,6 +260,13 @@ open class HomeChildItemAdapter(
             nextFocusUp,
             nextFocusDown
         )
+        if (item is CardBadgeSearchResponse) {
+            val density = holder.itemView.resources.displayMetrics.density
+            SearchResultBuilder.scalePublicCard(
+                holder.itemView,
+                SearchResultBuilder.getPublicCardScale(setWidth, setHeight, density),
+            )
+        }
 
         holder.itemView.tag = position
     }

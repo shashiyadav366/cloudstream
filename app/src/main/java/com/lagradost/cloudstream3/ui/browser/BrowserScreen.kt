@@ -77,6 +77,7 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
+import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.utils.BackupUtils.refreshBrowserSessionFromBackup
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_PLAYER
 import coil3.compose.AsyncImage
@@ -330,6 +331,12 @@ object BrowserScreen : Screen {
                 return
             }
             BrowserSettings.cookieImportUrl = url
+            // The browser's user-supplied URL is also the renewal URL. Persist it before the
+            // fetch so a later expiry can re-import without asking the user to paste again.
+            if (CustomLiveStreamVisibility.isEnabled(context)) {
+                CustomLiveStreamSession.rememberCookieUrl(url)
+                CustomLiveStreamSession.clearStaleSessionCookies()
+            }
             cookieImportBusy = true
             focusManager.clearFocus()
             keyboard?.hide()
@@ -343,6 +350,10 @@ object BrowserScreen : Screen {
                     if (count == 0) {
                         showToast(R.string.browser_cookie_import_none)
                     } else {
+                        if (CustomLiveStreamVisibility.isEnabled(context)) {
+                            CustomLiveStreamProvider.captureBrowserSession()
+                            CustomLiveStreamRenewalWorker.enqueue(context)
+                        }
                         showToast(context.getString(R.string.browser_cookie_import_success, count))
                         manager.reload()
                         refreshCollections()
@@ -356,6 +367,7 @@ object BrowserScreen : Screen {
         fun extractCookies() {
             if (!CustomLiveStreamVisibility.isEnabled(context)) return
             val saved = CustomLiveStreamProvider.captureBrowserSession()
+            CustomLiveStreamRenewalWorker.enqueue(context)
             showToast(
                 if (saved) R.string.browser_cookie_extract_success
                 else R.string.browser_cookie_extract_none
@@ -364,8 +376,8 @@ object BrowserScreen : Screen {
 
         fun copyCookies() {
             if (!CustomLiveStreamVisibility.isEnabled(context)) return
-            val header = CustomLiveStreamSession.savedCookieHeader()
-            if (header.isBlank()) {
+            val netscape = CustomLiveStreamSession.currentBrowserCookieNetscape()
+            if (netscape.isBlank()) {
                 showToast(R.string.browser_cookie_copy_none)
                 return
             }
@@ -377,7 +389,7 @@ object BrowserScreen : Screen {
             clipboard.setPrimaryClip(
                 ClipData.newPlainText(
                     context.getString(R.string.browser_cookie_copy_label),
-                    header,
+                    netscape,
                 )
             )
             showToast(R.string.browser_cookie_copy_success)

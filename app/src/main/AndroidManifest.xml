@@ -271,6 +271,10 @@
             android:name=".services.LiveEventNotificationAlarmReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".services.CustomLiveStreamRenewalAlarmReceiver"
+            android:exported="false" />
+
         <service
             android:name=".services.VideoDownloadService"
             android:enabled="true"

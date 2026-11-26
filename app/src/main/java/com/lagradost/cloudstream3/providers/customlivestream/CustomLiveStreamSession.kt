@@ -9,9 +9,10 @@ import org.json.JSONObject
  * Provider-owned session storage.
  *
  * Once cookies have been loaded (by the browser importer or by a saved URL), this keeps a private
- * copy for this provider only. Every time the provider is opened the cookies are re-installed into
- * the shared WebView jar, so the user does not have to paste or load anything again — even if the
- * browser settings or the WebView cookies were cleared in the meantime.
+ * copy for this provider only. Valid saved cookies are re-installed into the shared WebView jar,
+ * so the user does not have to paste or load anything again — even if the browser settings or
+ * the WebView cookies were cleared in the meantime. Expired copies are never restored; they are
+ * renewed from the user-supplied URL instead.
  */
 object CustomLiveStreamSession {
     private const val COOKIE_URL_KEY = "customlivestream_cookie_url"
@@ -20,12 +21,12 @@ object CustomLiveStreamSession {
     private const val SESSION_EXPIRY_KEY = "customlivestream_session_expiry"
     private const val MAIN = "https://www.hotstar.com"
     private const val DOMAIN = ".hotstar.com"
+    private val SESSION_URLS = listOf("$MAIN/", "https://hotstar.com/")
+    private val SESSION_DOMAINS: List<String?> =
+        listOf(null, ".hotstar.com", "hotstar.com", "www.hotstar.com")
 
-    // Only session-critical cookies are kept. Never log their values.
-    private val KEEP = listOf(
-        "userUP", "sessionUserUP", "deviceId", "userCountryCode", "userHID", "userPID",
-    )
-
+    // Auto renewal only owns the account token cookies. Device/profile cookies are left untouched.
+    private val TOKEN_COOKIES = listOf("userUP", "sessionUserUP")
     private const val MAX_AGE_SECONDS = 365L * 24 * 3600
 
     /** URL entered once by the user; stored only for this provider. */
@@ -43,25 +44,39 @@ object CustomLiveStreamSession {
         get() = getKey(SESSION_EXPIRY_KEY, 0L) ?: 0L
         set(value) = setKeySync(SESSION_EXPIRY_KEY, value)
 
-    private fun jwtExpiryMillis(value: String): Long {
+    private fun jwtPayload(value: String): JSONObject? {
         val parts = value.split(".")
-        if (parts.size < 2) return 0L
+        if (parts.size < 2) return null
         return runCatching {
             val padded = parts[1] + "=".repeat((4 - parts[1].length % 4) % 4)
             val bytes = android.util.Base64.decode(
                 padded,
                 android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING,
             )
-            JSONObject(String(bytes, Charsets.UTF_8)).optLong("exp", 0L) * 1000L
-        }.getOrDefault(0L)
+            JSONObject(String(bytes, Charsets.UTF_8))
+        }.getOrNull()
     }
 
-    /** Remembers the cookie URL the first time it is seen in the browser importer. */
+    private fun jwtExpiryMillis(value: String): Long =
+        jwtPayload(value)?.optLong("exp", 0L)?.times(1000L) ?: 0L
+
+    /** Only a non-guest, unexpired account token may be restored or saved. */
+    private fun isAccountToken(token: String): Boolean =
+        token.isNotBlank() &&
+            !CustomLiveStreamApi.isExpiredToken(token) &&
+            !CustomLiveStreamApi.isGuestToken(token)
+
+    /** Remembers a user-supplied URL seen in the browser importer for later renewal. */
     fun rememberCookieUrl(url: String) {
-        if (url.isNotBlank()) cookieUrl = url
+        val next = url.trim()
+        if (next.isBlank() || cookieUrl.equals(next, ignoreCase = true)) return
+        cookieUrl = next
+        clearSavedCookies()
+        lastRefreshAt = 0L
+        sessionExpiresAt = 0L
     }
 
-    /** Saves the current account cookie header after a successful import. */
+    /** Saves only the renewed account token cookies after a successful import. */
     fun captureCookies() {
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         val raw = runCatching { manager.getCookie("$MAIN/") }.getOrNull().orEmpty()
@@ -69,15 +84,29 @@ object CustomLiveStreamSession {
             .map { it.trim() }
             .filter { pair ->
                 val name = pair.substringBefore("=").trim()
-                KEEP.any { it.equals(name, ignoreCase = true) } && pair.contains("=")
+                pair.contains("=") && TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) }
             }
             .filter { it.substringAfter("=").isNotBlank() }
-        val userPair = pairs.firstOrNull { it.startsWith("userUP=", ignoreCase = true) }
-            ?: return
-        val expiry = jwtExpiryMillis(userPair.substringAfter("="))
+        val chosenToken = pairs.firstOrNull { pair ->
+            pair.substringBefore("=").trim().equals("userUP", ignoreCase = true) &&
+                isAccountToken(pair.substringAfter("="))
+        }?.substringAfter("=")?.trim().orEmpty()
+        if (chosenToken.isBlank()) return
+
+        val expiry = jwtExpiryMillis(chosenToken)
         if (expiry > 0L) sessionExpiresAt = expiry
         lastRefreshAt = System.currentTimeMillis()
-        setKeySync(COOKIE_HEADER_KEY, pairs.joinToString("; "))
+
+        // Auto renewal only replaces token cookies. Device/profile cookies are not touched.
+        val cleanPairs = linkedMapOf<String, String>()
+        cleanPairs["userup"] = "userUP=$chosenToken"
+        val sessionValue = pairs.firstOrNull { pair ->
+            pair.substringBefore("=").trim().equals("sessionUserUP", ignoreCase = true)
+        }?.substringAfter("=")?.trim().orEmpty()
+        if (isAccountToken(sessionValue)) {
+            cleanPairs["sessionuserup"] = "sessionUserUP=$sessionValue"
+        }
+        setKeySync(COOKIE_HEADER_KEY, cleanPairs.values.joinToString("; "))
     }
 
     /**
@@ -89,19 +118,80 @@ object CustomLiveStreamSession {
         return hasSavedCookies()
     }
 
-    /** Re-installs the saved cookies before the provider makes any request. */
-    fun restoreCookies() {
-        val header = getKey<String>(COOKIE_HEADER_KEY, defVal = "").orEmpty()
-        if (header.isBlank()) return
-        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
-        val current = runCatching { manager.getCookie("$MAIN/") }.getOrNull().orEmpty()
-        if (current.split(";").any {
-                it.trim().startsWith("userUP=", ignoreCase = true) &&
-                    it.substringAfter("=").isNotBlank()
-            }
-        ) return
+    private fun currentSessionPairs(manager: CookieManager): List<Pair<String, String>> =
+        SESSION_URLS.flatMap { url ->
+            runCatching { manager.getCookie(url).orEmpty() }
+                .getOrDefault("")
+                .split(";")
+                .map { it.trim() }
+                .filter { it.contains("=") }
+                .map { pair ->
+                    pair.substringBefore("=").trim() to pair.substringAfter("=").trim()
+                }
+                .filter { (name, value) ->
+                    value.isNotBlank() && TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) }
+                }
+        }
 
-        header.split(";").map { it.trim() }.filter { it.contains("=") }.forEach { pair ->
+    private fun hasBadSessionState(pairs: List<Pair<String, String>>): Boolean {
+        val byName = LinkedHashMap<String, String>()
+        pairs.forEach { (name, value) ->
+            val key = name.lowercase()
+            val existing = byName[key]
+            if (existing != null && !existing.equals(value, ignoreCase = true)) return true
+            if (existing == null) byName[key] = value
+        }
+        val userToken = byName["userup"].orEmpty()
+        if (!isAccountToken(userToken)) return true
+        val sessionToken = byName["sessionuserup"]
+        if (sessionToken != null && !isAccountToken(sessionToken)) return true
+        return false
+    }
+
+    private fun expireSessionCookies(manager: CookieManager) {
+        TOKEN_COOKIES.forEach { name ->
+            SESSION_URLS.forEach { url ->
+                SESSION_DOMAINS.forEach { domain ->
+                    val attributes = buildList {
+                        add("$name=")
+                        if (domain != null) add("Domain=$domain")
+                        add("Path=/")
+                        add("Max-Age=0")
+                        add("Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                    }
+                    runCatching {
+                        manager.setCookie(url, attributes.joinToString("; "))
+                    }
+                }
+            }
+        }
+        runCatching { manager.flush() }
+    }
+
+    /** Re-installs only the saved token cookies before the provider makes any request. */
+    fun restoreCookies() {
+        val savedToken = savedUserToken()
+        if (savedToken.isBlank()) return
+        val tokenPairs = LinkedHashMap<String, String>()
+        savedCookieHeader().split(";").map { it.trim() }.filter { it.contains("=") }
+            .forEach { pair ->
+                val name = pair.substringBefore("=").trim()
+                val value = pair.substringAfter("=").trim()
+                val key = name.lowercase()
+                if (TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) } &&
+                    isAccountToken(value) && !tokenPairs.containsKey(key)
+                ) {
+                    val canonical = if (key == "userup") "userUP" else "sessionUserUP"
+                    tokenPairs[key] = "$canonical=$value"
+                }
+            }
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        val current = currentSessionPairs(manager)
+        if (current.isNotEmpty() && !hasBadSessionState(current)) return
+
+        // Replace only guest/expired token cookies. Device/profile cookies are left untouched.
+        expireSessionCookies(manager)
+        tokenPairs.values.forEach { pair ->
             runCatching {
                 manager.setCookie(
                     "$MAIN/",
@@ -112,11 +202,70 @@ object CustomLiveStreamSession {
         runCatching { manager.flush() }
     }
 
-    /** Current private cookie header, for an explicit user-triggered copy. Never logged. */
+    /** Removes broken restored state so a fresh import is not shadowed by a duplicate. */
+    fun clearStaleSessionCookies() {
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        val current = currentSessionPairs(manager)
+        if (current.isNotEmpty() && !hasBadSessionState(current)) return
+        expireSessionCookies(manager)
+    }
+
+    /** Current private cookie header, for internal use only. Never logged. */
     fun savedCookieHeader(): String =
         getKey<String>(COOKIE_HEADER_KEY, defVal = "").orEmpty()
 
-    fun hasSavedCookies(): Boolean = savedCookieHeader().contains("userUP=")
+    /** Exports the current inbuilt-browser token cookies in the importer's Netscape format. */
+    fun currentBrowserCookieNetscape(): String {
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return ""
+        val raw = runCatching { manager.getCookie("$MAIN/") }.getOrNull().orEmpty()
+        return netscapeFromCookieHeader(raw)
+    }
+
+    private fun netscapeFromCookieHeader(header: String): String {
+        val nowSeconds = System.currentTimeMillis() / 1000L
+        val tokens = LinkedHashMap<String, String>()
+        header.split(";").map { it.trim() }.filter { it.contains("=") }.forEach { pair ->
+            val name = pair.substringBefore("=").trim()
+            val value = pair.substringAfter("=").trim()
+            val key = name.lowercase()
+            if (TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) } &&
+                isAccountToken(value) && !tokens.containsKey(key)
+            ) {
+                tokens[key] = value
+            }
+        }
+        val userToken = tokens["userup"].orEmpty()
+        if (userToken.isBlank()) return ""
+
+        val rows = tokens.map { (key, value) ->
+            val canonical = if (key == "userup") "userUP" else "sessionUserUP"
+            val expiry = (jwtExpiryMillis(value) / 1000L).coerceAtLeast(nowSeconds + 3600L)
+            listOf(
+                DOMAIN,
+                "TRUE",
+                "/",
+                "TRUE",
+                expiry.toString(),
+                canonical,
+                value,
+            ).joinToString("\t")
+        }
+        return buildString {
+            append("# Netscape HTTP Cookie File\n")
+            rows.forEach { append(it).append('\n') }
+        }
+    }
+
+    private fun savedUserToken(): String =
+        savedCookieHeader().split(";")
+            .map { it.trim() }
+            .filter { it.startsWith("userUP=", ignoreCase = true) }
+            .map { it.substringAfter("=").trim() }
+            .firstOrNull { isAccountToken(it) }
+            .orEmpty()
+
+    /** A saved copy only counts as usable when it holds a live account token. */
+    fun hasSavedCookies(): Boolean = savedUserToken().isNotBlank()
 
     /** Drops the private cookie copy when the user replaces or clears the cookie URL. */
     fun clearSavedCookies() {

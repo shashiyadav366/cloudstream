@@ -5,6 +5,7 @@ import android.text.InputType
 import androidx.appcompat.app.AlertDialog
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.Coroutines.main
@@ -63,6 +64,7 @@ object CustomLiveStreamSettings {
             // immediately, the provider will retry with this URL the next time it is opened.
             CustomLiveStreamSession.cookieUrl = url
             CustomLiveStreamSession.clearSavedCookies()
+            CustomLiveStreamSession.clearStaleSessionCookies()
             CustomLiveStreamProvider.invalidateCaches()
 
             ioSafe {
@@ -70,6 +72,7 @@ object CustomLiveStreamSettings {
                     BrowserSessionBackup.importNetscapeCookieUrl(context, url)
                 }.getOrDefault(0)
                 CustomLiveStreamSession.captureCookies()
+                CustomLiveStreamRenewalWorker.enqueue(context)
                 main {
                     if (loaded > 0) showToast(R.string.custom_live_cookie_url_saved)
                     else showToast(R.string.custom_live_cookie_url_failed)

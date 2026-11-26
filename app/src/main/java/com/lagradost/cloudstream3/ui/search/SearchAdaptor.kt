@@ -111,11 +111,10 @@ class SearchAdapter(
         SearchResultBuilder.bind(clickCallback, item, position, holder.view.root)
         if (item is CardBadgeSearchResponse) {
             val density = holder.view.root.resources.displayMetrics.density
-            val widthScale = resView.itemWidth / (190f * density)
-            val heightScale = coverHeight / (140f * density)
-            val scale = (if (widthScale < heightScale) widthScale else heightScale)
-                .coerceIn(0.45f, 1.5f)
-            SearchResultBuilder.scalePublicCard(holder.view.root, scale)
+            SearchResultBuilder.scalePublicCard(
+                holder.view.root,
+                SearchResultBuilder.getPublicCardScale(resView.itemWidth, coverHeight, density),
+            )
         }
     }
 }

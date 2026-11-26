@@ -552,6 +552,11 @@ abstract class MainAPI {
 
     /** Main Url of the plugin that can be used directly in code or to be replaced using Clone site feature in settings */
     open var mainUrl = "NONE"
+
+    /** Label and endpoint pairs the provider uses to load its data. */
+    open val dataSources: List<Pair<String, String>>
+        get() = listOf(name to mainUrl)
+
     open var storedCredentials: String? = null
     open var canBeOverridden: Boolean = true
 

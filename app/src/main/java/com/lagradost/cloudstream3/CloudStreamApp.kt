@@ -24,6 +24,7 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeAsync
 import com.lagradost.cloudstream3.network.PhoneIdentitySettings
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.home.LIVE_CRICKET_EVENTS_PREF_KEY
@@ -90,6 +91,9 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
                 LiveEventScheduleWorker.enqueuePeriodicWork(this)
                 LiveEventScheduleWorker.enqueueImmediateRefresh(this)
             }
+            if (key == this@CloudStreamApp.getString(R.string.enable_custom_live_stream_key)) {
+                CustomLiveStreamRenewalWorker.enqueue(this)
+            }
         }
 
     private val promoActivityCallbacks = object : Application.ActivityLifecycleCallbacks {
@@ -139,6 +143,7 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
         // immediate worker here can load the same .cs3 files concurrently and make
         // their plugin load fail.
         LiveEventScheduleWorker.enqueuePeriodicWork(this)
+        CustomLiveStreamRenewalWorker.enqueue(this)
 
         // Automatic backups were removed in favour of manual backups only. Cancel any
         // periodic backup an older version may still have scheduled.
