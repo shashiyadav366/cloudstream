@@ -211,13 +211,13 @@ object CustomLiveStreamApi {
     private const val PLAYBACK_ORIGIN = "https://www.hotstar.com"
 
     private const val LIVE_CAPABILITIES =
-        """{"ads":["non_ssai"],"audio_channel":["stereo"],"container":["fmp4","fmp4br","ts"],"dvr":["short"],"dynamic_range":["sdr"],"encryption":["plain"],"ladder":["phone","web"],"package":["hls","dash"],"resolution":["sd","hd","fhd"],"video_codec":["h264"],"video_codec_non_secure":["h265","h264"]}"""
+        """{"ads":["non_ssai"],"audio_channel":["stereo"],"container":["fmp4","fmp4br","ts"],"dvr":["short"],"dynamic_range":["sdr","hdr10"],"encryption":["plain","widevine"],"ladder":["phone","web","tv"],"package":["hls","dash"],"resolution":["sd","hd","fhd","uhd"],"video_codec":["h264","h265"],"video_codec_non_secure":["h265","h264"]}"""
     private const val LIVE_DRM =
-        """{"hdcp_version":["HDCP_V2_2"],"widevine_security_level":["SW_SECURE_DECODE","SW_SECURE_CRYPTO"]}"""
+        """{"hdcp_version":["HDCP_V2_2","HDCP_V2_3"],"widevine_security_level":["HW_SECURE_DECODE","HW_SECURE_CRYPTO","HW_SECURE_ALL","SW_SECURE_DECODE","SW_SECURE_CRYPTO"]}"""
     private const val CAPABILITIES =
-        """{"ads":["non_ssai","ssai"],"audio_channel":["stereo"],"container":["fmp4","fmp4br","ts"],"dvr":["short"],"dynamic_range":["sdr"],"encryption":["widevine","plain"],"ladder":["web","tv","phone"],"package":["dash","hls"],"resolution":["sd","hd","fhd"],"video_codec":["h264","h265"],"video_codec_non_secure":["h264","h265"]}"""
+        """{"ads":["non_ssai","ssai"],"audio_channel":["stereo"],"container":["fmp4","fmp4br","ts"],"dvr":["short"],"dynamic_range":["sdr","hdr10"],"encryption":["widevine","plain"],"ladder":["web","tv","phone"],"package":["dash","hls"],"resolution":["sd","hd","fhd","uhd"],"video_codec":["h264","h265"],"video_codec_non_secure":["h264","h265"]}"""
     private const val DRM =
-        """{"hdcp_version":["HDCP_V2_2"],"widevine_security_level":["SW_SECURE_DECODE","SW_SECURE_CRYPTO"]}"""
+        """{"hdcp_version":["HDCP_V2_2","HDCP_V2_3"],"widevine_security_level":["HW_SECURE_DECODE","HW_SECURE_CRYPTO","HW_SECURE_ALL","SW_SECURE_DECODE","SW_SECURE_CRYPTO"]}"""
 
     /** Code → display name. Preferred feeds first so first play lands on a working mirror. */
     private val LANGUAGES = listOf(
