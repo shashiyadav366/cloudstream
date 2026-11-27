@@ -61,6 +61,7 @@ import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
 import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource
@@ -206,7 +207,9 @@ class CS3IPlayer : IPlayer {
     data class MediaItemSlice(
         val mediaItem: MediaItem,
         val durationUs: Long,
-        val drm: DrmMetadata? = null
+        val drm: DrmMetadata? = null,
+        /** DRM links can point at HLS or DASH; each needs its own MediaSource factory. */
+        val hls: Boolean = false,
     )
 
     data class DrmMetadata(
@@ -1580,9 +1583,15 @@ class CS3IPlayer : IPlayer {
                             )
                             .build(drmCallback)
 
-                        DashMediaSource.Factory(client)
-                            .setDrmSessionManagerProvider { manager }
-                            .createMediaSource(item.mediaItem)
+                        if (item.hls) {
+                            HlsMediaSource.Factory(client)
+                                .setDrmSessionManagerProvider { manager }
+                                .createMediaSource(item.mediaItem)
+                        } else {
+                            DashMediaSource.Factory(client)
+                                .setDrmSessionManagerProvider { manager }
+                                .createMediaSource(item.mediaItem)
+                        }
                     }
 
                     WIDEVINE_DRM_UUID.toJavaUuid(),
@@ -1601,9 +1610,15 @@ class CS3IPlayer : IPlayer {
                             )
                             .build(drmCallback)
 
-                        DashMediaSource.Factory(client)
-                            .setDrmSessionManagerProvider { manager }
-                            .createMediaSource(item.mediaItem)
+                        if (item.hls) {
+                            HlsMediaSource.Factory(client)
+                                .setDrmSessionManagerProvider { manager }
+                                .createMediaSource(item.mediaItem)
+                        } else {
+                            DashMediaSource.Factory(client)
+                                .setDrmSessionManagerProvider { manager }
+                                .createMediaSource(item.mediaItem)
+                        }
                     }
 
                     else -> {
@@ -2405,7 +2420,8 @@ return exoPlayerBuilder.build().apply {
                                 kty = link.kty,
                                 licenseUrl = link.licenseUrl,
                                 keyRequestParameters = link.keyRequestParameters,
-                            )
+                            ),
+                            hls = link.type == ExtractorLinkType.M3U8
                         )
                     )
                 }

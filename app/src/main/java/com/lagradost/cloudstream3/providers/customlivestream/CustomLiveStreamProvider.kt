@@ -13,9 +13,14 @@ import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newLiveSearchResponse
 import com.lagradost.cloudstream3.newLiveStreamLoadResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.browser.BrowserSettings
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -111,6 +116,7 @@ class CustomLiveStreamProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Live)
     override var lang = "en"
     override val hasMainPage = true
+    override val hasQuickSearch = true
     override val mainPage = listOf(MainPageData("Live TV", "live", true))
 
     /** Plugin-only cookie URL dialog; the browser has its own independent field. */
@@ -236,6 +242,28 @@ class CustomLiveStreamProvider : MainAPI() {
         return token
     }
 
+    /** Warm the short-lived signed-link cache so opening a search card is ready to play. */
+    private suspend fun preloadMediaLink(data: String) {
+        val count = runCatching {
+            CustomLiveStreamApi.resolveStreams(
+                data,
+                sessionToken(),
+                forceRefresh = true,
+            ).size
+        }.getOrDefault(0)
+        Log.i(TAG, "media preload links=$count data=${data.take(120)}")
+    }
+
+    /** Catalog browsing works with a guest session; an entitled account is used when present. */
+    private suspend fun mediaToken(): String {
+        val account = CustomLiveStreamApi.userToken()
+        if (account.isNotBlank() &&
+            !CustomLiveStreamApi.isExpiredToken(account) &&
+            !CustomLiveStreamApi.isGuestToken(account)
+        ) return account
+        return CustomLiveStreamApi.guestToken()
+    }
+
     private suspend fun channels(): List<CustomLiveStreamApi.LiveEvent> = coroutineScope {
         val now = System.currentTimeMillis()
         if (cachedChannels.isNotEmpty() && now - cachedChannelsAt < CHANNEL_TTL_MS) {
@@ -274,54 +302,156 @@ class CustomLiveStreamProvider : MainAPI() {
         if (CommonActivity.activity != null && consumeSetupPending()) {
             withContext(Dispatchers.Main) { providerSetupAction?.invoke() }
         }
-        val all = channels()
-        // First-source cards keep their category rows; public feed cards stay in their own row.
-        // All rows are horizontal.
-        val first = all.filterNot { CustomExtraLiveApi.isExtra(it.url) }
-        val public = all.filter { CustomExtraLiveApi.isExtra(it.url) }
-        val rows = buildList {
-            fun addRow(
-                name: String,
-                events: List<CustomLiveStreamApi.LiveEvent>,
-                badge: String = "",
-            ) {
-                if (events.isNotEmpty()) {
-                    val cards = events.map { event ->
-                        if (badge.isBlank()) {
-                            event.toSearchResponse()
-                        } else {
-                            event.toBadgeSearchResponse(badge)
-                        }
-                    }
-                    // This provider only exposes landscape cards; keep every row horizontal.
-                    add(HomePageList(name, cards, true))
-                }
+        return coroutineScope {
+            val mediaCall = async {
+                runCatching { CustomLiveStreamApi.fetchMediaCatalog(mediaToken()) }
+                    .onFailure { Log.i(TAG, "media catalog failed: ${it.javaClass.simpleName}") }
+                    .getOrDefault(emptyList())
             }
-            addRow("Live Cricket", first.filter { it.row() == "cricket" })
-            // Public feed cards use the team matchup badge design. Their URLs still identify
-            // them so live cards can start playback.
-            addRow("Public Live Events", public, badge = "LIVE")
-            addRow("Live Shows", first.filter { it.row() == "shows" })
-            addRow("Live TV", first.filter { it.row() == "tv" })
-            addRow("Live Sports", first.filter { it.row() == "sports" })
-            addRow("Live Vijay", first.filter { it.row() == "vijay" })
+            val all = channels()
+            val media = mediaCall.await()
+            // First-source cards keep their category rows; public feed cards stay in their own row.
+            // All rows are horizontal. Live row order is unchanged.
+            val first = all.filterNot { CustomExtraLiveApi.isExtra(it.url) }
+            val public = all.filter { CustomExtraLiveApi.isExtra(it.url) }
+            val rows = buildList {
+                fun addRow(
+                    name: String,
+                    events: List<CustomLiveStreamApi.LiveEvent>,
+                    badge: String = "",
+                ) {
+                    if (events.isNotEmpty()) {
+                        val cards = events.map { event ->
+                            if (badge.isBlank()) {
+                                event.toSearchResponse()
+                            } else {
+                                event.toBadgeSearchResponse(badge)
+                            }
+                        }
+                        // This provider only exposes landscape cards; keep every row horizontal.
+                        add(HomePageList(name, cards, true))
+                    }
+                }
+                addRow("Live Cricket", first.filter { it.row() == "cricket" })
+                // Public feed cards use the team matchup badge design. Their URLs still identify
+                // them so live cards can start playback.
+                addRow("Public Live Events", public, badge = "LIVE")
+                addRow("Live Shows", first.filter { it.row() == "shows" })
+                addRow("Live TV", first.filter { it.row() == "tv" })
+                addRow("Live Sports", first.filter { it.row() == "sports" })
+                addRow("Live Vijay", first.filter { it.row() == "vijay" })
+                fun addMediaRow(name: String, items: List<CustomLiveStreamApi.MediaItem>, landscape: Boolean) {
+                    items.takeIf { it.isNotEmpty() }?.let {
+                        add(HomePageList(name, it.map { item -> item.toSearchResponse() }, landscape))
+                    }
+                }
+
+                val catalog = media.filterNot { it.source == CustomLiveStreamApi.NEW_SOURCE }
+                media.filter { it.source == CustomLiveStreamApi.NEW_SOURCE }
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { addMediaRow("Brand New", it, landscape = false) }
+
+                val movies = catalog.filter { it.kind == CustomLiveStreamApi.MediaKind.MOVIE }
+                addMediaRow("New Hindi Movies", movies.filterNot { it.landscape }, landscape = false)
+                addMediaRow("Hindi Movies", movies.filter { it.landscape }, landscape = true)
+
+                val series = catalog.filter { it.kind == CustomLiveStreamApi.MediaKind.SERIES }
+                addMediaRow("New Hindi Shows", series.filterNot { it.landscape }, landscape = false)
+                addMediaRow("Hindi Shows", series.filter { it.landscape }, landscape = true)
+            }
+            Log.i(TAG, "main page rows=${rows.size} cards=${rows.sumOf { it.list.size }}")
+            newHomePageResponse(rows, false)
         }
-        Log.i(TAG, "main page rows=${rows.size} cards=${rows.sumOf { it.list.size }}")
-        return newHomePageResponse(rows, false)
     }
 
+    /** Typed search always mirrors Hotstar's explore page, without live-event fallback. */
     override suspend fun search(query: String): List<SearchResponse>? {
-        val all = channels()
-        if (query.isBlank()) return all.map { it.toSearchResponse() }
-        val needle = query.trim()
-        return all.filter { event ->
-            event.line1.contains(needle, ignoreCase = true) ||
-                event.line2.contains(needle, ignoreCase = true) ||
-                event.url.contains(needle, ignoreCase = true)
-        }.map { it.toSearchResponse() }
+        val trimmed = query.trim()
+        val token = mediaToken()
+        val media = runCatching {
+            if (trimmed.isBlank()) {
+                CustomLiveStreamApi.fetchMediaCatalog(token)
+            } else {
+                CustomLiveStreamApi.fetchExploreSearch(trimmed, token, verifyLinks = true)
+            }
+        }
+            .onFailure { Log.i(TAG, "explore search failed: ${it.javaClass.simpleName}") }
+            .getOrDefault(emptyList())
+        Log.i(TAG, "explore search query=$trimmed cards=${media.size}")
+        return media.map { it.toSearchResponse() }
+    }
+
+    /** As-you-type results come only from the same Hotstar explore search endpoint. */
+    override suspend fun quickSearch(query: String): List<SearchResponse>? {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        return runCatching {
+            CustomLiveStreamApi.fetchExploreSearch(trimmed, mediaToken())
+        }
+            .onFailure { Log.i(TAG, "quick explore search failed: ${it.javaClass.simpleName}") }
+            .getOrDefault(emptyList())
+            .map { it.toSearchResponse() }
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        val media = CustomLiveStreamApi.mediaFor(url)
+        if (media != null) {
+            val playUrl = CustomLiveStreamApi.watchUrl(url)
+            if (media.kind == CustomLiveStreamApi.MediaKind.MOVIE) {
+                preloadMediaLink(playUrl)
+                return newMovieLoadResponse(media.title, url, TvType.Movie, playUrl) {
+                    posterUrl = media.poster
+                    posterHeaders = CustomLiveStreamApi.imageHeaders()
+                    plot = media.subtitle
+                    sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
+                    comingSoon = false
+                }
+            }
+            if (media.kind == CustomLiveStreamApi.MediaKind.VIDEO) {
+                preloadMediaLink(playUrl)
+                return newLiveStreamLoadResponse(media.title, url, playUrl) {
+                    posterUrl = media.poster
+                    posterHeaders = CustomLiveStreamApi.imageHeaders()
+                    plot = media.subtitle
+                    comingSoon = false
+                }
+            }
+            val episodeData = runCatching {
+                CustomLiveStreamApi.fetchSeriesEpisodes(url, mediaToken())
+            }.getOrDefault(emptyList())
+            val episodes = episodeData.map { episode ->
+                newEpisode(
+                    episode.url,
+                    initializer = {
+                        name = episode.title
+                        this.episode = episode.number
+                        posterUrl = episode.poster
+                    },
+                    fix = false,
+                )
+            }.ifEmpty {
+                // Some cards expose only a show-level watch link. Keep them playable instead
+                // of letting an empty episode list mark the result as "Coming soon".
+                listOf(
+                    newEpisode(
+                        playUrl,
+                        initializer = {
+                            name = "Watch"
+                            posterUrl = media.poster
+                        },
+                        fix = false,
+                    ),
+                )
+            }
+            episodes.firstOrNull()?.let { preloadMediaLink(it.data) }
+            return newTvSeriesLoadResponse(media.title, url, TvType.TvSeries, episodes) {
+                posterUrl = media.poster
+                posterHeaders = CustomLiveStreamApi.imageHeaders()
+                plot = media.subtitle
+                sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
+                comingSoon = false
+            }
+        }
         if (CustomLiveStreamApi.isUpcoming(url)) {
             // A public card can stay on Home after its event goes live. Refresh the public
             // feed once so the old upcoming card opens the real stream instead of a
@@ -337,6 +467,7 @@ class CustomLiveStreamProvider : MainAPI() {
                 val dataUrl = "${CustomExtraLiveApi.PREFIX}${live.id}"
                 return newLiveStreamLoadResponse(live.title, url, dataUrl) {
                     posterUrl = live.poster
+                    posterHeaders = CustomLiveStreamApi.imageHeaders()
                     plot = live.subtitle
                 }
             }
@@ -345,6 +476,7 @@ class CustomLiveStreamProvider : MainAPI() {
             // Blank data marks the detail page as coming soon, so no play link is exposed.
             return newLiveStreamLoadResponse(title, url, "") {
                 posterUrl = event?.logo
+                posterHeaders = CustomLiveStreamApi.imageHeaders()
                 plot = event?.line1?.takeIf { it.isNotBlank() && it != "UPCOMING CRICKET" }
             }
         }
@@ -354,6 +486,7 @@ class CustomLiveStreamProvider : MainAPI() {
             val dataUrl = if (event != null) "${CustomExtraLiveApi.PREFIX}${event.id}" else url
             return newLiveStreamLoadResponse(title, url, dataUrl) {
                 posterUrl = event?.poster
+                posterHeaders = CustomLiveStreamApi.imageHeaders()
                 plot = event?.subtitle
             }
         }
@@ -366,6 +499,7 @@ class CustomLiveStreamProvider : MainAPI() {
             ?: "Live Stream"
         return newLiveStreamLoadResponse(title, url, url) {
             posterUrl = event?.logo
+            posterHeaders = CustomLiveStreamApi.imageHeaders()
         }
     }
 
@@ -436,6 +570,7 @@ class CustomLiveStreamProvider : MainAPI() {
             apiName = this@CustomLiveStreamProvider.name,
             type = TvType.Live,
             posterUrl = logo,
+            posterHeaders = CustomLiveStreamApi.imageHeaders(),
             badge = badge,
             teamLeftLogo = teamLeftLogo,
             teamRightLogo = teamRightLogo,
@@ -451,7 +586,33 @@ class CustomLiveStreamProvider : MainAPI() {
         val title = line2.ifBlank { line1 }
         return newLiveSearchResponse(title, url, TvType.Live, fix = false) {
             posterUrl = logo
+            posterHeaders = CustomLiveStreamApi.imageHeaders()
             sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
+        }
+    }
+
+    private fun CustomLiveStreamApi.MediaItem.toSearchResponse(): SearchResponse {
+        return when (kind) {
+            CustomLiveStreamApi.MediaKind.MOVIE ->
+                newMovieSearchResponse(title, url, TvType.Movie, fix = false) {
+                    posterUrl = poster
+                    posterHeaders = CustomLiveStreamApi.imageHeaders()
+                    sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
+                }
+
+            CustomLiveStreamApi.MediaKind.SERIES ->
+                newTvSeriesSearchResponse(title, url, TvType.TvSeries, fix = false) {
+                    posterUrl = poster
+                    posterHeaders = CustomLiveStreamApi.imageHeaders()
+                    sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
+                }
+
+            CustomLiveStreamApi.MediaKind.VIDEO ->
+                newLiveSearchResponse(title, url, TvType.Live, fix = false) {
+                    posterUrl = poster
+                    posterHeaders = CustomLiveStreamApi.imageHeaders()
+                    sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
+                }
         }
     }
 }

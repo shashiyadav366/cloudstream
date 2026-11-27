@@ -42,9 +42,10 @@ class BrowserTabState(
     var autoPlayTriggered by mutableStateOf(false)
     /** Direct stream links have no rendered webpage; show a native ready-to-play card instead. */
     var isDirectMedia by mutableStateOf(false)
-    /** License endpoint/headers captured from the page's own player requests. */
+    /** License endpoint/headers/scheme captured from the page's own player requests. */
     var drmLicenseUrl by mutableStateOf<String?>(null)
     var drmLicenseHeaders by mutableStateOf<Map<String, String>>(emptyMap())
+    var drmScheme by mutableStateOf<DrmScheme?>(null)
     /** Set only after the page/embed reports real playback; gates URL-only autoplay. */
     var playbackStartedAt by mutableStateOf(0L)
     /** Avoids writing the same site-player playback to Recently played more than once. */
@@ -204,6 +205,7 @@ class BrowserTabManager(context: Context) {
         tab.adRecoveryRetries = 0
         tab.drmLicenseUrl = null
         tab.drmLicenseHeaders = emptyMap()
+        tab.drmScheme = null
         tab.lastContentUrl = url
     }
 
@@ -521,6 +523,7 @@ class BrowserTabManager(context: Context) {
         tab.playbackStartedAt = 0L
         tab.drmLicenseUrl = null
         tab.drmLicenseHeaders = emptyMap()
+        tab.drmScheme = null
         tab.isLoading = false
         tab.progress = 100
         tab.canGoBack = false
@@ -555,6 +558,7 @@ class BrowserTabManager(context: Context) {
             tab.autoPlayTriggered = false
             tab.drmLicenseUrl = null
             tab.drmLicenseHeaders = emptyMap()
+            tab.drmScheme = null
         }
 
         override fun onPageFinished(url: String, title: String) {
@@ -606,12 +610,15 @@ class BrowserTabManager(context: Context) {
         }
 
         private fun applyLicense(media: DetectedMedia): DetectedMedia {
-            if (media.kind != MediaKind.DASH || media.drmKey != null ||
+            if (media.kind !in setOf(MediaKind.DASH, MediaKind.HLS) || media.drmKey != null ||
                 media.drmLicenseUrl != null || tab.drmLicenseUrl == null
             ) return media
             return media.copy(
                 drmLicenseUrl = tab.drmLicenseUrl,
                 drmLicenseHeaders = tab.drmLicenseHeaders,
+                drmScheme = media.drmScheme
+                    ?: tab.drmScheme
+                    ?: MediaSniffer.drmSchemeFromText(tab.drmLicenseUrl),
             )
         }
 
@@ -633,12 +640,20 @@ class BrowserTabManager(context: Context) {
             tab.detectedMedia = MediaSniffer.add(tab.detectedMedia, applyLicense(media))
         }
 
-        override fun onDrmLicense(url: String, headers: Map<String, String>) {
+        override fun onDrmLicense(url: String, headers: Map<String, String>, scheme: DrmScheme?) {
+            val detectedScheme = scheme ?: MediaSniffer.drmSchemeFromText(url)
             tab.drmLicenseUrl = url
             tab.drmLicenseHeaders = headers
+            tab.drmScheme = detectedScheme ?: tab.drmScheme
             tab.detectedMedia = tab.detectedMedia.map { media ->
-                if (media.kind == MediaKind.DASH && media.drmKey == null && media.drmLicenseUrl == null) {
-                    media.copy(drmLicenseUrl = url, drmLicenseHeaders = headers)
+                if (media.kind in setOf(MediaKind.DASH, MediaKind.HLS) &&
+                    media.drmKey == null && media.drmLicenseUrl == null
+                ) {
+                    media.copy(
+                        drmLicenseUrl = url,
+                        drmLicenseHeaders = headers,
+                        drmScheme = media.drmScheme ?: detectedScheme,
+                    )
                 } else media
             }
         }

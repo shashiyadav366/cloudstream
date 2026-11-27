@@ -806,6 +806,9 @@ object BrowserScreen : Screen {
                                 drmLicenseUrl = license,
                                 drmLicenseHeaders = effective.drmLicenseHeaders
                                     .ifEmpty { effective.headers },
+                                drmScheme = effective.drmScheme
+                                    ?: MediaSniffer.drmSchemeFromText(license)
+                                    ?: MediaSniffer.drmSchemeFromDash(bodyHead),
                             )
                         }
                     }

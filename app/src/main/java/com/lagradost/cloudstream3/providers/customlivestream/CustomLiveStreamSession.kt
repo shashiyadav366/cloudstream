@@ -4,6 +4,10 @@ import android.webkit.CookieManager
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKeySync
 import org.json.JSONObject
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.text.SimpleDateFormat
 
 /**
  * Provider-owned session storage.
@@ -28,6 +32,13 @@ object CustomLiveStreamSession {
     // Auto renewal only owns the account token cookies. Device/profile cookies are left untouched.
     private val TOKEN_COOKIES = listOf("userUP", "sessionUserUP")
     private const val MAX_AGE_SECONDS = 365L * 24 * 3600
+
+    private data class SubscriptionPlan(
+        val name: String,
+        val expiryText: String,
+        val expiryMillis: Long,
+        val adFree: Boolean,
+    )
 
     /** URL entered once by the user; stored only for this provider. */
     var cookieUrl: String
@@ -214,47 +225,111 @@ object CustomLiveStreamSession {
     fun savedCookieHeader(): String =
         getKey<String>(COOKIE_HEADER_KEY, defVal = "").orEmpty()
 
-    /** Exports the current inbuilt-browser token cookies in the importer's Netscape format. */
+    /** Exports every current inbuilt-browser cookie in the importer's Netscape format. */
     fun currentBrowserCookieNetscape(): String {
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return ""
-        val raw = runCatching { manager.getCookie("$MAIN/") }.getOrNull().orEmpty()
-        return netscapeFromCookieHeader(raw)
+        val headers = SESSION_URLS.map { url ->
+            runCatching { manager.getCookie(url) }.getOrDefault("").orEmpty()
+        }
+        return netscapeFromCookieHeaders(headers)
     }
 
-    private fun netscapeFromCookieHeader(header: String): String {
+    private fun netscapeFromCookieHeaders(headers: List<String>): String {
         val nowSeconds = System.currentTimeMillis() / 1000L
-        val tokens = LinkedHashMap<String, String>()
-        header.split(";").map { it.trim() }.filter { it.contains("=") }.forEach { pair ->
-            val name = pair.substringBefore("=").trim()
-            val value = pair.substringAfter("=").trim()
-            val key = name.lowercase()
-            if (TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) } &&
-                isAccountToken(value) && !tokens.containsKey(key)
-            ) {
-                tokens[key] = value
+        val cookies = LinkedHashMap<String, Pair<String, String>>()
+        headers.forEach { header ->
+            header.split(";").map { it.trim() }.filter { it.contains("=") }.forEach { pair ->
+                val name = pair.substringBefore("=").trim()
+                val value = pair.substringAfter("=").trim()
+                if (name.isBlank() || value.isBlank()) return@forEach
+                val key = name.lowercase(Locale.US)
+                val isToken = TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) }
+                if (isToken && !isAccountToken(value)) return@forEach
+                val existing = cookies[key]
+                if (existing == null || (isToken && !isAccountToken(existing.second))) {
+                    cookies[key] = name to value
+                }
             }
         }
-        val userToken = tokens["userup"].orEmpty()
+        val userToken = cookies["userup"]?.second.orEmpty()
         if (userToken.isBlank()) return ""
 
-        val rows = tokens.map { (key, value) ->
-            val canonical = if (key == "userup") "userUP" else "sessionUserUP"
-            val expiry = (jwtExpiryMillis(value) / 1000L).coerceAtLeast(nowSeconds + 3600L)
+        val tokenExpirySeconds =
+            (jwtExpiryMillis(userToken) / 1000L).coerceAtLeast(nowSeconds + 3600L)
+        val plan = bestSubscriptionPlan(userToken)
+        val expiryDate = plan?.expiryText?.substringBefore("T").takeUnless { it.isNullOrBlank() }
+            ?: utcDate(tokenExpirySeconds * 1000L)
+        val rows = cookies.values.map { (name, value) ->
+            val canonical = when (name.lowercase(Locale.US)) {
+                "userup" -> "userUP"
+                "sessionuserup" -> "sessionUserUP"
+                else -> name
+            }
             listOf(
                 DOMAIN,
                 "TRUE",
                 "/",
                 "TRUE",
-                expiry.toString(),
+                tokenExpirySeconds.toString(),
                 canonical,
                 value,
             ).joinToString("\t")
         }
         return buildString {
             append("# Netscape HTTP Cookie File\n")
+            if (!plan?.name.isNullOrBlank()) append("# Plan: ${plan.name}\n")
+            append("# Expiry: $expiryDate\n")
             rows.forEach { append(it).append('\n') }
         }
     }
+
+    private fun bestSubscriptionPlan(token: String): SubscriptionPlan? {
+        val subscriptions = jwtPayload(token)?.optJSONObject("subscriptions") ?: return null
+        val plans = ArrayList<SubscriptionPlan>()
+
+        fun scan(node: JSONObject, depth: Int) {
+            if (depth > 4) return
+            for (key in node.keys()) {
+                val value = node.opt(key) ?: continue
+                if (value !is JSONObject) continue
+                val status = value.optString("status", "")
+                val expiry = value.optString("expiry", "")
+                if (status.equals("S", ignoreCase = true) && expiry.isNotBlank()) {
+                    plans += SubscriptionPlan(
+                        name = key,
+                        expiryText = expiry,
+                        expiryMillis = parseIsoMillis(expiry),
+                        adFree = value.optString("showAds", "") == "0",
+                    )
+                }
+                scan(value, depth + 1)
+            }
+        }
+        scan(subscriptions, 0)
+        return plans.sortedWith(
+            compareByDescending<SubscriptionPlan> { it.adFree }
+                .thenByDescending { it.expiryMillis },
+        ).firstOrNull()
+    }
+
+    private fun parseIsoMillis(value: String): Long {
+        for (pattern in listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        )) {
+            runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.parse(value)?.time
+            }.getOrNull()?.let { return it }
+        }
+        return 0L
+    }
+
+    private fun utcDate(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(millis))
 
     private fun savedUserToken(): String =
         savedCookieHeader().split(";")

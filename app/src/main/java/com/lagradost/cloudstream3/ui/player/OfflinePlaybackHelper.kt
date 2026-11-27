@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
 import com.lagradost.cloudstream3.ui.browser.BrowserUrls
 import com.lagradost.cloudstream3.ui.browser.CompanionAudio
 import com.lagradost.cloudstream3.ui.browser.DetectedMedia
+import com.lagradost.cloudstream3.ui.browser.DrmScheme
 import com.lagradost.cloudstream3.ui.browser.HostedLinkResolver
 import com.lagradost.cloudstream3.ui.browser.MediaKind
 import com.lagradost.cloudstream3.ui.browser.MediaSniffer
@@ -28,6 +29,7 @@ import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE_BACKUP
+import com.lagradost.cloudstream3.utils.PLAYREADY_DRM_UUID
 import com.lagradost.cloudstream3.utils.STANDALONE_MEDIA_API_NAME
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -65,6 +67,7 @@ class BrowserMediaLinkGenerator(
     private val headers: Map<String, String>,
     private val quality: Int,
     private val drmKey: String?,
+    private val drmScheme: DrmScheme? = null,
     private val drmLicenseUrl: String? = null,
     private val drmLicenseHeaders: Map<String, String> = emptyMap(),
     private val audioTracks: List<CompanionAudio> = emptyList(),
@@ -134,6 +137,12 @@ class BrowserMediaLinkGenerator(
         val clearKey = if (parts?.size == 2) {
             runCatching { hexToBase64Url(parts[0]) to hexToBase64Url(parts[1]) }.getOrNull()
         } else null
+        // ClearKey with explicit kid/key is handled below. A ClearKey license URL without key
+        // material has no local key callback, so keep the existing license-server fallback.
+        val licenseUuid = when (drmScheme) {
+            DrmScheme.PLAYREADY -> PLAYREADY_DRM_UUID
+            else -> WIDEVINE_DRM_UUID
+        }
 
         if (clearKey != null) {
             callback(
@@ -164,7 +173,7 @@ class BrowserMediaLinkGenerator(
                     name = name,
                     url = playableUrl,
                     type = type,
-                    uuid = WIDEVINE_DRM_UUID,
+                    uuid = licenseUuid,
                 ) {
                     this.headers = playableHeaders
                     this.quality = quality
@@ -243,6 +252,7 @@ object OfflinePlaybackHelper {
         val headers: Map<String, String>,
         val quality: Int,
         val drmKey: String? = null,
+        val drmScheme: DrmScheme? = null,
         val drmLicenseUrl: String? = null,
         val drmLicenseHeaders: Map<String, String> = emptyMap(),
         /** Companion audio must be cached too, or Continue Watching reopens a silent video. */
@@ -371,6 +381,7 @@ object OfflinePlaybackHelper {
                 headers = headers,
                 quality = quality,
                 drmKey = media.drmKey,
+                drmScheme = media.drmScheme,
                 drmLicenseUrl = media.drmLicenseUrl,
                 drmLicenseHeaders = media.drmLicenseHeaders,
                 audioTracks = companionAudio,
@@ -389,6 +400,7 @@ object OfflinePlaybackHelper {
                     headers = headers,
                     quality = quality,
                     drmKey = media.drmKey,
+                    drmScheme = media.drmScheme,
                     drmLicenseUrl = media.drmLicenseUrl,
                     drmLicenseHeaders = media.drmLicenseHeaders,
                     audioTracks = companionAudio,
@@ -976,6 +988,7 @@ object OfflinePlaybackHelper {
                     headers = cached.headers,
                     quality = cached.quality,
                     drmKey = cached.drmKey,
+                    drmScheme = cached.drmScheme,
                     drmLicenseUrl = cached.drmLicenseUrl,
                     drmLicenseHeaders = cached.drmLicenseHeaders,
                     audioTracks = cached.audioTracks,

@@ -4,9 +4,13 @@ import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.PLAYREADY_DRM_UUID
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
+import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -15,6 +19,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
@@ -91,6 +96,13 @@ object CustomLiveStreamApi {
 
     private data class RawResult(val code: Int, val text: String, val headers: Headers)
 
+    private data class CatalogBundle(
+        val movies: List<MediaItem>,
+        val series: List<MediaItem>,
+        val searched: List<MediaItem>,
+        val newItems: List<MediaItem>,
+    )
+
     private suspend fun rawCall(
         url: String,
         headers: Map<String, String>,
@@ -137,6 +149,22 @@ object CustomLiveStreamApi {
         "$MAIN/api/internal/bff/v2/slugs/in/browse/editorial/best-in-sports/6517"
     private const val SEARCH_API = "$MAIN/api/internal/bff/v2/pages/search"
     private const val EXPLORE_API = "$MAIN/api/internal/bff/v2/slugs/in/explore"
+    private const val MOVIES_WEB_PATH = "/in/browse/category/hindi/5710"
+    private const val SERIES_WEB_PATH = "/in/studios/specials/1260037749"
+    private const val ORIGINALS_WEB_PATH = "/in/browse/editorial/must-watch-originals/1271391331"
+    private const val NEW_WEB_PATH =
+        "/in/browse/reco-editorial/new-on-jiohotstar/tp-ed_CJE3EAEaAQI"
+    private const val MOVIES_PAGE_API = "$MAIN/api/internal/bff/v2/slugs$MOVIES_WEB_PATH"
+    private const val SHOWS_PAGE_API = "$MAIN/api/internal/bff/v2/slugs$SERIES_WEB_PATH"
+    private const val ORIGINALS_PAGE_API = "$MAIN/api/internal/bff/v2/slugs$ORIGINALS_WEB_PATH"
+    private const val NEW_PAGE_API = "$MAIN/api/internal/bff/v2/slugs$NEW_WEB_PATH"
+    const val NEW_SOURCE = "new-on-jiohotstar"
+    private const val MOVIES_EXTRA_WEB_PATH = "/in/movies"
+    private const val SHOWS_EXTRA_WEB_PATH = "/in/shows"
+    private const val MOVIES_EXTRA_API = "$MAIN/api/internal/bff/v2/pages/movies"
+    private const val SHOWS_EXTRA_API = "$MAIN/api/internal/bff/v2/pages/shows"
+    private const val DETAIL_API = "$MAIN/api/internal/bff/v2/pages/detail"
+    private const val HINDI_LANGUAGE = "hin"
     private const val BFF_BASE = "$MAIN/api/internal/bff"
     private const val API_TEMPLATE =
         "$MAIN/api/internal/bff/v2/slugs/in/%s/watch"
@@ -170,8 +198,33 @@ object CustomLiveStreamApi {
 
     private const val MIN_EVENTS = 4
     private const val MAX_MORE_PAGES = 20
+    private const val MAX_EPISODE_PAGES = 300
 
     private val CATEGORY_SEARCH_QUERIES = listOf("live show", "live tv", "football")
+    private val HINDI_CATALOG_QUERIES = buildList {
+        addAll(
+            listOf(
+                "hindi movies", "hindi shows", "hindi web series", "hindi series",
+                "bollywood movies", "hindi films",
+            ),
+        )
+        addAll(
+            listOf(
+                "hindi", "bollywood", "indian", "movie", "movies", "film", "films",
+                "show", "shows", "series", "web series", "original", "originals",
+                "hotstar specials", "new hindi", "popular hindi", "trending hindi",
+                "top rated hindi",
+            ),
+        )
+        addAll(
+            listOf(
+                "action", "comedy", "drama", "romance", "thriller", "horror",
+                "crime", "family", "mystery", "adventure",
+            ).map { "$it hindi" },
+        )
+        addAll((2020..2025).map { "$it hindi" })
+        addAll(('a'..'z').map { "$it hindi" })
+    }.distinct()
     private val SEARCH_QUERIES = listOf(
         "Live",
         "live show",
@@ -180,8 +233,9 @@ object CustomLiveStreamApi {
         "bbhin",
     )
     private val CARD_KEYS = listOf(
-        "horizontal_content_card", "vertical_content_card", "content_card", "card",
-        "search_horizontal_content_card", "search_vertical_content_card",
+        "horizontal_content_card", "vertical_content_card", "vertical_content_poster",
+        "content_card", "card", "search_horizontal_content_card",
+        "search_vertical_content_card",
     )
     private val UPCOMING_QUERY = "Upcoming cricket match"
     private val UPCOMING_SKIP_RE = Regex(
@@ -202,8 +256,12 @@ object CustomLiveStreamApi {
     private val PAGE_SLUG_REGEX = Regex(
         "\"page_slug\"\\s*:\\s*\"(/in/(?:shows|tv|news|sports|channels)/[^\"]+(?:/live)?/watch[^\"]*)\""
     )
+    private val MEDIA_EPISODE_SLUG_REGEX = Regex(
+        "\"page_slug\"\\s*:\\s*\"(/in/shows/[^\"]+/watch[^\"]*)\""
+    )
     private val TITLE_REGEX = Regex("\"title\"\\s*:\\s*\"([^\"]{2,120})\"")
     private val IMAGE_SRC_REGEX = Regex("\"image\"\\s*:\\s*\\{\\s*\"src\"\\s*:\\s*\"([^\"]+)\"")
+    private val CLIP_URL_REGEX = Regex("""(^|/)clips?(/|$)""")
 
     // Client identity used on the stream request itself.
     private const val PLAYBACK_UA = "Hotstar;in.startv.hotstar/25.02.24.8.11169(Android/15)"
@@ -244,6 +302,27 @@ object CustomLiveStreamApi {
         val teamRightLogo: String = "",
         val teamLeftName: String = "",
         val teamRightName: String = "",
+        val playable: Boolean = true,
+        val landscape: Boolean = false,
+    )
+
+    enum class MediaKind { MOVIE, SERIES, VIDEO }
+
+    data class MediaItem(
+        val title: String,
+        val url: String,
+        val poster: String,
+        val kind: MediaKind,
+        val subtitle: String = "",
+        val source: String = "",
+        val landscape: Boolean = false,
+    )
+
+    data class MediaEpisode(
+        val title: String,
+        val url: String,
+        val number: Int,
+        val poster: String = "",
     )
 
     private data class MoreRequest(
@@ -258,8 +337,18 @@ object CustomLiveStreamApi {
     /** Last fetched events, used by load() to keep the title/poster of a result. */
     private val eventByUrl = ConcurrentHashMap<String, LiveEvent>()
     private val upcomingByUrl = ConcurrentHashMap<String, LiveEvent>()
+    private val mediaByUrl = ConcurrentHashMap<String, MediaItem>()
+    private var mediaCatalog: List<MediaItem> = emptyList()
+    private var mediaCatalogAt = 0L
 
     fun eventFor(url: String): LiveEvent? = eventByUrl[url]
+
+    fun mediaFor(url: String): MediaItem? = mediaByUrl[url]
+
+    fun watchUrl(url: String): String {
+        val clean = url.substringBefore("?").trim().trimEnd('/')
+        return if (clean.endsWith("/watch", ignoreCase = true)) clean else "$clean/watch"
+    }
 
     fun isUpcoming(url: String): Boolean = url.startsWith(UPCOMING_PREFIX, ignoreCase = true)
 
@@ -279,6 +368,12 @@ object CustomLiveStreamApi {
     /** Lets the provider register events discovered by other sources in the same card list. */
     fun rememberEvents(events: List<LiveEvent>) {
         events.forEach { eventByUrl[it.url] = it }
+    }
+
+    private fun rememberMedia(items: List<MediaItem>) {
+        items.forEach { mediaByUrl[it.url] = it }
+        // The canonical watch URL points at the same metadata as the detail URL.
+        items.forEach { mediaByUrl[watchUrl(it.url)] = it }
     }
 
     private fun encode(value: String): String =
@@ -306,6 +401,12 @@ object CustomLiveStreamApi {
         put("Pragma", "no-cache")
         put("Cache-Control", "no-cache")
     }
+
+    /** Hotstar's image CDN stalls plain OkHttp clients, so cards use a browser identity. */
+    fun imageHeaders(): Map<String, String> = mapOf(
+        "User-Agent" to WEB_UA,
+        "Referer" to "$MAIN/",
+    )
 
     private fun webHeaders(token: String, encodedQuery: String): Map<String, String> = buildMap {
         put("User-Agent", WEB_UA)
@@ -777,17 +878,27 @@ object CustomLiveStreamApi {
         return result
     }
 
-    private fun collectFromItems(items: JSONArray, liveOnly: Boolean): List<LiveEvent> {
+    private fun collectFromItems(
+        items: JSONArray,
+        liveOnly: Boolean,
+        language: String? = null,
+        excludeEnglish: Boolean = false,
+    ): List<LiveEvent> {
         val data = JSONObject().put("items", items)
         val wrapper = JSONObject().put("widget", JSONObject().put("data", data))
         val spaces = JSONObject().put(
             "pg",
             JSONObject().put("widget_wrappers", JSONArray().put(wrapper)),
         )
-        return collectEvents(spaces, liveOnly)
+        return collectEvents(spaces, liveOnly, language, excludeEnglish)
     }
 
-    private fun collectEvents(spaces: JSONObject, liveOnly: Boolean = false): List<LiveEvent> {
+    private fun collectEvents(
+        spaces: JSONObject,
+        liveOnly: Boolean = false,
+        language: String? = null,
+        excludeEnglish: Boolean = false,
+    ): List<LiveEvent> {
         val seen = HashSet<String>()
         val result = ArrayList<LiveEvent>()
         val itemKeys = listOf("items", "cards", "assets", "tray", "content", "data")
@@ -812,9 +923,17 @@ object CustomLiveStreamApi {
                         }
                     }
                 }
+                // Search featured cards (for example a movie's own "Thanal" header) live on
+                // the widget itself, not inside an items array.
+                candidates.add(wData)
                 for (item in candidates) {
+                    if (excludeEnglish && isEnglishCard(item)) continue
+                    if (language != null && !cardLanguage(item).equals(language, ignoreCase = true)) {
+                        continue
+                    }
                     val event = extractEvent(item) ?: continue
                     if (event.line1.isBlank() || event.line2.isBlank() || event.url.isBlank()) continue
+                    if (!event.playable) continue
                     if (liveOnly && !isLiveCandidate(item, event)) continue
                     if (!seen.add(event.url)) continue
                     result.add(event)
@@ -824,11 +943,466 @@ object CustomLiveStreamApi {
         return result
     }
 
+    // ---------------------------------------------------------- movies / series
+
+    private fun mediaQueryParams(query: String): String =
+        "client_capabilities=" + encode(CAPABILITIES) +
+            "&drm_parameters=" + encode(DRM) +
+            "&request_features=consent_supported&lang=eng" +
+            "&search_query=" + encodeQuery(query)
+
+    private fun toMediaItem(
+        event: LiveEvent,
+        forcedKind: MediaKind? = null,
+        allowVideo: Boolean = false,
+        includeAllSlugs: Boolean = false,
+        source: String = "",
+    ): MediaItem? {
+        val clean = event.url.substringBefore("?").trim().trimEnd('/')
+        if (clean.isBlank() || event.logo.isBlank()) return null
+        if (!includeAllSlugs && (
+                "/live/" in clean || "/highlights" in clean ||
+                    "/news/" in clean || "/video/" in clean
+            )
+        ) return null
+        val kind = forcedKind ?: when {
+            "/movies/" in clean -> MediaKind.MOVIE
+            "/shows/" in clean -> MediaKind.SERIES
+            allowVideo -> MediaKind.VIDEO
+            else -> return null
+        }
+        val title = event.line2.ifBlank { event.line1 }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (title.isBlank()) return null
+        val subtitle = event.line1.takeIf { it.isNotBlank() && it != title }.orEmpty()
+        return MediaItem(title, clean, event.logo, kind, subtitle, source, event.landscape)
+    }
+
+    private suspend fun fetchMediaPage(
+        endpoint: String,
+        token: String,
+        kind: MediaKind?,
+        query: String,
+        refererPath: String? = null,
+        source: String = "",
+        language: String? = HINDI_LANGUAGE,
+        allowVideo: Boolean = false,
+        includeAllSlugs: Boolean = false,
+        followMore: Boolean = false,
+        excludeEnglish: Boolean = false,
+    ): List<MediaItem> {
+        val path = refererPath ?: if (kind == MediaKind.MOVIE) {
+            MOVIES_WEB_PATH
+        } else {
+            SERIES_WEB_PATH
+        }
+        val referer = "$MAIN$path"
+        val headers = webHeaders(token, encodeQuery(query)) + mapOf(
+            "Referer" to referer,
+            "Origin" to MAIN,
+        )
+        val payload = fetchJson(
+            "$endpoint?${mediaQueryParams(query)}",
+            headers,
+            label = "media catalog",
+        ) ?: return emptyList()
+        val spaces = extractSpaces(payload.json) ?: return emptyList()
+        val found = LinkedHashMap<String, MediaItem>()
+
+        fun add(events: List<LiveEvent>) {
+            for (event in events) {
+                val item = toMediaItem(
+                    event,
+                    kind,
+                    allowVideo = allowVideo,
+                    includeAllSlugs = includeAllSlugs,
+                    source = source,
+                ) ?: continue
+                found.putIfAbsent(if (item.landscape) "${item.url}|wide" else item.url, item)
+            }
+        }
+
+        add(collectEvents(spaces, language = language, excludeEnglish = excludeEnglish))
+
+        // Editorial rows such as "Brand New" expose every remaining card through
+        // more_grid_items_url. Follow that chain so the row is not limited to the first page.
+        if (followMore) {
+            val queue = ArrayList<String>()
+            for (spaceName in spaces.keys()) {
+                val wrappers = spaces.optJSONObject(spaceName)?.optJSONArray("widget_wrappers")
+                    ?: continue
+                for (i in 0 until wrappers.length()) {
+                    val wData = wrappers.optJSONObject(i)
+                        ?.optJSONObject("widget")
+                        ?.optJSONObject("data")
+                        ?: continue
+                    val more = firstString(wData, "more_grid_items_url")
+                        .ifBlank { firstString(wrappers.optJSONObject(i)?.optJSONObject("widget"), "more_grid_items_url") }
+                    if (more.isNotBlank()) queue.add(more)
+                }
+            }
+            var index = 0
+            var pages = 0
+            while (index < queue.size && pages < MAX_MORE_PAGES) {
+                val request = queue[index++]
+                pages++
+                val full = when {
+                    request.startsWith("http", ignoreCase = true) -> request
+                    request.startsWith("/api/internal/bff") -> "$MAIN$request"
+                    request.startsWith("/") -> "$BFF_BASE$request"
+                    else -> request
+                }
+                val moreJson = fetchJson(full, headers, label = "media more") ?: continue
+                val wrapper = moreJson.json.optJSONObject("success")?.optJSONObject("widget_wrapper")
+                val widget = wrapper?.optJSONObject("widget")
+                val data = moreJson.json.optJSONObject("data")
+                    ?: widget?.optJSONObject("data")
+                    ?: moreJson.json.optJSONObject("success")?.optJSONObject("data")
+                    ?: continue
+                val items = data.optJSONArray("items") ?: continue
+                add(
+                    collectFromItems(
+                        items,
+                        liveOnly = false,
+                        language = language,
+                        excludeEnglish = excludeEnglish,
+                    ),
+                )
+                val next = firstString(data, "more_grid_items_url")
+                    .ifBlank { firstString(widget, "more_grid_items_url") }
+                if (next.isNotBlank()) queue.add(next)
+            }
+        }
+        return found.values.toList()
+    }
+
+    /** Full catalog rows are fetched once and cached briefly; search stays live per query. */
+    suspend fun fetchMediaCatalog(token: String, force: Boolean = false): List<MediaItem> {
+        val now = System.currentTimeMillis()
+        if (!force && mediaCatalog.isNotEmpty() && now - mediaCatalogAt < 6 * 3600_000L) {
+            return mediaCatalog
+        }
+        val bundle: CatalogBundle = coroutineScope {
+            // Every source is mixed; the slug decides whether a card is a movie or a show.
+            val pageCalls = listOf(
+                async {
+                    runCatching {
+                        fetchMediaPage(
+                            MOVIES_PAGE_API,
+                            token,
+                            null,
+                            "movie",
+                            MOVIES_WEB_PATH,
+                            excludeEnglish = true,
+                        )
+                    }.getOrDefault(emptyList())
+                },
+                async {
+                    runCatching {
+                        fetchMediaPage(
+                            MOVIES_EXTRA_API,
+                            token,
+                            null,
+                            "movie",
+                            MOVIES_EXTRA_WEB_PATH,
+                            excludeEnglish = true,
+                        )
+                    }.getOrDefault(emptyList())
+                },
+                async {
+                    runCatching {
+                        fetchMediaPage(
+                            SHOWS_PAGE_API,
+                            token,
+                            null,
+                            "series",
+                            SERIES_WEB_PATH,
+                            excludeEnglish = true,
+                        )
+                    }.getOrDefault(emptyList())
+                },
+                async {
+                    runCatching {
+                        fetchMediaPage(
+                            SHOWS_EXTRA_API,
+                            token,
+                            null,
+                            "series",
+                            SHOWS_EXTRA_WEB_PATH,
+                            excludeEnglish = true,
+                        )
+                    }.getOrDefault(emptyList())
+                },
+                async {
+                    runCatching {
+                        fetchMediaPage(
+                            ORIGINALS_PAGE_API,
+                            token,
+                            null,
+                            "original",
+                            ORIGINALS_WEB_PATH,
+                            excludeEnglish = true,
+                        )
+                    }.getOrDefault(emptyList())
+                },
+                async {
+                    runCatching {
+                        fetchMediaPage(
+                            NEW_PAGE_API,
+                            token,
+                            null,
+                            "new",
+                            NEW_WEB_PATH,
+                            source = NEW_SOURCE,
+                            language = HINDI_LANGUAGE,
+                            excludeEnglish = true,
+                            allowVideo = true,
+                            includeAllSlugs = true,
+                            followMore = true,
+                        )
+                    }.getOrDefault(emptyList())
+                },
+            )
+            // Keep the broad discovery sweep gentle on the CDN.
+            val searchGate = Semaphore(6)
+            val searchCalls = HINDI_CATALOG_QUERIES.map { query ->
+                async {
+                    searchGate.acquire()
+                    try {
+                        runCatching { fetchMediaSearch(query, token) }
+                            .getOrDefault(emptyList())
+                    } finally {
+                        searchGate.release()
+                    }
+                }
+            }
+            val pages = pageCalls.awaitAll().flatten()
+            val catalog = pages.filterNot { it.source == NEW_SOURCE }
+            val newCards = pages.filter { it.source == NEW_SOURCE }
+            val found = searchCalls.awaitAll().flatten()
+            CatalogBundle(
+                movies = catalog.filter { it.kind == MediaKind.MOVIE },
+                series = catalog.filter { it.kind == MediaKind.SERIES },
+                searched = found,
+                newItems = newCards,
+            )
+        }
+        val (movies, series, searched, newItems) = bundle
+        val merged = LinkedHashMap<String, MediaItem>()
+        (movies + series + searched + newItems).forEach { item ->
+            // Keep both artwork variants of the same title so the vertical and wide rows can
+            // each show the artwork Hotstar actually returned for them.
+            merged.putIfAbsent(if (item.landscape) "${item.url}|wide" else item.url, item)
+        }
+        val result = merged.values.toList()
+        Log.i(
+            TAG,
+            "media catalog movies=${movies.size} series=${series.size} " +
+                "searched=${searched.size} new=${newItems.size} total=${result.size}",
+        )
+        if (result.isNotEmpty()) {
+            mediaCatalog = result
+            mediaCatalogAt = now
+            rememberMedia(result)
+        }
+        return result
+    }
+
+    /** User-typed search over the same movie/series catalog. */
+    suspend fun fetchMediaSearch(query: String, token: String): List<MediaItem> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val q = encodeQuery(trimmed)
+        val headers = webHeaders(token, q) + mapOf(
+            "Referer" to "$MAIN/in/explore?search_query=$q",
+            "Origin" to MAIN,
+        )
+        val url = "$SEARCH_API?slug=in&slug=explore&${mediaQueryParams(trimmed)}"
+        val payload = fetchJson(url, headers, label = "media search") ?: return emptyList()
+        val spaces = extractSpaces(payload.json) ?: return emptyList()
+        val found = collectEvents(spaces, language = HINDI_LANGUAGE, excludeEnglish = true)
+            .filterNot { isClipUrl(it.url) }
+            .mapNotNull { toMediaItem(it) }
+        rememberMedia(found)
+        return found
+    }
+
+    /**
+     * Exact user search over Hotstar's explore endpoint. Unlike catalog discovery this keeps
+     * every playable card the page returns, including sports/video results, while dropping
+     * English originals. It is used by both provider search and as-you-type search.
+     */
+    suspend fun fetchExploreSearch(
+        query: String,
+        token: String,
+        verifyLinks: Boolean = false,
+    ): List<MediaItem> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val q = encodeQuery(trimmed)
+        val headers = webHeaders(token, q) + mapOf(
+            "Referer" to "$MAIN/in/explore?search_query=$q",
+            "Origin" to MAIN,
+        )
+        val url = "$SEARCH_API?slug=in&slug=explore&${mediaQueryParams(trimmed)}"
+        val payload = fetchJson(url, headers, label = "explore search") ?: return emptyList()
+        val spaces = extractSpaces(payload.json) ?: return emptyList()
+        val found = LinkedHashMap<String, MediaItem>()
+        for (event in collectEvents(spaces, excludeEnglish = true)) {
+            if (isClipUrl(event.url)) continue
+            val item = toMediaItem(
+                event,
+                allowVideo = true,
+                includeAllSlugs = true,
+            ) ?: continue
+            if (item.kind == MediaKind.VIDEO && "/watch" !in item.url) continue
+            found.putIfAbsent(item.url, item)
+        }
+        val result = found.values.toList()
+        rememberMedia(result)
+        // A guest probe always hits the login wall for premium movies, so only verify with a
+        // real account session. Guest browsing still shows the genuine explore cards.
+        return if (verifyLinks && !isGuestToken(token)) keepPlayable(result, token) else result
+    }
+
+    /** Drops cards whose watch API cannot return a link, so search never offers dead cards. */
+    private suspend fun keepPlayable(
+        items: List<MediaItem>,
+        token: String,
+    ): List<MediaItem> = coroutineScope {
+        if (items.isEmpty()) return@coroutineScope emptyList()
+        val gate = Semaphore(8)
+        val checked = items.map { item ->
+            async {
+                gate.acquire()
+                try {
+                    val links = withTimeoutOrNull(6_000L) {
+                        resolveStreams(watchUrl(item.url), token)
+                    }.orEmpty()
+                    item to links.isNotEmpty()
+                } finally {
+                    gate.release()
+                }
+            }
+        }.awaitAll()
+        val playable = checked.filter { it.second }.map { it.first }
+        Log.i(
+            TAG,
+            "explore playable ${playable.size}/${items.size}",
+        )
+        playable
+    }
+
+    /** Episode cards come from the detail page; their watch slugs resolve through the same BFF. */
+    suspend fun fetchSeriesEpisodes(url: String, token: String): List<MediaEpisode> {
+        val contentId = Regex("/in/shows/[^/]+/(\\d+)").find(url)?.groupValues?.get(1)
+            ?: return emptyList()
+        val query = "series"
+        val headers = webHeaders(token, encodeQuery(query)) + mapOf(
+            "Referer" to "$MAIN/in/shows/$contentId",
+            "Origin" to MAIN,
+        )
+        val payload = fetchJson(
+            "$DETAIL_API?content_id=$contentId&${mediaQueryParams(query)}",
+            headers,
+            label = "series detail",
+        ) ?: return emptyList()
+        val result = ArrayList<MediaEpisode>()
+        val seen = HashSet<String>()
+
+        fun addEpisodes(raw: String) {
+            for (match in MEDIA_EPISODE_SLUG_REGEX.findAll(raw)) {
+                val slug = match.groupValues[1].substringBefore("?")
+                val parts = slug.trim('/').split('/')
+                // Show-level watch links end after the content id; episode links add an episode id.
+                if (parts.size < 7 || parts.last() != "watch") continue
+                val episodeUrl = "$MAIN$slug"
+                if (!seen.add(episodeUrl)) continue
+                val start = maxOf(0, match.range.first - 2500)
+                val chunk = raw.substring(start, match.range.first)
+                val title = TITLE_REGEX.findAll(chunk).lastOrNull()?.groupValues?.get(1)
+                    ?.replace(Regex("\\s+"), " ")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: parts[parts.lastIndex - 2].replace('-', ' ')
+                val poster = CLOUDINARY_ID_REGEX.find(
+                    chunk.replace("\\/", "/"),
+                )?.value?.let(::posterFromSrc).orEmpty()
+                result += MediaEpisode(
+                    title = title,
+                    url = episodeUrl,
+                    number = result.size + 1,
+                    poster = poster,
+                )
+            }
+        }
+
+        fun absolute(request: String): String = when {
+            request.startsWith("http", ignoreCase = true) -> request
+            request.startsWith("/api/internal/bff") -> "$MAIN$request"
+            request.startsWith("/") -> "$BFF_BASE$request"
+            else -> request
+        }
+
+        addEpisodes(payload.raw)
+        val spaces = extractSpaces(payload.json) ?: JSONObject()
+        val queue = ArrayList<String>()
+        for (spaceName in spaces.keys()) {
+            val wrappers = spaces.optJSONObject(spaceName)?.optJSONArray("widget_wrappers")
+                ?: continue
+            for (i in 0 until wrappers.length()) {
+                val wData = wrappers.optJSONObject(i)
+                    ?.optJSONObject("widget")
+                    ?.optJSONObject("data")
+                    ?: continue
+                val tabs = wData.optJSONObject("category_picker")
+                    ?.optJSONObject("data")
+                    ?.optJSONArray("tabs")
+                    ?: continue
+                for (t in 0 until tabs.length()) {
+                    val tab = tabs.optJSONObject(t)
+                        ?.optJSONObject("tab")
+                        ?.optJSONObject("data")
+                        ?: continue
+                    firstString(tab, "tray_widget_url")
+                        .takeIf { it.isNotBlank() }
+                        ?.let(queue::add)
+                }
+            }
+        }
+        val visited = HashSet<String>()
+        var pages = 0
+        while (queue.isNotEmpty() && pages < MAX_EPISODE_PAGES) {
+            val request = queue.removeAt(0)
+            pages++
+            val full = absolute(request)
+            if (!visited.add(full)) continue
+            val moreJson = fetchJson(full, headers, label = "series episodes") ?: continue
+            addEpisodes(moreJson.raw)
+            val data = moreJson.json.optJSONObject("success")
+                ?.optJSONObject("widget_wrapper")
+                ?.optJSONObject("widget")
+                ?.optJSONObject("data")
+            firstString(data, "next_tray_url")
+                .takeIf { it.isNotBlank() }
+                ?.let(queue::add)
+        }
+        Log.i(TAG, "series episodes=${result.size} pages=$pages")
+        return result
+    }
+
     private fun isTrueLiveSlug(value: String): Boolean {
         val slug = value.substringBefore("?").lowercase()
         if (slug.isBlank()) return false
         if ("/video/highlights" in slug || "/highlights/" in slug) return false
         return "/live/watch" in slug
+    }
+
+    /** Explore search mixes trailers and other short clips into movie/show results. */
+    private fun isClipUrl(value: String): Boolean {
+        val slug = value.substringBefore("?").lowercase()
+        return CLIP_URL_REGEX.containsMatchIn(slug)
     }
 
     /** Conservative cricket context used for live row placement as well. */
@@ -889,31 +1463,97 @@ object CustomLiveStreamApi {
         return ""
     }
 
+    /** Hotstar cards carry an explicit playable flag; cards without one stay eligible. */
+    private fun cardPlayable(data: JSONObject): Boolean {
+        if (!data.has("playable") && !data.has("play")) return true
+        return when (val value = data.opt("playable")) {
+            is Boolean -> value
+            is String -> value.equals("true", ignoreCase = true)
+            is JSONObject -> true
+            else -> data.has("play") && !data.isNull("play")
+        }
+    }
+
     private fun extractEvent(item: JSONObject): LiveEvent? {
+        fun actionSlug(holder: JSONObject?, watchOnly: Boolean): String {
+            val actions = holder?.optJSONObject("actions")?.optJSONArray("on_click")
+                ?: return ""
+            for (i in 0 until actions.length()) {
+                val action = actions.optJSONObject(i) ?: continue
+                val slug = action.optJSONObject("page_navigation")
+                    ?.optString("page_slug")
+                    .orEmpty()
+                    .ifBlank {
+                        action.optJSONObject("open_page_overlay")
+                            ?.optString("page_slug")
+                            .orEmpty()
+                    }
+                if (slug.isBlank()) continue
+                if (!watchOnly || "/watch" in slug) return slug
+            }
+            return ""
+        }
+
+        data class CardCandidate(val json: JSONObject, val landscape: Boolean)
+
+        val candidates = ArrayList<CardCandidate>()
         for (cardKey in CARD_KEYS) {
-            val card = item.optJSONObject(cardKey) ?: continue
-            val d = card.optJSONObject("data") ?: card
+            item.optJSONObject(cardKey)?.let { card ->
+                val d = card.optJSONObject("data") ?: card
+                candidates.add(
+                    CardCandidate(
+                        card,
+                        thumbnailLandscape(card, d, cardKey.startsWith("horizontal")),
+                    ),
+                )
+            }
+        }
+        // Featured search cards live on the widget itself, not inside an items array.
+        candidates.add(CardCandidate(item, thumbnailLandscape(item, item, false)))
+
+        for (candidate in candidates) {
+            val d = candidate.json.optJSONObject("data") ?: candidate.json
             var line1 = firstString(d, "title_line1", "line1", "sportsSeasonName", "show_name", "series_name")
             var line2 = firstString(d, "title_line2", "line2")
             var title = ""
-            for (fk in listOf("footer", "header", "body")) {
-                title = firstString(d.optJSONObject(fk), "title", "subtitle", "name")
+            for (fk in listOf("footer", "header", "body", "expanded_content_poster", "content_info")) {
+                val holder = d.optJSONObject(fk) ?: continue
+                title = firstString(holder, "title", "subtitle", "name")
+                if (title.isBlank()) {
+                    title = firstString(holder.optJSONObject("content_info"), "title", "name")
+                }
                 if (title.isNotBlank()) break
             }
             if (title.isBlank()) title = firstString(d, "title", "name")
+            if (title.isBlank()) {
+                title = d.optJSONObject("alt")?.optString("label").orEmpty()
+                    .substringBefore(",")
+                    .trim()
+            }
             if (line1.isBlank()) line1 = firstString(item, "title_line1", "line1").ifBlank { title }
             if (line2.isBlank()) line2 = firstString(item, "title_line2", "line2").ifBlank { title }
 
             var slug = ""
-            val onClick = d.optJSONObject("actions")?.optJSONArray("on_click")
-            if (onClick != null) {
-                for (i in 0 until onClick.length()) {
-                    slug = onClick.optJSONObject(i)
-                        ?.optJSONObject("page_navigation")
-                        ?.optString("page_slug")
-                        .orEmpty()
-                    if (slug.isNotBlank()) break
+            val contentInfo = d.optJSONObject("expanded_content_poster")?.optJSONObject("content_info")
+                ?: d.optJSONObject("content_info")
+                ?: d.optJSONObject("gec_masthead")?.optJSONObject("data")?.optJSONObject("content_info")
+            val ctas = ArrayList<JSONObject>()
+            contentInfo?.optJSONObject("primary_cta")?.let(ctas::add)
+            d.optJSONObject("primary_cta")?.let(ctas::add)
+            contentInfo?.optJSONObject("see_more_cta")?.let(ctas::add)
+            d.optJSONObject("see_more_cta")?.let(ctas::add)
+            // Prefer the primary CTA so cards point at a real /watch link, not a detail page.
+            for (cta in ctas) {
+                val found = actionSlug(cta, watchOnly = true)
+                if (found.isNotBlank()) {
+                    slug = found
+                    break
                 }
+            }
+            if (slug.isBlank()) slug = actionSlug(d, watchOnly = true)
+            if (slug.isBlank()) slug = actionSlug(d, watchOnly = false)
+            if (slug.isBlank()) {
+                slug = d.optJSONObject("open_page_overlay")?.optString("page_slug").orEmpty()
             }
             if (slug.isBlank()) {
                 slug = firstString(d, "web_url", "deeplink_url", "share_url", "slug")
@@ -921,13 +1561,250 @@ object CustomLiveStreamApi {
             if (title.isBlank() || slug.isBlank()) continue
             if (line1.isBlank()) line1 = title
             if (line2.isBlank()) line2 = title
-            return LiveEvent(line1, line2, normalizeUrl(slug), extractLogo(item, d))
+            return LiveEvent(
+                line1,
+                line2,
+                normalizeUrl(slug),
+                extractLogo(item, d),
+                playable = cardPlayable(d),
+                landscape = candidate.landscape,
+            )
         }
 
         val title = firstString(item, "title", "name", "show_name", "series_name")
         val slug = firstString(item, "web_url", "slug", "share_url", "deeplink_url")
         if (title.isBlank() || slug.isBlank()) return null
-        return LiveEvent(title, title, normalizeUrl(slug), extractLogo(item, item))
+        return LiveEvent(
+            title,
+            title,
+            normalizeUrl(slug),
+            extractLogo(item, item),
+            playable = cardPlayable(item),
+            landscape = thumbnailLandscape(item, item, false),
+        )
+    }
+
+    /** Primary title language only; available dubbed-language lists are ignored. */
+    private fun cardLanguage(item: JSONObject): String {
+        for (cardKey in CARD_KEYS) {
+            val card = item.optJSONObject(cardKey) ?: continue
+            val d = card.optJSONObject("data") ?: card
+            val info = d.optJSONObject("expanded_content_poster")?.optJSONObject("content_info")
+                ?: d.optJSONObject("content_info")
+                ?: d.optJSONObject("gec_masthead")?.optJSONObject("data")?.optJSONObject("content_info")
+            val preference = info?.optJSONObject("language_preference_info")
+                ?: info?.optJSONObject("autoplay_info")?.optJSONObject("language_preference_info")
+                ?: d.optJSONObject("autoplay_info")?.optJSONObject("language_preference_info")
+            val code = normalizeLanguageCode(
+                firstString(
+                    preference,
+                    "lang_code", "iso3code", "iso2code", "code", "language",
+                ),
+            )
+            if (code.isNotBlank()) return code
+            val selected = selectedLanguageCode(
+                info?.optJSONObject("content_language_selector")
+                    ?: d.optJSONObject("content_language_selector"),
+            )
+            if (selected.isNotBlank()) return selected
+            val tags = info?.optJSONArray("tags")
+            if (tags != null) {
+                for (tagIndex in 0 until tags.length()) {
+                    val tag = tags.optJSONObject(tagIndex)
+                    val value = firstString(tag, "value", "label", "name")
+                        .ifBlank { tags.optString(tagIndex).orEmpty() }
+                    if (value.equals("Hindi", ignoreCase = true) || value.contains("हिंदी")) {
+                        return HINDI_LANGUAGE
+                    }
+                }
+            }
+            val subtitle = firstString(d, "sub_title", "subtitle")
+            if (subtitle.contains("Hindi", ignoreCase = true) || subtitle.contains("हिंदी")) {
+                return HINDI_LANGUAGE
+            }
+        }
+        return instrumentationLanguage(item)
+    }
+
+    private fun normalizeLanguageCode(code: String): String {
+        val value = code.trim().lowercase()
+        return when {
+            value == "en" || value.startsWith("eng") || value.contains("english") -> "eng"
+            value == "hi" || value.startsWith("hin") || value.contains("hindi") -> HINDI_LANGUAGE
+            else -> value
+        }
+    }
+
+    private fun selectedLanguageCode(selector: JSONObject?): String {
+        val languages = selector?.optJSONArray("languages") ?: return ""
+        for (i in 0 until languages.length()) {
+            val entry = languages.optJSONObject(i) ?: continue
+            if (!entry.optBoolean("is_selected")) continue
+            val language = entry.optJSONObject("language") ?: continue
+            val code = normalizeLanguageCode(
+                firstString(language, "iso3code", "iso2code", "code", "language", "name"),
+            )
+            if (code.isNotBlank()) return code
+        }
+        return ""
+    }
+
+    /**
+     * Hotstar's card context encodes the primary language in protobuf field 13 (`j`).
+     * Field 14 (`r`) lists dubbed languages and must not mark a Hindi original as English.
+     */
+    private fun instrumentationLanguage(item: JSONObject): String {
+        val value = item.optJSONObject("widget_commons")
+            ?.optJSONObject("instrumentation")
+            ?.optJSONObject("instrumentation_context_v2")
+            ?.optString("value")
+            .orEmpty()
+        if (value.isBlank()) return ""
+        val bytes = runCatching { Base64.decode(value, Base64.DEFAULT) }
+            .getOrElse {
+                runCatching {
+                    Base64.decode(value, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+                }.getOrNull()
+            } ?: return ""
+        for (i in 0 until bytes.size - 4) {
+            if (bytes[i] != 0x6a.toByte() || bytes[i + 1] != 3.toByte()) continue
+            val code = String(bytes, i + 2, 3, Charsets.US_ASCII)
+            if (code.all { it in 'a'..'z' }) return normalizeLanguageCode(code)
+        }
+        return ""
+    }
+
+    /** True when a card is an English original, even if Hindi dubs are also available. */
+    private fun isEnglishCard(item: JSONObject): Boolean {
+        for (cardKey in CARD_KEYS) {
+            val card = item.optJSONObject(cardKey) ?: continue
+            val d = card.optJSONObject("data") ?: card
+            val info = d.optJSONObject("expanded_content_poster")?.optJSONObject("content_info")
+                ?: d.optJSONObject("content_info")
+                ?: d.optJSONObject("gec_masthead")?.optJSONObject("data")?.optJSONObject("content_info")
+            val preference = info?.optJSONObject("language_preference_info")
+                ?: info?.optJSONObject("autoplay_info")?.optJSONObject("language_preference_info")
+                ?: d.optJSONObject("autoplay_info")?.optJSONObject("language_preference_info")
+            val code = normalizeLanguageCode(
+                firstString(preference, "lang_code", "iso3code", "iso2code", "code", "language"),
+            )
+            if (code == "eng") return true
+            val selected = selectedLanguageCode(
+                info?.optJSONObject("content_language_selector")
+                    ?: d.optJSONObject("content_language_selector"),
+            )
+            if (selected == "eng") return true
+        }
+        return instrumentationLanguage(item) == "eng"
+    }
+
+    private val CLOUDINARY_ID_REGEX =
+        Regex("""sources/r\d+/cms/prod/\d+/[A-Za-z0-9_.-]+""")
+
+    private val IMAGE_VALUE_KEYS = listOf(
+        "src", "h", "v", "i", "poster", "thumbnail", "image_url", "poster_url",
+    )
+    private val DIMENSION_PARENT_KEYS = listOf(
+        "image", "images", "poster", "thumbnail", "expanded_content_poster",
+        "content_info", "data", "items", "cards",
+    )
+    private val SKIP_IMAGE_KEYS = setOf(
+        "actions", "instrumentation", "instrumentation_context_v2",
+        "page_url", "share_url", "deeplink_url", "web_url",
+    )
+
+    private fun imageFrom(value: Any?, depth: Int): String? {
+        if (depth > 8) return null
+        return when (value) {
+            is String -> posterFromSrc(value).takeIf { it.isNotBlank() }
+            is JSONObject -> findImage(value, depth + 1)
+            is JSONArray -> {
+                for (i in 0 until value.length()) {
+                    val found = imageFrom(value.opt(i), depth + 1)
+                    if (!found.isNullOrBlank()) return found
+                }
+                null
+            }
+            else -> null
+        }
+    }
+
+    /** Finds a poster in any card shape, not just the two common image holders. */
+    private fun findImage(node: JSONObject, depth: Int = 0): String? {
+        if (depth > 8) return null
+        for (key in IMAGE_VALUE_KEYS) {
+            val found = imageFrom(node.opt(key), depth)
+            if (!found.isNullOrBlank()) return found
+        }
+        for (key in node.keys()) {
+            if (key in SKIP_IMAGE_KEYS) continue
+            val found = imageFrom(node.opt(key), depth)
+            if (!found.isNullOrBlank()) return found
+        }
+        return null
+    }
+
+    /**
+     * Maps a card to the row that matches its actual thumbnail. Hotstar either declares the
+     * image dimensions or encodes the shape in the Cloudinary variant suffix (`-v` / `-h`).
+     */
+    private fun thumbnailLandscape(
+        item: JSONObject,
+        data: JSONObject,
+        fallback: Boolean,
+    ): Boolean {
+        for (cardKey in CARD_KEYS) {
+            val card = item.optJSONObject(cardKey) ?: continue
+            val d = card.optJSONObject("data") ?: card
+            dimensionFrom(d.optJSONObject("image"))?.let { return it }
+            val images = d.optJSONObject("images")
+            dimensionFrom(images)?.let { return it }
+            if (images != null) {
+                for (key in images.keys()) {
+                    dimensionFrom(images.optJSONObject(key))?.let { return it }
+                }
+            }
+            dimensionFrom(d)?.let { return it }
+            findDimension(d)?.let { return it }
+        }
+        dimensionFrom(item)?.let { return it }
+        dimensionFrom(data)?.let { return it }
+        findDimension(item)?.let { return it }
+        findDimension(data)?.let { return it }
+        val fileName = extractLogo(item, data).substringAfterLast('/').substringBefore('?')
+        return when {
+            fileName.endsWith("-v", ignoreCase = true) -> false
+            fileName.endsWith("-h", ignoreCase = true) -> true
+            else -> fallback
+        }
+    }
+
+    private fun dimensionFrom(node: JSONObject?): Boolean? {
+        val dimension = node?.optJSONObject("dimension") ?: return null
+        val width = dimension.optInt("width", 0)
+        val height = dimension.optInt("height", 0)
+        if (width <= 0 || height <= 0 || width == height) return null
+        return width > height
+    }
+
+    private fun findDimension(node: JSONObject, depth: Int = 0): Boolean? {
+        if (depth > 8) return null
+        for (key in DIMENSION_PARENT_KEYS) {
+            when (val value = node.opt(key)) {
+                is JSONObject -> {
+                    dimensionFrom(value)?.let { return it }
+                    findDimension(value, depth + 1)?.let { return it }
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) {
+                        val child = value.optJSONObject(i) ?: continue
+                        dimensionFrom(child)?.let { return it }
+                        findDimension(child, depth + 1)?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun extractLogo(item: JSONObject, data: JSONObject): String {
@@ -938,21 +1815,31 @@ object CustomLiveStreamApi {
             if (src.contains("cms/prod")) return posterFromSrc(src)
             val h = d.optJSONObject("images")?.optString("h").orEmpty()
             if (h.isNotBlank()) return posterFromSrc(h)
+            val found = findImage(d)
+            if (!found.isNullOrBlank()) return found
         }
+        findImage(item)?.let { return it }
         // Android's JSONObject escapes slashes, so normalize before the fallback scan.
         val raw = data.toString().replace("\\/", "/")
-        val m = Regex("""sources/r\d+/cms/prod/\d+/\d+-[a-z]""").find(raw)
-        return m?.value?.let(::posterFromSrc).orEmpty()
+        return CLOUDINARY_ID_REGEX.find(raw)?.value?.let(::posterFromSrc).orEmpty()
     }
 
-    /** BFF image paths are Cloudinary public IDs, not paths on the web host. */
+    /** BFF image paths are Cloudinary public IDs; keep their original variant suffix. */
     private fun posterFromSrc(src: String): String {
         val trimmed = src.trim()
         if (trimmed.isBlank()) return ""
-        if (trimmed.startsWith("http", ignoreCase = true)) return trimmed
-        val horizontal = Regex("""(sources/r\d+/cms/prod/\d+/)(\d+)-[a-z]""")
-            .find(trimmed)?.let { "${it.groupValues[1]}${it.groupValues[2]}-h" }
-        val path = (horizontal ?: trimmed).trimStart('/')
+        if (trimmed.startsWith("http", ignoreCase = true)) {
+            if (!trimmed.contains("hotstar.com", ignoreCase = true)) return ""
+            val marker = "/image/upload/"
+            val index = trimmed.indexOf(marker, ignoreCase = true)
+            if (index < 0) return ""
+            val afterUpload = trimmed.substring(index + marker.length)
+            val publicId = afterUpload.substringAfter("sources/", "")
+                .substringBefore("?")
+                .trim('/')
+            return if (publicId.isBlank()) "" else "$IMAGE_BASE/sources/$publicId"
+        }
+        val path = trimmed.trimStart('/')
         return if (path.startsWith("sources/")) "$IMAGE_BASE/$path" else ""
     }
 
@@ -964,13 +1851,19 @@ object CustomLiveStreamApi {
 
     // ------------------------------------------------------------------ streams
 
+    /** Session profile never stores the token itself, only a disposable fingerprint. */
+    private fun sessionProfile(token: String): String {
+        val kind = if (isGuestToken(token)) "guest" else "account"
+        return "$kind:${Integer.toHexString(token.hashCode())}"
+    }
+
     /** Cold plays have no reusable signed link and need the forced fresh path. */
     fun hasCached(url: String, token: String): Boolean {
         val slug = extractSlugPath(url) ?: return false
-        val sessionClass = if (isGuestToken(token)) "guest" else "account"
+        val profile = sessionProfile(token)
         val languageProfile = LANGUAGES.take(3).joinToString(",") { it.first }
         return LiveLinkCache.has(
-            LiveLinkCache.key(slug, extractStreamType(url), sessionClass, languageProfile),
+            LiveLinkCache.key(slug, extractStreamType(url), profile, languageProfile),
         )
     }
 
@@ -986,9 +1879,9 @@ object CustomLiveStreamApi {
         }
         val started = System.currentTimeMillis()
         val streamType = extractStreamType(url)
-        val sessionClass = if (isGuestToken(token)) "guest" else "account"
+        val session = sessionProfile(token)
         val languageProfile = LANGUAGES.take(3).joinToString(",") { it.first }
-        val cacheKey = LiveLinkCache.key(slug, streamType, sessionClass, languageProfile)
+        val cacheKey = LiveLinkCache.key(slug, streamType, session, languageProfile)
 
         if (forceRefresh) {
             LiveLinkCache.invalidate(slug)
@@ -997,13 +1890,20 @@ object CustomLiveStreamApi {
             if (!cached.isNullOrEmpty()) {
                 val links = ArrayList<ExtractorLink>(cached.size)
                 for (item in cached) links.add(rebuildLink(item))
-                LiveTelemetry.record(
-                    "resolve",
-                    "path=cache",
-                    "links=${links.size}",
-                    "ms=${LiveTelemetry.elapsed(started)}",
-                )
-                return@coroutineScope links
+                val cacheProbe = verifyLinks(links)
+                if (cacheProbe.first.isNotEmpty() || cacheProbe.second == 0) {
+                    val usable = if (cacheProbe.first.isNotEmpty()) cacheProbe.first else links
+                    LiveTelemetry.record(
+                        "resolve",
+                        "path=cache",
+                        "links=${usable.size}",
+                        "rejected=${cacheProbe.second}",
+                        "ms=${LiveTelemetry.elapsed(started)}",
+                    )
+                    return@coroutineScope usable
+                }
+                // Cached signature was rejected; drop it and resolve a fresh one below.
+                LiveLinkCache.invalidate(slug)
             }
         }
 
@@ -1023,7 +1923,9 @@ object CustomLiveStreamApi {
             val link = buildLink(result) ?: continue
             built.add(result to link)
         }
-        var verified = verifyLinks(built.map { it.second })
+        var probe = verifyLinks(built.map { it.second })
+        var verified = probe.first
+        var rejected = probe.second
 
         // Escalate only when no candidate answers a metadata probe. The original limited sweep
         // keeps request volume low while giving the verified path another chance.
@@ -1038,23 +1940,37 @@ object CustomLiveStreamApi {
                 built.add(found to link)
             }
             path = "escalated"
-            verified = verifyLinks(built.map { it.second })
+            probe = verifyLinks(built.map { it.second })
+            verified = probe.first
+            rejected = probe.second
         }
 
         val verifiedSet = verified.toHashSet()
         val signedLinks = built.filter { it.first.signed }.map { it.second }.toHashSet()
         val allLinks = built.map { it.second }
+        // Auth/expiry failures must not be handed to the player as an unverified fallback:
+        // that is what surfaces as a bad-HTTP-status playback error. Range-only failures are
+        // harmless, so those links can still be tried.
         val links = allLinks.filter { it in verifiedSet }
-            .ifEmpty { allLinks.take(2) }
+            .ifEmpty { if (rejected > 0) emptyList<ExtractorLink>() else allLinks.take(2) }
             .take(2)
         val cacheable = links.filter { it in verifiedSet && it in signedLinks }
-            .map { link -> LiveLinkCache.CachedLink(link.name, link.url, link.type) }
+            .mapNotNull { link ->
+                val result = built.firstOrNull { it.second === link }?.first ?: return@mapNotNull null
+                LiveLinkCache.CachedLink(
+                    name = link.name,
+                    url = link.url,
+                    type = link.type,
+                    drm = result.drm,
+                )
+            }
         LiveLinkCache.put(cacheKey, cacheable, LiveLinkCache.SIGNED_TTL_MS)
         LiveTelemetry.record(
             "resolve",
             "path=$path",
             "links=${links.size}",
             "verified=${verified.size}",
+            "rejected=$rejected",
             "ms=${LiveTelemetry.elapsed(started)}",
         )
         links
@@ -1101,36 +2017,53 @@ object CustomLiveStreamApi {
         results
     }
 
+    private enum class LinkProbe { OK, RANGE_UNSUPPORTED, REJECTED }
+
     /** Metadata-only probe. It never reads or logs a playlist body. */
-    private suspend fun verifyLinks(links: List<ExtractorLink>): List<ExtractorLink> =
-        coroutineScope {
-            if (links.isEmpty()) return@coroutineScope emptyList()
-            val started = System.currentTimeMillis()
-            val checked = links.map { link -> async { if (verifyLink(link)) link else null } }
-                .awaitAll().filterNotNull()
-            LiveTelemetry.record(
-                "verify",
-                "checked=${links.size}",
-                "ok=${checked.size}",
-                "ms=${LiveTelemetry.elapsed(started)}",
-            )
-            checked
+    private suspend fun verifyLinks(
+        links: List<ExtractorLink>,
+    ): Pair<List<ExtractorLink>, Int> = coroutineScope {
+        if (links.isEmpty()) return@coroutineScope emptyList<ExtractorLink>() to 0
+        val started = System.currentTimeMillis()
+        val checked = links.map { link -> async { link to verifyLink(link) } }.awaitAll()
+        val ok = checked.filter { it.second == LinkProbe.OK }.map { it.first }
+        val rejected = checked.count { it.second == LinkProbe.REJECTED }
+        LiveTelemetry.record(
+            "verify",
+            "checked=${links.size}",
+            "ok=${ok.size}",
+            "rejected=$rejected",
+            "ms=${LiveTelemetry.elapsed(started)}",
+        )
+        ok to rejected
+    }
+
+    private suspend fun probeStatusCode(link: ExtractorLink, ranged: Boolean): Int? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val headers = playbackHeaders(link.url).toMutableMap()
+                if (ranged) headers["Range"] = "bytes=0-0"
+                val request = Request.Builder()
+                    .url(link.url)
+                    .headers(headers.toHeaders())
+                    .get()
+                    .build()
+                verifyHttp.newCall(request).execute().use { it.code }
+            }.getOrNull()
         }
 
-    /** Ranged GET probe. It never reads or logs a playlist body. */
-    private suspend fun verifyLink(link: ExtractorLink): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val headers = playbackHeaders(link.url).toMutableMap()
-            headers["Range"] = "bytes=0-0"
-            val request = Request.Builder()
-                .url(link.url)
-                .headers(headers.toHeaders())
-                .get()
-                .build()
-            verifyHttp.newCall(request).execute().use { response ->
-                response.code in 200..299
+    /** Ranged GET probe with a plain retry so strict CDNs are not mistaken for expired links. */
+    private suspend fun verifyLink(link: ExtractorLink): LinkProbe {
+        val ranged = probeStatusCode(link, ranged = true) ?: return LinkProbe.REJECTED
+        return when {
+            ranged in 200..299 -> LinkProbe.OK
+            ranged in setOf(405, 416, 501) -> LinkProbe.RANGE_UNSUPPORTED
+            ranged in setOf(401, 403, 404, 410) -> {
+                val plain = probeStatusCode(link, ranged = false)
+                if (plain in 200..299) LinkProbe.OK else LinkProbe.REJECTED
             }
-        }.getOrDefault(false)
+            else -> LinkProbe.REJECTED
+        }
     }
 
     private suspend fun buildLink(resolved: StreamResult): ExtractorLink? = runCatching {
@@ -1147,19 +2080,76 @@ object CustomLiveStreamApi {
         } else {
             ExtractorLinkType.M3U8
         }
-        newExtractorLink(SOURCE, resolved.lang, stream, type) {
-            referer = PLAYBACK_REFERER
-            quality = Qualities.Unknown.value
-            headers = playbackHeaders(stream)
-        }
+        buildLinkFrom(resolved.lang, stream, type, resolved.drm)
     }.getOrNull()
 
-    private suspend fun rebuildLink(cached: LiveLinkCache.CachedLink): ExtractorLink =
-        newExtractorLink(SOURCE, cached.name, cached.url, cached.type) {
-            referer = PLAYBACK_REFERER
-            quality = Qualities.Unknown.value
-            headers = playbackHeaders(cached.url)
+    private suspend fun buildLinkFrom(
+        name: String,
+        stream: String,
+        type: ExtractorLinkType,
+        drm: StreamDrm?,
+    ): ExtractorLink {
+        val headers = playbackHeaders(stream)
+        val keyParts = drm?.key?.split(':', limit = 2)?.map { it.trim().removePrefix("0x") }
+        val clearKey = if (keyParts?.size == 2) {
+            runCatching { hexToBase64Url(keyParts[0]) to hexToBase64Url(keyParts[1]) }.getOrNull()
+        } else null
+        val license = drm?.licenseUrl?.takeIf { it.startsWith("http", ignoreCase = true) }
+
+        return when {
+            clearKey != null -> newDrmExtractorLink(
+                source = SOURCE,
+                name = name,
+                url = stream,
+                type = type,
+                uuid = CLEARKEY_DRM_UUID,
+            ) {
+                referer = PLAYBACK_REFERER
+                quality = Qualities.Unknown.value
+                this.headers = headers
+                kid = clearKey.first
+                key = clearKey.second
+                kty = "oct"
+            }
+
+            license != null -> newDrmExtractorLink(
+                source = SOURCE,
+                name = name,
+                url = stream,
+                type = type,
+                uuid = when (drm.scheme) {
+                    LiveDrmScheme.PLAYREADY -> PLAYREADY_DRM_UUID
+                    else -> WIDEVINE_DRM_UUID
+                },
+            ) {
+                referer = PLAYBACK_REFERER
+                quality = Qualities.Unknown.value
+                this.headers = headers
+                licenseUrl = license
+                keyRequestParameters = HashMap(headers + drm.licenseHeaders)
+            }
+
+            else -> newExtractorLink(SOURCE, name, stream, type) {
+                referer = PLAYBACK_REFERER
+                quality = Qualities.Unknown.value
+                this.headers = headers
+            }
         }
+    }
+
+    private fun hexToBase64Url(value: String): String {
+        require(value.length % 2 == 0 && value.isNotBlank())
+        val bytes = ByteArray(value.length / 2) { index ->
+            value.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+        }
+        return Base64.encodeToString(
+            bytes,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+        )
+    }
+
+    private suspend fun rebuildLink(cached: LiveLinkCache.CachedLink): ExtractorLink =
+        buildLinkFrom(cached.name, cached.url, cached.type, cached.drm)
 
     private fun buildApiUrl(
         slug: String,
@@ -1182,10 +2172,30 @@ object CustomLiveStreamApi {
         )
     }
 
+    enum class LiveDrmScheme {
+        WIDEVINE,
+        PLAYREADY,
+        CLEARKEY,
+    }
+
+    data class StreamDrm(
+        val scheme: LiveDrmScheme,
+        val licenseUrl: String? = null,
+        /** ClearKey material in `kid:key` form. */
+        val key: String? = null,
+        val licenseHeaders: Map<String, String> = emptyMap(),
+    )
+
+    private data class StreamAsset(
+        val url: String,
+        val drm: StreamDrm? = null,
+    )
+
     private data class StreamResult(
         val lang: String,
         val stream: String,
         val signed: Boolean = false,
+        val drm: StreamDrm? = null,
     )
 
     private data class IdentityAttempt(
@@ -1234,14 +2244,18 @@ object CustomLiveStreamApi {
                         val config = payload?.json?.let(::findPlayerConfig)
                         val fields = config?.length() ?: 0
                         Log.i(TAG, "watch[$code] $label configFields=$fields")
-                        var stream =
+                        var asset =
                             config?.takeIf { it.length() > 0 }?.let { extractBestStream(it, streamType) }
-                        if (stream == null && payload != null) {
-                            stream = findContentUrlAnywhere(payload.json)
-                            if (stream != null) {
+                        if (asset == null && payload != null) {
+                            findContentUrlAnywhere(payload.json)?.let { url ->
+                                asset = StreamAsset(url)
                                 Log.i(TAG, "watch[$code] $label stream via recursive fallback")
                             }
                         }
+                        val drm = asset?.drm
+                            ?: config?.let(::extractDrm)
+                            ?: payload?.json?.let(::extractDrm)
+                        val stream = asset?.url
                         val preview = stream?.substringBefore("?")?.take(180).orEmpty()
                         Log.i(TAG, "watch[$code] $label stream=${preview.ifBlank { "none" }}")
                         if (stream == null) {
@@ -1253,7 +2267,12 @@ object CustomLiveStreamApi {
                             if (!signed) {
                                 Log.i(TAG, "watch[$code] $label unsigned stream, keeping as fallback")
                             }
-                            IdentityAttempt(label, StreamResult(lang, stream, signed), signed, false)
+                            IdentityAttempt(
+                                label,
+                                StreamResult(lang, stream, signed, drm),
+                                signed,
+                                false,
+                            )
                         }
                     }
                 }.getOrElse { IdentityAttempt(label, null, false, false) }
@@ -1320,7 +2339,7 @@ object CustomLiveStreamApi {
         return null
     }
 
-    private fun extractBestStream(playerConfig: JSONObject, streamType: String): String? {
+    private fun extractBestStream(playerConfig: JSONObject, streamType: String): StreamAsset? {
         val assets = ArrayList<JSONObject>()
         for (key in listOf("media_asset", "media_asset_v2", "media_assets")) {
             when (val a = playerConfig.opt(key)) {
@@ -1334,21 +2353,88 @@ object CustomLiveStreamApi {
             // Account sessions get fallback/primary; guest sessions only get the free preview
             // asset on eligible matches. Renewal re-fetches a fresh preview before it ends.
             for (key in listOf("fallback", "primary", "preview")) {
-                val url = asset.optJSONObject(key)?.optString("content_url").orEmpty()
+                val holder = asset.optJSONObject(key) ?: continue
+                val url = holder.optString("content_url").orEmpty()
                 if (url.isBlank() || (!url.contains(".m3u8") && !url.contains(".mpd"))) continue
+                val drm = extractDrm(holder) ?: extractDrm(playerConfig)
                 val base = url.substringBefore("?")
-                if (base.contains(".mpd", ignoreCase = true)) return url
-                if (streamType in setOf("LIVE TV", "MOVIE", "TV SHOW")) return url
-                if (streamType == "REPLAY") {
+                val selected = if (base.contains(".mpd", ignoreCase = true)) {
+                    url
+                } else if (streamType in setOf("LIVE TV", "MOVIE", "TV SHOW")) {
+                    url
+                } else if (streamType == "REPLAY") {
                     val query = url.substringAfter("?", "")
                     val replay = base.substringBeforeLast("/") + "/index_7.m3u8"
-                    return if (query.isBlank()) replay else "$replay?$query"
-                }
-                return url
+                    if (query.isBlank()) replay else "$replay?$query"
+                } else url
+                return StreamAsset(selected, drm)
             }
         }
         return null
     }
+
+    /** Finds the smallest JSON object that actually declares DRM metadata. */
+    private fun findDrmHolder(node: Any?): JSONObject? {
+        when (node) {
+            is JSONObject -> {
+                for (key in node.keys()) {
+                    if (!drmHolderKeys.any { key.equals(it, ignoreCase = true) }) continue
+                    when (val value = node.opt(key)) {
+                        is JSONObject -> return value
+                        is String -> if (value.isNotBlank()) return node
+                    }
+                }
+                for (key in node.keys()) {
+                    findDrmHolder(node.opt(key))?.let { return it }
+                }
+            }
+
+            is JSONArray -> for (i in 0 until node.length()) {
+                findDrmHolder(node.opt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun extractDrm(node: Any?): StreamDrm? {
+        val holder = findDrmHolder(node) ?: return null
+        val license = listOf(
+            "license_url", "licenseUrl", "license_server_url", "licenseServerUrl",
+            "license_endpoint", "licenseEndpoint", "key_url", "keyUrl",
+        ).mapNotNull { holder.optString(it).takeIf { value -> value.isNotBlank() } }
+            .firstOrNull { it.startsWith("http", ignoreCase = true) }
+        val key = listOf("drm_key", "drmKey", "clearkey", "clear_key", "key")
+            .mapNotNull { holder.optString(it).takeIf { value -> value.isNotBlank() } }
+            .firstOrNull { it.contains(':') }
+        val text = holder.toString().lowercase()
+        val scheme = when {
+            key != null && !text.contains("widevine") && !text.contains("playready") -> {
+                LiveDrmScheme.CLEARKEY
+            }
+            text.contains("playready") -> LiveDrmScheme.PLAYREADY
+            text.contains("widevine") -> LiveDrmScheme.WIDEVINE
+            text.contains("clearkey") -> LiveDrmScheme.CLEARKEY
+            key != null -> LiveDrmScheme.CLEARKEY
+            license != null -> LiveDrmScheme.WIDEVINE
+            else -> null
+        } ?: return null
+        val headers = (holder.optJSONObject("license_headers") ?: holder.optJSONObject("headers"))
+            ?.let { json ->
+                buildMap {
+                    for (name in json.keys()) {
+                        json.optString(name).takeIf { it.isNotBlank() }?.let { put(name, it) }
+                    }
+                }
+            } ?: emptyMap()
+        return StreamDrm(scheme, license, key, headers)
+    }
+
+    private val drmHolderKeys = listOf(
+        "drm", "drm_info", "drmInfo", "drm_config", "drmConfig", "drm_parameters",
+        "protection", "protection_info", "widevine", "playready", "clearkey", "clear_key",
+        "license", "license_url", "licenseUrl", "license_server_url", "licenseServerUrl",
+        "key_url", "keyUrl", "drm_key", "drmKey",
+    )
 
     private fun langFromStreamUrl(
         url: String,

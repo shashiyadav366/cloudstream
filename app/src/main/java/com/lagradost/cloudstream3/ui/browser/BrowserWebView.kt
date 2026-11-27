@@ -80,7 +80,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         fun onAdBlocked(url: String)
         fun onYouTubeVideo(videoId: String)
         fun onDownload(media: DetectedMedia)
-        fun onDrmLicense(url: String, headers: Map<String, String>)
+        fun onDrmLicense(url: String, headers: Map<String, String>, scheme: DrmScheme?)
         fun onAppScheme(url: String)
         fun onAdRedirect(url: String, needsBack: Boolean)
         fun onError(message: String)
@@ -525,6 +525,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                     pageUrl = page,
                     headers = headersFor(raw, page),
                     drmKey = candidate.drmKey,
+                    drmScheme = candidate.drmScheme ?: snapshot.drmScheme,
                     licenseUrl = candidate.license?.takeIf { it.isNotBlank() } ?: snapshot.license,
                     thumbnailUrl = snapshot.thumbnailUrl,
                 )?.copy(durationSeconds = candidate.durationSeconds) ?: return@forEach
@@ -859,7 +860,10 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             }
 
             if (MediaSniffer.isDrmLicenseRequest(url, request.method, contentType)) {
-                mainHandler.post { listener?.onDrmLicense(url, requestHeaders) }
+                val scheme = MediaSniffer.drmSchemeFromText(
+                    listOf(url, contentType, requestHeaders["Content-Type"]).joinToString(" ")
+                )
+                mainHandler.post { listener?.onDrmLicense(url, requestHeaders, scheme) }
             }
 
             MediaSniffer.detect(url, contentType, pageForRequest, requestHeaders)?.let { media ->

@@ -9,6 +9,7 @@ object LiveLinkCache {
         val name: String,
         val url: String,
         val type: ExtractorLinkType,
+        val drm: CustomLiveStreamApi.StreamDrm? = null,
     )
 
     private data class Entry(val links: List<CachedLink>, val at: Long, val ttlMs: Long)

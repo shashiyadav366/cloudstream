@@ -20,6 +20,14 @@ enum class MediaKind {
     AUDIO,
 }
 
+/** DRM schemes that CloudStream's player can already decrypt. */
+@Serializable
+enum class DrmScheme {
+    WIDEVINE,
+    PLAYREADY,
+    CLEARKEY,
+}
+
 data class DetectedMedia(
     val url: String,
     val kind: MediaKind,
@@ -32,6 +40,8 @@ data class DetectedMedia(
     val headers: Map<String, String> = emptyMap(),
     /** Optional ClearKey material in `kid:key` form, discovered from the site's player config. */
     val drmKey: String? = null,
+    /** Widevine/PlayReady/ClearKey scheme reported by the page, manifest or license request. */
+    val drmScheme: DrmScheme? = null,
     /** Widevine/PlayReady license endpoint captured from the page that owns this stream. */
     val drmLicenseUrl: String? = null,
     /** Headers used by that license request; also needed when replaying from Continue Watching. */
@@ -52,6 +62,7 @@ data class MediaCandidate(
     val url: String,
     val contentType: String? = null,
     val drmKey: String? = null,
+    val drmScheme: DrmScheme? = null,
     val license: String? = null,
     val isFallback: Boolean = false,
     /** The page's media element for this URL was actually playing at snapshot time. */
@@ -82,6 +93,8 @@ data class MediaSnapshot(
     val playbackAt: Long = 0L,
     /** Page-level DRM server, e.g. Shaka's `drm.servers['com.widevine.alpha']`. */
     val license: String? = null,
+    /** Page-level DRM scheme captured alongside the server from player configs. */
+    val drmScheme: DrmScheme? = null,
     /** Best page image for Continue Watching cards, captured from metadata or video poster. */
     val thumbnailUrl: String? = null,
 ) {
@@ -209,6 +222,7 @@ object MediaSniffer {
         pageUrl: String? = null,
         headers: Map<String, String> = emptyMap(),
         drmKey: String? = null,
+        drmScheme: DrmScheme? = null,
         licenseUrl: String? = null,
         licenseHeaders: Map<String, String> = emptyMap(),
         thumbnailUrl: String? = null,
@@ -302,6 +316,9 @@ object MediaSniffer {
             ?: listOf("license_url", "licenseUrl", "license", "key_url", "keyUrl")
                 .mapNotNull { uri.getQueryParameter(it) }
                 .firstOrNull(::isHttpUrl)
+        val resolvedScheme = drmScheme
+            ?: if (!drmKey.isNullOrBlank()) DrmScheme.CLEARKEY
+            else drmSchemeFromText(resolvedLicense)
 
         return DetectedMedia(
             url = url,
@@ -318,6 +335,7 @@ object MediaSniffer {
                 )
             },
             drmKey = drmKey,
+            drmScheme = resolvedScheme,
             drmLicenseUrl = resolvedLicense,
             drmLicenseHeaders = if (resolvedLicense == null) emptyMap() else licenseHeaders,
             thumbnailUrl = thumbnailUrl ?: HostedLinkResolver.thumbnailFor(url),
@@ -661,21 +679,44 @@ object MediaSniffer {
     )
 
     /**
-     * Checks a DASH manifest for Widevine protection without an embedded license URL. Such a
-     * manifest cannot decrypt video by itself; the player needs a license endpoint from the site.
+     * Checks a DASH manifest for DRM protection without an embedded license URL. Such a manifest
+     * cannot decrypt video by itself; the player needs a license endpoint from the site.
      */
     fun dashRequiresExternalLicense(manifest: String): Boolean {
         val lower = manifest.lowercase(Locale.ROOT)
-        val hasWidevine = lower.contains(WIDEVINE_SCHEME) ||
-                lower.contains(WIDEVINE_UUID.lowercase(Locale.ROOT))
-        if (!hasWidevine) return false
+        // ClearKey manifests can carry keys inline, so only server-backed schemes need this gate.
+        val hasProtection = listOf(
+            WIDEVINE_SCHEME, WIDEVINE_UUID, PLAYREADY_SCHEME, PLAYREADY_UUID
+        ).any { lower.contains(it.lowercase(Locale.ROOT)) }
+        if (!hasProtection) return false
         val hasEmbeddedLicense = lower.contains("dashif:laurl") ||
                 lower.contains("licenseurl=") || lower.contains("license_url=")
         return !hasEmbeddedLicense
     }
 
+    /** Maps scheme names, key-system UUIDs and license URLs to a player-supported DRM scheme. */
+    fun drmSchemeFromText(value: String?): DrmScheme? {
+        val lower = value?.takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT) ?: return null
+        return when {
+            lower.contains(CLEARKEY_UUID) || lower.contains("clearkey") ||
+                    lower.contains("clear key") -> DrmScheme.CLEARKEY
+            lower.contains(WIDEVINE_SCHEME) || lower.contains(WIDEVINE_UUID) ||
+                    lower.contains("widevine") -> DrmScheme.WIDEVINE
+            lower.contains(PLAYREADY_SCHEME) || lower.contains(PLAYREADY_UUID) ||
+                    lower.contains("playready") -> DrmScheme.PLAYREADY
+            else -> null
+        }
+    }
+
+    /** Reads the scheme declared by a DASH manifest's ContentProtection elements. */
+    fun drmSchemeFromDash(manifest: String): DrmScheme? =
+        drmSchemeFromText(manifest.replace("&quot;", "\"").replace("&amp;", "&"))
+
     private const val WIDEVINE_SCHEME = "com.widevine.alpha"
+    private const val PLAYREADY_SCHEME = "com.microsoft.playready"
     private const val WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+    private const val PLAYREADY_UUID = "9a04f079-9840-4286-ab92-e65be0885f95"
+    private const val CLEARKEY_UUID = "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b"
 
     /** MIME type understood by CloudStream's existing player link model. */
     fun mimeTypeFor(kind: MediaKind): String = when (kind) {
@@ -832,6 +873,7 @@ object MediaSniffer {
         // Prefer the copy that carries request headers: DOM snapshots have no headers of their
         // own, while a later network observation normally does.
         val mergedDrm = incoming.drmKey ?: existing.drmKey
+        val mergedScheme = incoming.drmScheme ?: existing.drmScheme
         val mergedLicense = incoming.drmLicenseUrl ?: existing.drmLicenseUrl
         val mergedLicenseHeaders = existing.drmLicenseHeaders + incoming.drmLicenseHeaders
         val mergedAt = maxOf(existing.detectedAt, incoming.detectedAt)
@@ -851,6 +893,7 @@ object MediaSniffer {
                 quality = incoming.quality ?: existing.quality,
                 headers = incoming.headers + existing.headers,
                 drmKey = mergedDrm,
+                drmScheme = mergedScheme,
                 drmLicenseUrl = mergedLicense,
                 drmLicenseHeaders = mergedLicenseHeaders,
                 detectedAt = mergedAt,
@@ -866,6 +909,7 @@ object MediaSniffer {
                 url = mergedUrl,
                 headers = existing.headers + incoming.headers,
                 drmKey = mergedDrm,
+                drmScheme = mergedScheme,
                 drmLicenseUrl = mergedLicense,
                 drmLicenseHeaders = mergedLicenseHeaders,
                 detectedAt = mergedAt,
@@ -900,6 +944,14 @@ object MediaSniffer {
                 }?.takeIf(::isHttpUrl) ?: return@mapNotNull null
                 val type = if (entry is JSONObject) entry.optString("type", null) else null
                 val drm = if (entry is JSONObject) entry.optString("drm", null) else null
+                val candidateScheme = if (entry is JSONObject) {
+                    listOf(
+                        entry.optString("drmScheme", null),
+                        entry.optString("drm_scheme", null),
+                        entry.optString("scheme", null),
+                        drm,
+                    ).joinToString(" ").let(::drmSchemeFromText)
+                } else null
                 MediaCandidate(
                     url = url,
                     contentType = when (type?.lowercase(Locale.ROOT)) {
@@ -910,6 +962,7 @@ object MediaSniffer {
                         else -> type?.takeIf { it.contains('/') }
                     },
                     drmKey = drm?.takeIf { it.contains(':') && it.length < 512 },
+                    drmScheme = candidateScheme,
                     license = if (entry is JSONObject) entry.optString("license", null) else null,
                     isFallback = entry is JSONObject && entry.optBoolean("fallback", false),
                     playing = entry is JSONObject && entry.optBoolean("playing", false),
@@ -927,6 +980,11 @@ object MediaSniffer {
                 playbackActive = root.optBoolean("playbackActive", false),
                 playbackAt = root.optLong("playbackAt", 0L),
                 license = root.optString("license", null)?.takeIf(::isHttpUrl),
+                drmScheme = listOf(
+                    root.optString("drmScheme", null),
+                    root.optString("drm_scheme", null),
+                    root.optString("license", null),
+                ).joinToString(" ").let(::drmSchemeFromText),
                 thumbnailUrl = root.optString("image", null)?.takeIf(::isHttpUrl),
             )
         } catch (t: Throwable) {
@@ -1330,7 +1388,7 @@ object MediaSniffer {
           var media = [];
           var store = window.__CS_BROWSER_MEDIA__;
           if (!store) {
-            store = { extra: [], playbackActive: false, playbackAt: 0 };
+            store = { extra: [], playbackActive: false, playbackAt: 0, drmScheme: '' };
             try { window.__CS_BROWSER_MEDIA__ = store; } catch (e) { }
           }
           // PlayDrive seals stream URLs as `pa!~base64url(xor(url, sealKey))`. The page decrypts
@@ -1351,7 +1409,16 @@ object MediaSniffer {
               return out;
             } catch (e) { return String(value || ''); }
           }
-          function add(value, type, key, fallback, playing, license, duration) {
+          function schemeOf(value) {
+            try {
+              var text = String(value || '').toLowerCase();
+              if (/playready|9a04f079/.test(text)) return 'playready';
+              if (/clearkey|clear key|1077efec/.test(text)) return 'clearkey';
+              if (/widevine|edef8ba9/.test(text)) return 'widevine';
+            } catch (e) { }
+            return '';
+          }
+          function add(value, type, key, fallback, playing, license, duration, scheme) {
             try {
               if (!value) return;
               var text = decodeSealed(value);
@@ -1362,11 +1429,12 @@ object MediaSniffer {
                 if (media[i].url === text) { found = media[i]; break; }
               }
               if (!found) {
-                found = { url: text, type: '', drm: '', license: '', fallback: !!fallback, playing: false };
+                found = { url: text, type: '', drm: '', drmScheme: '', license: '', fallback: !!fallback, playing: false };
                 media.push(found);
               }
               if (type && !found.type) found.type = type;
               if (key && !found.drm) found.drm = key;
+              if (scheme && !found.drmScheme) found.drmScheme = scheme;
               if (license && !found.license) found.license = license;
               if (fallback) found.fallback = true;
               if (playing) {
@@ -1427,17 +1495,22 @@ object MediaSniffer {
               try {
                 var child = value[key];
                 if (typeof child === 'string') child = decodeSealed(child);
+                var lower = typeof child === 'string' ? key.toLowerCase() : '';
+                if (typeof child === 'string') {
+                  var detected = schemeOf(lower + ' ' + child);
+                  if (detected && !store.drmScheme) store.drmScheme = detected;
+                }
                 if (typeof child === 'string' && /^https?:\/\//i.test(child)) {
-                  var lower = key.toLowerCase();
                   if (/^(license|licenseurl|license_url|keyurl|key_url)${'$'}/.test(lower) ||
-                      /widevine|playready/i.test(lower)) {
+                      /widevine|playready|clearkey/i.test(lower + ' ' + child)) {
                     store.license = absolute(child);
                   }
                   if (/^(src|url|file|master|hls|hls2|hls3|hls4|mp4|dash|stream|link|m3u8_url|video_url|hls_url)${'$'}/.test(lower) ||
                       /\.(m3u8|mpd|mp4|webm)(\?|#|${'$'})/i.test(child)) {
                     var hint = /hls|m3u8/i.test(lower + ' ' + child) ? 'hls'
                       : (/dash|mpd/i.test(lower + ' ' + child) ? 'dash' : '');
-                    add(absolute(child), hint, '');
+                    add(absolute(child), hint, '', false, false, '', 0,
+                      schemeOf(lower + ' ' + child));
                   }
                 } else if (child && typeof child === 'object') {
                   walkConfig(child, depth + 1, seen);
@@ -1616,6 +1689,7 @@ object MediaSniffer {
                         url: absolute(link),
                         type: type,
                         drm: key,
+                        drmScheme: schemeOf(String(stream.drm_scheme || stream.drmScheme || stream.scheme || '')),
                         fallback: s !== index
                       });
                     }
@@ -1703,7 +1777,8 @@ object MediaSniffer {
 
           try {
             for (var s = 0; s < store.extra.length; s++) {
-              add(store.extra[s].url, store.extra[s].type, store.extra[s].drm, store.extra[s].fallback);
+              add(store.extra[s].url, store.extra[s].type, store.extra[s].drm,
+                store.extra[s].fallback, false, '', 0, store.extra[s].drmScheme);
             }
           } catch (e) { }
           scanWindow(window);
@@ -1730,6 +1805,7 @@ object MediaSniffer {
               playbackActive: !!store.playbackActive,
               playbackAt: store.playbackAt || 0,
               license: store.license || '',
+              drmScheme: store.drmScheme || '',
               image: thumbnail()
             });
           } catch (e) {
@@ -1740,6 +1816,7 @@ object MediaSniffer {
               playbackActive: !!store.playbackActive,
               playbackAt: store.playbackAt || 0,
               license: store.license || '',
+              drmScheme: store.drmScheme || '',
               image: thumbnail()
             });
           }
