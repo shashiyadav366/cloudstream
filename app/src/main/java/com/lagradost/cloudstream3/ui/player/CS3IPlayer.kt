@@ -115,6 +115,7 @@ import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import com.lagradost.cloudstream4.AppSettings
+import com.lagradost.cloudstream4.SoftwareDecoding
 import kotlinx.coroutines.delay
 import okhttp3.Interceptor
 import org.chromium.net.CronetEngine
@@ -177,9 +178,9 @@ class CS3IPlayer : IPlayer {
     private var urlAudioOnlyHint = false
 
     /**
-     * Shared compressor instance — only created when the setting is enabled.
-     * When disabled, this stays null and the audio pipeline is completely
-     * unmodified (no custom AudioProcessor, no custom AudioSink at all).
+     * Shared compressor instance. It stays in the audio pipeline even while the feature is
+     * disabled so it can be toggled instantly on the current playback; when disabled it simply
+     * passes samples through unchanged.
      */
     var compressor: DynamicRangeCompressor? = null
         private set
@@ -1097,13 +1098,14 @@ class CS3IPlayer : IPlayer {
             return getMediaItemBuilder(mimeType).setUri(url).build()
         }
 
-        private fun getTrackSelector(context: Context, maxVideoHeight: Int?): TrackSelector {
+        private fun getTrackSelector(context: Context, maxVideoHeight: Int?, tunnelingEnabled : Boolean): TrackSelector {
             val trackSelector = DefaultTrackSelector(context)
             trackSelector.parameters = trackSelector.buildUponParameters()
                 // This will not force higher quality videos to fail
                 // but will make the m3u8 pick the correct preferred
                 .setMaxVideoSize(Int.MAX_VALUE, maxVideoHeight ?: Int.MAX_VALUE)
                 .setPreferredAudioLanguage(null)
+                .setTunnelingEnabled(tunnelingEnabled)
                 .build()
             return trackSelector
         }
@@ -1311,6 +1313,7 @@ class CS3IPlayer : IPlayer {
          * Does not work if trackSelector is defined.
          **/
         maxVideoHeight: Int? = null,
+        tunnelingEnabled : Boolean,
         /** External audio tracks to merge with the video */
         audioSources: List<MediaSource> = emptyList()
     ): ExoPlayer {
@@ -1333,32 +1336,14 @@ class CS3IPlayer : IPlayer {
                         .build()
                 )
                 .setRenderersFactory { eventHandler, videoRendererEventListener, audioRendererEventListener, _, metadataRendererOutput ->
-                    val settingsManager = PreferenceManager.getDefaultSharedPreferences(context)
-                    val current = settingsManager.getInt(
-                        context.getString(R.string.software_decoding_key),
-                        -1
-                    )
-                    val isAudioOnly = current == 3 || current == 4
-                    val (isSoftwareDecodingEnabled, isSoftwareDecodingPreferred) = when (current) {
-                        0 -> true to false // HW+SW, aka on but prefer hw
-                        2 -> true to true // SW+HW, aka on but prefer sw
-                        1 -> false to false // HW, aka off
-                        3 -> true to true // HW+ but prefer sw audio
-                        4 -> true to false // HW+ but prefer hw audio
-                        // -1 = automatic
-                        // We do not want tv to have software decoding, because of crashes
-                        else -> isLayout(PHONE or EMULATOR) to false
-                    }
+                    val settings = AppSettings(context)
 
                     // Always build the compressor and keep it in the audio pipeline, even when
                     // the feature is currently disabled. This is what makes the compressor
                     // usable — and its dialog reachable from the player controls — instantly on
                     // a video that is already playing, instead of only after reopening the
                     // player. When disabled the processor copies samples through unchanged.
-                    val isCompressorEnabled = settingsManager.getBoolean(
-                        context.getString(R.string.compressor_enabled_key),
-                        false
-                    )
+                    val isCompressorEnabled = settings.player.compressorEnabled.get()
                     val activeCompressor = DynamicRangeCompressor().apply {
                         restoreSavedSettings()
                         // The feature toggle wins on a fresh player: when the feature is off the
@@ -1367,40 +1352,55 @@ class CS3IPlayer : IPlayer {
                     }
                     compressor = activeCompressor
 
-                    val factory = if (isAudioOnly) {
-                        FixedNextRenderersFactoryWithoutVideo(context, activeCompressor).apply {
-                            setEnableDecoderFallback(true)
-                            setExtensionRendererMode(
-                                if (isSoftwareDecodingPreferred)
-                                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-                                else
-                                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
-                            )
-                        }
-                    } else if (isSoftwareDecodingEnabled) {
-                        FixedNextRenderersFactory(context, activeCompressor).apply {
-                            setEnableDecoderFallback(true)
-                            setExtensionRendererMode(
-                                if (isSoftwareDecodingPreferred)
-                                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-                                else
-                                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
-                            )
-                        }
-                    } else {
-                        object : DefaultRenderersFactory(context) {
-                            @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-                            override fun buildAudioSink(
-                                ctx: Context,
-                                enableFloatOutput: Boolean,
-                                enableAudioTrackPlaybackParams: Boolean
-                            ) = DefaultAudioSink.Builder(ctx)
-                                .setEnableFloatOutput(enableFloatOutput)
-                                .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
-                                .setAudioProcessors(arrayOf<AudioProcessor>(activeCompressor))
-                                .build()
-                        }
+                    val audioDecoding = when (settings.player.audioSoftwareDecoding.get()) {
+                        SoftwareDecoding.Automatic -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                        SoftwareDecoding.Hardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                        SoftwareDecoding.HardwareThenSoftware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                        SoftwareDecoding.SoftwareThenHardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
                     }
+
+                    val videoDecoding = when (settings.player.videoSoftwareDecoding.get()) {
+                        SoftwareDecoding.Automatic ->
+                            // We do not want TV to have software decoding, because of crashes
+                            if (isLayout(PHONE or EMULATOR)) {
+                                DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                            } else {
+                                DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                            }
+
+                        SoftwareDecoding.Hardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                        SoftwareDecoding.HardwareThenSoftware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                        SoftwareDecoding.SoftwareThenHardware -> DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                    }
+
+                    val factory =
+                        if (videoDecoding != DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF || audioDecoding != DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF) {
+                            CustomRenderersFactory(
+                                context,
+                                compressor,
+                                audioDecoding = audioDecoding,
+                                videoDecoding = videoDecoding
+                            ).apply {
+                                setEnableDecoderFallback(true)
+                            }
+                        } else {
+                            // No extension renderers are needed, but the compressor must stay in
+                            // the audio pipeline so it can be toggled while playback is running.
+                            object : DefaultRenderersFactory(context) {
+                                @OptIn(UnstableApi::class)
+                                override fun buildAudioSink(
+                                    ctx: Context,
+                                    enableFloatOutput: Boolean,
+                                    enableAudioTrackPlaybackParams: Boolean
+                                ) = DefaultAudioSink.Builder(ctx)
+                                    .setEnableFloatOutput(enableFloatOutput)
+                                    .setEnableAudioOutputPlaybackParameters(
+                                        enableAudioTrackPlaybackParams
+                                    )
+                                    .setAudioProcessors(arrayOf<AudioProcessor>(activeCompressor))
+                                    .build()
+                            }
+                        }
 
                     val style = CustomDecoder.style
                     // Custom TextOutput to apply cue styling and rules to all subtitles
@@ -1495,8 +1495,9 @@ class CS3IPlayer : IPlayer {
                 }
                 .setTrackSelector(
                     trackSelector ?: getTrackSelector(
-                        context,
-                        maxVideoHeight
+                        context = context,
+                        maxVideoHeight = maxVideoHeight,
+                        tunnelingEnabled = tunnelingEnabled
                     )
                 )
                 // Allows any seeking to be +- 0.3s to allow for faster seeking
@@ -1720,7 +1721,7 @@ return exoPlayerBuilder.build().apply {
         Log.i(TAG, "loadExo")
         val maxVideoHeight = getMaxVideoHeight(context)
         val settings = AppSettings(context)
-
+        val tunnelingEnabled = settings.player.tunneledPlayback.get()
         try {
             hasUsedFirstRender = false
             isLiveStream = false
@@ -1750,6 +1751,7 @@ return exoPlayerBuilder.build().apply {
                 maxVideoHeight = maxVideoHeight,
                 audioSources = audioSources,
                 onlineSource = onlineSource,
+                tunnelingEnabled = tunnelingEnabled
             )
 
             event(PlayerAttachedEvent(exoPlayer))
