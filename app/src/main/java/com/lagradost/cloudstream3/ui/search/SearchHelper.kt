@@ -3,14 +3,11 @@ package com.lagradost.cloudstream3.ui.search
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import com.lagradost.cloudstream3.CommonActivity.activity
-import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
-import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.isLiveStream
 import com.lagradost.cloudstream3.isMovieType
-import com.lagradost.cloudstream3.providers.customlivestream.CustomExtraLiveApi
 import com.lagradost.cloudstream3.ui.download.DOWNLOAD_ACTION_PLAY_FILE
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup.handleDownloadClick
@@ -31,9 +28,9 @@ object SearchHelper {
      * Starts a Continue Watching entry directly in the player, skipping the provider page
      * load that used to happen first.
      *
-     * Only movies and live events take this path. Series keep the result page because the
-     * episode list is what advances Continue Watching to the next episode and enables the
-     * next/previous episode controls inside the player.
+     * Only movies take the direct player path. Live events still load the result page so
+     * the playable session is resolved fresh, but that page auto-starts playback. Series
+     * keep the result page because the episode list drives next/previous controls.
      *
      * @return true when the player was opened, false when the caller should use the regular
      * result page path instead (missing playable data, unknown plugin, or downloads).
@@ -74,27 +71,13 @@ object SearchHelper {
         return true
     }
 
-    /** Live cards from the bundled live source start their stream straight from the card. */
-    private fun startsPlaybackFromCard(card: SearchResponse): Boolean {
-        if (card is CardBadgeSearchResponse &&
-            card.badge.equals("LIVE", ignoreCase = true)
-        ) {
-            return true
-        }
-        return CustomExtraLiveApi.isExtra(card.url)
-    }
-
     fun handleSearchClickCallback(callback: SearchClickCallback) {
         val card = callback.card
         when (callback.action) {
             SEARCH_ACTION_LOAD -> {
-                // Live custom cards open the first fresh stream immediately. Upcoming
-                // cards stay on the result page until they are live.
-                if (startsPlaybackFromCard(card)) {
-                    loadSearchResult(card, START_ACTION_RESUME_LATEST)
-                } else {
-                    loadSearchResult(card)
-                }
+                // Every normal card click opens its detail page. Only Continue Watching
+                // (SEARCH_ACTION_PLAY_FILE) skips that step and starts playback directly.
+                loadSearchResult(card)
             }
 
             SEARCH_ACTION_PLAY_FILE -> {

@@ -109,6 +109,7 @@ import com.lagradost.cloudstream3.ui.result.START_ACTION_PLAY_EPISODE_FROM_SOURC
 import com.lagradost.cloudstream3.ui.result.setLinearListLayout
 import com.lagradost.cloudstream3.ui.setRecycledViewPool
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
 import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
@@ -184,11 +185,25 @@ class GeneratorPlayer : FullScreenPlayer() {
         private const val REMEMBER_PLAYBACK_CONFIRM_MS = 2_000L
 
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
+
+        /**
+         * A real play of a bundled custom live item gets one cache-bypassing session read.
+         * Public/extra live feeds and every other provider keep their existing link path.
+         */
+        private fun markCustomLiveManualPlay(generator: VideoGenerator<*>, index: Int) {
+            val repo = generator as? RepoLinkGenerator ?: return
+            val episode = repo.videos.getOrNull(index)
+            val apiName = episode?.apiName ?: repo.page?.apiName ?: return
+            if (apiName != CustomLiveStreamApi.SOURCE) return
+            CustomLiveStreamProvider.markManualPlay(episode?.data)
+        }
+
         fun newInstance(
             generator: VideoGenerator<*>,
             index: Int,
             incognito: Boolean = false
         ): Bundle {
+            markCustomLiveManualPlay(generator, index)
             val uuid = UUID.randomUUID().toString()
             generators[uuid] = generator
             return Bundle().apply {
@@ -370,7 +385,12 @@ class GeneratorPlayer : FullScreenPlayer() {
             "source failed, trying next source " +
                     "${videoLinkKey(candidate)?.let { StreamRequestContext.safeTarget(it) } ?: "unknown"}"
         )
-        loadLink(candidate, sameEpisode = true, forcePlay = player.getIsPlaying(), freshStart = true)
+        loadLink(
+            candidate,
+            sameEpisode = true,
+            forcePlay = !player.hasUserPaused(),
+            freshStart = true,
+        )
         return true
     }
 
@@ -2163,7 +2183,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                 // A real 401/403 wins over a pending proactive timer; the renewed link will
                 // schedule its own next refresh when it is loaded.
                 signedUrlRefreshJob?.cancel()
+                PlaybackTelemetry.recordRenewalAttempt()
                 Log.i(TAG, "playerError: authorization expired, re-resolving stream from provider")
+                PlaybackTelemetry.logSummary(TAG)
                 startAuthorizationRenewal(activeLink, exception)
                 return
             }
@@ -2182,13 +2204,15 @@ class GeneratorPlayer : FullScreenPlayer() {
                 // an exponential backoff. Re-requesting the playlists is what picks up fresh
                 // live-segment state for genuinely transient failures.
                 val attempt = prepareRetryPolicy.recordRetry()
+                PlaybackTelemetry.recordPrepareRetry()
                 Log.i(
                     TAG,
                     "playerError: transient failure, exp-backoff prepare() retry " +
                             "$attempt/${PrepareRetryPolicy.MAX_RETRIES}"
                 )
+                PlaybackTelemetry.logSummary(TAG, info = false)
                 // A background retry must not override an explicit pause.
-                if (player.getIsPlaying()) {
+                if (!player.hasUserPaused()) {
                     player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
                 }
                 return
@@ -2198,7 +2222,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         // Same-URL recovery is exhausted. Walk the remaining sources once before surfacing.
         if (tryAutomaticSourceFallback(currentSelectedLink)) return
 
+        PlaybackTelemetry.recordFatalPlayerError(errorKind.name)
         Log.i(TAG, "playerError: no untried sources left, surfacing error")
+        PlaybackTelemetry.logSummary(TAG)
         handlePlayerError(exception)
     }
 
@@ -2265,11 +2291,13 @@ class GeneratorPlayer : FullScreenPlayer() {
                 if (streamRenewalJob?.isActive == true) continue
                 if (!proactiveRefreshBudget.tryBeginAttempt(current.url)) continue
 
+                PlaybackTelemetry.recordRenewalAttempt()
                 Log.i(
                     TAG,
                     "signed URL nearing expiry, refreshing proactively " +
                             "target=${StreamRequestContext.safeTarget(current.url)}"
                 )
+                PlaybackTelemetry.logSummary(TAG, info = false)
                 val freshLink = try {
                     val candidates = regenerateFreshLinks()
                     if (unsignedSignedLink) {
@@ -2343,6 +2371,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         oldUrl: String,
         previous: VideoLink?,
         freshLink: ExtractorLink,
+        forcePlay: Boolean = !player.hasUserPaused(),
     ) {
         val freshPair: VideoLink = freshLink to null
         viewModel.modifyState {
@@ -2362,14 +2391,18 @@ class GeneratorPlayer : FullScreenPlayer() {
                 "renewed CDN host/path changed, reloading once " +
                         "target=${StreamRequestContext.safeTarget(freshLink.url)}"
             )
-            loadLink(freshPair, sameEpisode = true, forcePlay = player.getIsPlaying())
+            PlaybackTelemetry.recordReload()
+            PlaybackTelemetry.logSummary(TAG)
+            loadLink(freshPair, sameEpisode = true, forcePlay = forcePlay)
             return
         }
 
+        PlaybackTelemetry.recordInPlaceSwap()
         player.updateActiveStreamUrl(freshLink.url, freshLink.headers)
         // The new token needs its own proactive schedule; this call also cancels the job that
         // is running now, which is safe because the swap has already been committed.
         scheduleSignedUrlRefresh(freshPair)
+        PlaybackTelemetry.logSummary(TAG, info = false)
     }
 
     /**
@@ -2432,18 +2465,15 @@ class GeneratorPlayer : FullScreenPlayer() {
                     return@runOnMainThread
                 }
 
-                val freshPair: VideoLink = warmedLink to null
-                if (previousLink != null && previousLink !== freshPair) {
-                    // Do not mark the old link as broken: it is being replaced by a working one,
-                    // so the UI must not flash an error row or offer it again during recovery.
-                    viewModel.modifyState { replace(previousLink, freshPair) }
-                } else {
-                    viewModel.modifyState { add(freshPair) }
+                val wasPlaying = !player.hasUserPaused()
+                installRenewedLinkInPlace(current.url, previousLink, warmedLink, forcePlay = wasPlaying)
+                if (StreamRequestContext.isSameLocation(current.url, warmedLink.url)) {
+                    // Player already errored; in-place swap updated credentials but cannot restart it.
+                    player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
+                    if (!wasPlaying) {
+                        player.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Player)
+                    }
                 }
-                BrowserScreen.replaceDetectedMediaUrl(
-                    current.url, warmedLink.url, warmedLink.headers
-                )
-                loadLink(freshPair, sameEpisode = true, forcePlay = player.getIsPlaying())
             }
         }
     }
@@ -2921,7 +2951,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 if (setSubtitles(current, false)) {
                     player.saveData()
                     player.reloadPlayer(ctx)
-                    if (player.getIsPlaying()) {
+                    if (!player.hasUserPaused()) {
                         player.handleEvent(CSPlayerEvent.Play)
                     }
                     return true
@@ -2933,7 +2963,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                     if (setSubtitles(sub, false)) {
                         player.saveData()
                         player.reloadPlayer(ctx)
-                        if (player.getIsPlaying()) {
+                        if (!player.hasUserPaused()) {
                             player.handleEvent(CSPlayerEvent.Play)
                         }
                         return true
@@ -2957,7 +2987,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
         player.saveData()
         player.reloadPlayer(ctx)
-        if (player.getIsPlaying()) {
+        if (!player.hasUserPaused()) {
             player.handleEvent(CSPlayerEvent.Play)
         }
     }

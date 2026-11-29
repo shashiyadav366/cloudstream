@@ -165,7 +165,9 @@ object BrowserSessionBackup {
             val nowSeconds = System.currentTimeMillis() / 1000L
             val managed = parseNetscapeCookies(text, nowSeconds)
                 .filter { isFreshManagedCookie(it, nowSeconds) }
-            if (managed.isEmpty()) continue
+            // A fresh sessionUserUP alone is not a usable provider session: the private capture
+            // step requires userUP. Do not count such a file as loaded cookies.
+            if (managed.none { it.name.equals("userUP", ignoreCase = true) }) continue
 
             val stored = installNetscapeCookies(context, managed)
             if (stored > 0) {
@@ -184,7 +186,11 @@ object BrowserSessionBackup {
             return listOf(rawUrl(source.owner, source.repo, source.ref, source.path))
         }
 
-        val candidates = collectCookieCandidates(source, source.path ?: "cookies")
+        val candidates = linkedSetOf<String>()
+        // A pinned raw .txt URL names one exact file. Try it before commit discovery so a
+        // rate-limited or incomplete GitHub lookup cannot hide the file the user supplied.
+        if (url.endsWith(".txt", ignoreCase = true)) candidates += url
+        candidates.addAll(collectCookieCandidates(source, source.path ?: "cookies"))
         if (candidates.isEmpty() && source.path == null) {
             candidates.addAll(collectCookieCandidates(source, null))
         }

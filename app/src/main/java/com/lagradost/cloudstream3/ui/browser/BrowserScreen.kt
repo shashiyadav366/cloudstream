@@ -354,13 +354,12 @@ object BrowserScreen : Screen {
                 }
                 cookieImportBusy = false
                 result.onSuccess { count ->
+                    if (CustomLiveStreamVisibility.isEnabled(context)) {
+                        CustomLiveStreamProvider.onCookieUrlImported(context)
+                    }
                     if (count == 0) {
                         showToast(R.string.browser_cookie_import_none)
                     } else {
-                        if (CustomLiveStreamVisibility.isEnabled(context)) {
-                            CustomLiveStreamProvider.captureBrowserSession()
-                            CustomLiveStreamRenewalWorker.enqueue(context)
-                        }
                         showToast(context.getString(R.string.browser_cookie_import_success, count))
                         manager.reload()
                         refreshCollections()

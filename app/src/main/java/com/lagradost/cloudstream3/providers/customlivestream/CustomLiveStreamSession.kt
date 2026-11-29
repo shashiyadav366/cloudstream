@@ -4,6 +4,7 @@ import android.webkit.CookieManager
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKeySync
 import org.json.JSONObject
+import java.net.URI
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -25,6 +26,7 @@ object CustomLiveStreamSession {
     private const val SESSION_EXPIRY_KEY = "customlivestream_session_expiry"
     private const val MAIN = "https://www.hotstar.com"
     private const val DOMAIN = ".hotstar.com"
+    private const val HOST = "hotstar.com"
     private val SESSION_URLS = listOf("$MAIN/", "https://hotstar.com/")
     private val SESSION_DOMAINS: List<String?> =
         listOf(null, ".hotstar.com", "hotstar.com", "www.hotstar.com")
@@ -338,6 +340,13 @@ object CustomLiveStreamSession {
             .map { it.substringAfter("=").trim() }
             .firstOrNull { isAccountToken(it) }
             .orEmpty()
+
+    /** True for inbuilt-browser pages that can carry this provider's login session. */
+    fun isProviderUrl(url: String): Boolean {
+        val host = runCatching { URI(url).host }.getOrNull().orEmpty()
+        return host.equals(HOST, ignoreCase = true) ||
+            host.endsWith(".$HOST", ignoreCase = true)
+    }
 
     /** A saved copy only counts as usable when it holds a live account token. */
     fun hasSavedCookies(): Boolean = savedUserToken().isNotBlank()

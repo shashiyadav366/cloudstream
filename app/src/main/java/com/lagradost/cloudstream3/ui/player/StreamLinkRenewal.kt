@@ -31,8 +31,10 @@ object StreamLinkRenewal {
     /**
      * Expiry of a signed URL in epoch milliseconds, or null when the URL is not one we can
      * safely reason about. Covers CloudFront/AIV (`Expires` + `Signature`/`Key-Pair-Id`),
-     * nginx-style (`expires` + `md5`) and Akamai tokens (`hdnea`/`hdnts` with `exp=`). Query
-     * parameter names are compared without regard to case because providers are inconsistent.
+     * nginx-style (`expires` + `md5`) and Akamai tokens (`hdnea`/`hdnts` with `exp=`). Also
+     * recognizes common signed expiry params (`exp`, `expires`, `expiry`, `se`, `ts`, `e`) in
+     * Unix seconds/milliseconds or ISO-8601 form when there is recognizable signed context.
+     * Query parameter names are compared without regard to case because providers are inconsistent.
      */
     fun signedExpiryMillis(url: String): Long? {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
@@ -48,25 +50,48 @@ object StreamLinkRenewal {
             expiryFromToken(uri.getQueryParameter(tokenName))?.let { return it }
         }
 
-        val expiryName = names.firstOrNull { name ->
-            name.equals("Expires", ignoreCase = true) ||
-                    name.equals("expires", ignoreCase = true) ||
-                    name.equals("expire", ignoreCase = true) ||
-                    name.equals("exp", ignoreCase = true)
-        } ?: return null
-        val signatureName = names.firstOrNull { name ->
-            name.equals("Signature", ignoreCase = true) ||
-                    name.equals("sig", ignoreCase = true) ||
-                    name.equals("md5", ignoreCase = true) ||
-                    name.equals("token", ignoreCase = true) ||
-                    name.equals("x-amz-signature", ignoreCase = true) ||
-                    name.equals("Key-Pair-Id", ignoreCase = true) ||
-                    name.equals("hdnea", ignoreCase = true) ||
-                    name.equals("hdnts", ignoreCase = true)
-        } ?: return null
-        if (uri.getQueryParameter(signatureName).isNullOrBlank()) return null
+        val expiryName = names.firstOrNull(::isExpiryParamName) ?: return null
+        val hasSignedContext = names.any(::isSignedContextParamName)
+        if (!hasSignedContext) return null
 
-        return normalizeEpoch(uri.getQueryParameter(expiryName)?.toLongOrNull() ?: return null)
+        val rawValue = uri.getQueryParameter(expiryName)?.takeIf { it.isNotBlank() } ?: return null
+        return parseExpiryValue(rawValue)
+    }
+
+    private fun isExpiryParamName(name: String): Boolean =
+        name.equals("Expires", ignoreCase = true) ||
+                name.equals("expires", ignoreCase = true) ||
+                name.equals("expire", ignoreCase = true) ||
+                name.equals("expiry", ignoreCase = true) ||
+                name.equals("exp", ignoreCase = true) ||
+                name.equals("se", ignoreCase = true) ||
+                name.equals("ts", ignoreCase = true) ||
+                name.equals("e", ignoreCase = true)
+
+    private fun isSignedContextParamName(name: String): Boolean =
+        name.equals("Signature", ignoreCase = true) ||
+                name.equals("sig", ignoreCase = true) ||
+                name.equals("md5", ignoreCase = true) ||
+                name.equals("token", ignoreCase = true) ||
+                name.equals("x-amz-signature", ignoreCase = true) ||
+                name.equals("Key-Pair-Id", ignoreCase = true) ||
+                name.equals("hdnea", ignoreCase = true) ||
+                name.equals("hdnts", ignoreCase = true) ||
+                name.equals("hmac", ignoreCase = true) ||
+                name.equals("Policy", ignoreCase = true) ||
+                name.equals("st", ignoreCase = true) ||
+                name.equals("sp", ignoreCase = true) ||
+                name.equals("sv", ignoreCase = true) ||
+                name.equals("sr", ignoreCase = true)
+
+    private fun parseExpiryValue(raw: String): Long? {
+        raw.toLongOrNull()?.let { return normalizeEpoch(it) }
+
+        val trimmed = raw.trim()
+        runCatching { java.time.Instant.parse(trimmed).toEpochMilli() }.getOrNull()?.let { return it }
+        runCatching { java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }
+            .getOrNull()?.let { return it }
+        return null
     }
 
     private fun expiryFromToken(value: String?): Long? {
@@ -154,7 +179,9 @@ object StreamLinkRenewal {
             .distinct()
     }
 
-    private val PROACTIVE_LEAD_TIMES_MS = longArrayOf(5 * 60_000L, 90_000L, 30_000L)
+    // A 5-minute lead fires immediately for the short-lived tokens these CDNs hand out, which
+    // turns a healthy first open into an unnecessary second load. Refresh later instead.
+    private val PROACTIVE_LEAD_TIMES_MS = longArrayOf(90_000L, 30_000L, 10_000L)
     private const val PROACTIVE_MIN_REMAINING_MS = 30_000L
     private const val PROACTIVE_MIN_FIRST_DELAY_MS = 5_000L
     private const val PROACTIVE_MIN_LAST_LEAD_MS = 5_000L

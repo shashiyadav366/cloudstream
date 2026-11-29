@@ -132,6 +132,9 @@ import kotlin.uuid.toJavaUuid
 const val TAG = "CS3ExoPlayer"
 const val PREFERRED_AUDIO_LANGUAGE_KEY = "preferred_audio_language"
 
+/** Only auto-seek forward when a live stream starts more than this far behind the edge. */
+private const val LIVE_CATCHUP_THRESHOLD_MS = 30_000L
+
 /** toleranceBeforeUs – The maximum time that the actual position seeked to may precede the
  * requested seek position, in microseconds. Must be non-negative. */
 const val toleranceBeforeUs = 300_000L
@@ -147,6 +150,8 @@ class CS3IPlayer : IPlayer {
     private var playerListener: Player.Listener? = null
     private var offlineResumeListener: Player.Listener? = null
     private var isPlaying = false
+    private var userPaused = false
+    private var liveEdgeCatchupAppliedFor: String? = null
     private var exoPlayer: ExoPlayer? = null
         set(value) {
             // If the old value is not null then the player has not been properly released.
@@ -225,6 +230,8 @@ class CS3IPlayer : IPlayer {
     override fun getDuration(): Long? = exoPlayer?.duration
     override fun getPosition(): Long? = exoPlayer?.currentPosition
     override fun getIsPlaying(): Boolean = isPlaying
+    override fun getPlayWhenReady(): Boolean = exoPlayer?.playWhenReady ?: isPlaying
+    override fun hasUserPaused(): Boolean = userPaused
     override fun getVolume(): Float = exoPlayer?.volume ?: 1f
     override fun getPlaybackSpeed(): Float = playBackSpeed
 
@@ -350,6 +357,10 @@ class CS3IPlayer : IPlayer {
         startPosition?.let {
             playbackPosition = it
         }
+
+        // A new video or an explicit live-source switch is a fresh user intent. Only automatic
+        // same-episode reloads keep the remembered explicit pause.
+        if (!sameEpisode || freshStart) userPaused = false
 
         // we want autoplay because of TV and UX
         isPlaying = autoPlay ?: isPlaying
@@ -1175,6 +1186,7 @@ class CS3IPlayer : IPlayer {
             exoPlayer?.apply {
                 when (event) {
                     CSPlayerEvent.Play -> {
+                        if (source == PlayerEventSource.UI) userPaused = false
                         event(PlayEvent(source))
                         // Always carry the play intent explicitly. A player rebuilt while
                         // buffering can be sitting in STATE_IDLE with playWhenReady=false; in
@@ -1200,6 +1212,7 @@ class CS3IPlayer : IPlayer {
                     }
 
                     CSPlayerEvent.Pause -> {
+                        if (source == PlayerEventSource.UI) userPaused = true
                         event(PauseEvent(source))
                         pause()
                     }
@@ -1325,9 +1338,9 @@ class CS3IPlayer : IPlayer {
                 // starts from its own estimate and ramps up naturally.
                 .setBandwidthMeter(DefaultBandwidthMeter.Builder(context).build())
                 .setMediaSourceFactory(
-                    DefaultMediaSourceFactory(context).setLiveTargetOffsetMs(
-                        PREFERRED_LIVE_OFFSET
-                    )
+                    DefaultMediaSourceFactory(context)
+                        .setLiveTargetOffsetMs(PREFERRED_LIVE_OFFSET)
+                        .setLoadErrorHandlingPolicy(TransientLoadErrorHandlingPolicy())
                 )
                 .setLivePlaybackSpeedControl(
                     DefaultLivePlaybackSpeedControl.Builder()
@@ -1554,6 +1567,8 @@ class CS3IPlayer : IPlayer {
             }
         }
 
+        val loadErrorHandlingPolicy = TransientLoadErrorHandlingPolicy()
+
         // Applied to the factory that is actually used, so live starts [PREFERRED_LIVE_OFFSET]
         // behind the edge instead of ExoPlayer's (much larger) default target.
         val defaultMediaSourceFactory = (if (dataSourceFactory != null) {
@@ -1561,6 +1576,7 @@ class CS3IPlayer : IPlayer {
         } else {
             DefaultMediaSourceFactory(context, extractorFactor)
         }).setLiveTargetOffsetMs(PREFERRED_LIVE_OFFSET)
+            .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
 
         // If there is only one item then treat it as normal, if multiple: concatenate the items.
         val videoMediaSource = if (mediaItemSlices.size == 1) {
@@ -1586,10 +1602,12 @@ class CS3IPlayer : IPlayer {
 
                         if (item.hls) {
                             HlsMediaSource.Factory(client)
+                                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                                 .setDrmSessionManagerProvider { manager }
                                 .createMediaSource(item.mediaItem)
                         } else {
                             DashMediaSource.Factory(client)
+                                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                                 .setDrmSessionManagerProvider { manager }
                                 .createMediaSource(item.mediaItem)
                         }
@@ -1613,10 +1631,12 @@ class CS3IPlayer : IPlayer {
 
                         if (item.hls) {
                             HlsMediaSource.Factory(client)
+                                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                                 .setDrmSessionManagerProvider { manager }
                                 .createMediaSource(item.mediaItem)
                         } else {
                             DashMediaSource.Factory(client)
+                                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                                 .setDrmSessionManagerProvider { manager }
                                 .createMediaSource(item.mediaItem)
                         }
@@ -1705,6 +1725,7 @@ return exoPlayerBuilder.build().apply {
             updateAudioOnlyStream(currentTracks)
             setPlaybackSpeed(this@CS3IPlayer.playBackSpeed)
             event(PlaybackSpeedChangedEvent(this@CS3IPlayer.getPlaybackSpeed()))
+            catchUpToLiveEdge()
         }
     })
 }
@@ -1931,6 +1952,7 @@ return exoPlayerBuilder.build().apply {
 
                     when (playbackState) {
                         Player.STATE_READY -> {
+                            catchUpToLiveEdge()
                             onRenderFirst()
                         }
 
@@ -2303,6 +2325,7 @@ return exoPlayerBuilder.build().apply {
         forcePlay: Boolean = false,
     ) {
         Log.i(TAG, "loadOnlinePlayer name=${link.name} target=${StreamRequestContext.safeTarget(link.url)}")
+        liveEdgeCatchupAppliedFor = null
         try {
             val mime = when (link.type) {
                 ExtractorLinkType.M3U8 -> MimeTypes.APPLICATION_M3U8
@@ -2481,12 +2504,39 @@ return exoPlayerBuilder.build().apply {
         }
     }
 
+    /**
+     * Some live manifests still start from the beginning of their DVR window even with
+     * setLiveTargetOffsetMs(). Jump once to the real live edge, leaving the preferred
+     * 5-second buffer behind it. Seeking never changes play/pause state.
+     */
+    private fun catchUpToLiveEdge() {
+        val player = exoPlayer ?: return
+        val key = currentLink?.url ?: return
+        if (liveEdgeCatchupAppliedFor == key) return
+        if (!player.isCurrentMediaItemDynamic || !player.isCurrentMediaItemSeekable) return
+        val duration = player.duration
+        if (duration == TIME_UNSET || duration <= 0L) return
+        val offset = player.currentLiveOffset
+        if (offset == TIME_UNSET || offset <= PREFERRED_LIVE_OFFSET + LIVE_CATCHUP_THRESHOLD_MS) return
+
+        liveEdgeCatchupAppliedFor = key
+        // The offset can briefly report more than the DVR window on some live playlists.
+        // Clamp to the window end so the first seek never lands past the live edge.
+        val liveEdge = duration - PREFERRED_LIVE_OFFSET
+        val target = minOf(player.currentPosition + offset - PREFERRED_LIVE_OFFSET, liveEdge)
+            .coerceAtLeast(0L)
+        Log.i(TAG, "live stream started ${offset}ms behind edge, seeking to live edge")
+        player.seekTo(target)
+    }
+
     override fun updateActiveStreamUrl(url: String, headers: Map<String, String>?) {
         activeRequestContext?.updateStream(url, headers)
     }
 
     override fun reloadPlayer(context: Context) {
         Log.i(TAG, "reloadPlayer")
+        PlaybackTelemetry.recordReload()
+        PlaybackTelemetry.logSummary(TAG, info = false)
 
         // A reload is not a fresh open: it must preserve whether the user was watching.
         // Capture playWhenReady before release() clears it, because isPlaying can be false

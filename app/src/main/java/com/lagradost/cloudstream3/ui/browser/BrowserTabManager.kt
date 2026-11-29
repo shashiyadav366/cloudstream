@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.LinkBlocker
@@ -576,6 +577,7 @@ class BrowserTabManager(context: Context) {
             }
             addHistory(tab, url, title.ifBlank { tab.title })
             saveTabs()
+            CustomLiveStreamProvider.onBrowserLogin(url)
             if (activeTab?.id == tab.id) refreshLayout?.isRefreshing = false
         }
 

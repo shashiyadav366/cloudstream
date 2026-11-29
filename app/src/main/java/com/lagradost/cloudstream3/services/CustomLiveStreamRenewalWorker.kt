@@ -102,6 +102,25 @@ class CustomLiveStreamRenewalWorker(
             )
         }
 
+        /** Retries shortly before expiry when only a browser session is available. */
+        private fun scheduleRetry(context: Context, expiry: Long) {
+            val remaining = expiry - System.currentTimeMillis()
+            if (remaining <= 0L || !CustomLiveStreamVisibility.isEnabled(context)) return
+            val delay = (remaining / 2)
+                .coerceAtMost(FALLBACK_DELAY_MS)
+                .coerceAtLeast(30_000L)
+            val request = OneTimeWorkRequestBuilder<CustomLiveStreamRenewalWorker>()
+                .setInitialDelay(delay, TimeUnit.MILLISECONDS)
+                .addTag(WORK_TAG)
+                .setConstraints(networkConstraints())
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_NAME_NOW,
+                ExistingWorkPolicy.REPLACE,
+                request,
+            )
+        }
+
         fun enqueue(context: Context?) {
             if (context == null) return
             val workManager = WorkManager.getInstance(context)
@@ -165,7 +184,10 @@ class CustomLiveStreamRenewalWorker(
         }
 
         val urls = renewalUrls()
-        if (urls.isEmpty()) return Result.success()
+        if (urls.isEmpty()) {
+            scheduleRetry(applicationContext, expiry)
+            return Result.success()
+        }
 
         for (candidate in urls) {
             CustomLiveStreamSession.clearStaleSessionCookies()
@@ -184,11 +206,14 @@ class CustomLiveStreamRenewalWorker(
         if (hasFreshToken()) {
             CustomLiveStreamSession.restoreCookies()
             CustomLiveStreamProvider.invalidateCaches()
-            if (CustomLiveStreamSession.sessionExpiresAt > System.currentTimeMillis() +
-                PRE_EXPIRY_WINDOW_MS
-            ) {
+            val nextExpiry = CustomLiveStreamSession.sessionExpiresAt
+            if (nextExpiry > System.currentTimeMillis() + PRE_EXPIRY_WINDOW_MS) {
                 enqueue(applicationContext)
+            } else {
+                scheduleRetry(applicationContext, nextExpiry)
             }
+        } else {
+            scheduleRetry(applicationContext, expiry)
         }
         return Result.success()
     }

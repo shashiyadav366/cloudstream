@@ -5,7 +5,6 @@ import android.text.InputType
 import androidx.appcompat.app.AlertDialog
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.R
-import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.Coroutines.main
@@ -62,8 +61,8 @@ object CustomLiveStreamSettings {
 
             // Persist the URL first, synchronously. Even if the import fails or the app is killed
             // immediately, the provider will retry with this URL the next time it is opened.
-            CustomLiveStreamSession.cookieUrl = url
-            CustomLiveStreamSession.clearSavedCookies()
+            // Reusing the browser-field helper clears any old session and expiry for a new URL.
+            CustomLiveStreamSession.rememberCookieUrl(url)
             CustomLiveStreamSession.clearStaleSessionCookies()
             CustomLiveStreamProvider.invalidateCaches()
 
@@ -71,8 +70,7 @@ object CustomLiveStreamSettings {
                 val loaded = runCatching {
                     BrowserSessionBackup.importCustomLiveCookieUrl(context, url)
                 }.getOrDefault(0)
-                CustomLiveStreamSession.captureCookies()
-                CustomLiveStreamRenewalWorker.enqueue(context)
+                CustomLiveStreamProvider.onCookieUrlImported(context)
                 main {
                     if (loaded > 0) showToast(R.string.custom_live_cookie_url_saved)
                     else showToast(R.string.custom_live_cookie_url_failed)

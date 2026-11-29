@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.providers.customlivestream
 
+import android.content.Context
 import android.util.Log
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.CardBadgeSearchResponse
@@ -21,6 +22,7 @@ import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.browser.BrowserSettings
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -60,6 +62,45 @@ class CustomLiveStreamProvider : MainAPI() {
         /** Forces one cache-bypassing session read on first play without re-importing cookies. */
         private val initialSessionRefresh = AtomicBoolean(true)
 
+        /**
+         * Marks a real user play action. The next link load takes the verified fresh path
+         * without touching setup state, saved cookies, or the renewal/import flags.
+         */
+        fun markManualPlay(data: String? = null) {
+            val activity = CommonActivity.activity ?: return
+            if (!CustomLiveStreamVisibility.isEnabled(activity)) return
+            if (!data.isNullOrBlank() && CustomExtraLiveApi.isExtra(data)) return
+            initialSessionRefresh.set(true)
+        }
+
+        /** Reads a fresh login automatically when the inbuilt browser finishes a provider page. */
+        fun onBrowserLogin(url: String): Boolean {
+            val context = CloudStreamApp.context ?: return false
+            if (!CustomLiveStreamVisibility.isEnabled(context)) return false
+            if (!CustomLiveStreamSession.isProviderUrl(url)) return false
+            return captureAndSchedule(context)
+        }
+
+        /** Reads a cookie URL imported from either setup field and arms its renewal immediately. */
+        fun onCookieUrlImported(context: Context): Boolean {
+            val appContext = context.applicationContext
+            if (!CustomLiveStreamVisibility.isEnabled(appContext)) return false
+            return captureAndSchedule(appContext)
+        }
+
+        /**
+         * Saves a UI-supplied session once, refreshes caches only when its expiry moved, and always
+         * re-arms the alarm so a newly entered URL cannot rely on an older scheduled time.
+         */
+        private fun captureAndSchedule(context: Context): Boolean {
+            val before = CustomLiveStreamSession.sessionExpiresAt
+            if (!CustomLiveStreamSession.captureBrowserCookies()) return false
+            CustomLiveStreamSession.restoreCookies()
+            if (CustomLiveStreamSession.sessionExpiresAt != before) invalidateCaches()
+            CustomLiveStreamRenewalWorker.enqueue(context)
+            return true
+        }
+
         /** Setup starts on first Home load, not when the visibility switch is flipped. */
         private val setupPending = AtomicBoolean(false)
 
@@ -74,6 +115,15 @@ class CustomLiveStreamProvider : MainAPI() {
 
         private fun consumeInitialSessionRefresh(): Boolean =
             initialSessionRefresh.getAndSet(false)
+
+        /** Keeps the expiry alarm aligned with the latest session read from the inbuilt browser. */
+        private fun captureSessionAndReschedule() {
+            val before = CustomLiveStreamSession.sessionExpiresAt
+            CustomLiveStreamSession.captureCookies()
+            if (CustomLiveStreamSession.sessionExpiresAt != before) {
+                CloudStreamApp.context?.let { CustomLiveStreamRenewalWorker.enqueue(it) }
+            }
+        }
 
         /** User-supplied URLs in priority order: this provider's field, then the browser field. */
         private fun renewalUrls(): List<String> = buildList {
@@ -160,7 +210,7 @@ class CustomLiveStreamProvider : MainAPI() {
         // Re-install the private copy, then extract the freshest session from the inbuilt
         // browser. If the browser is logged in, it wins over the saved URL.
         CustomLiveStreamSession.restoreCookies()
-        CustomLiveStreamSession.captureCookies()
+        captureSessionAndReschedule()
         val now = System.currentTimeMillis()
         var sessionExpiry = CustomLiveStreamSession.sessionExpiresAt
         var stale = if (sessionExpiry > 0L) {
@@ -188,7 +238,7 @@ class CustomLiveStreamProvider : MainAPI() {
         // The site may have already refreshed the browser session. Extract once more before
         // considering the saved URL. A valid browser session always wins and is never replaced.
         if (stale && token.isNotBlank()) {
-            CustomLiveStreamSession.captureCookies()
+            captureSessionAndReschedule()
             token = CustomLiveStreamApi.userToken()
             sessionExpiry = CustomLiveStreamSession.sessionExpiresAt
             stale = sessionExpiry <= 0L || now >= sessionExpiry - SESSION_REFRESH_MARGIN_MS
@@ -221,7 +271,7 @@ class CustomLiveStreamProvider : MainAPI() {
                     CustomLiveStreamSession.lastRefreshAt = System.currentTimeMillis()
                     // The cookie file can contain a guest token beside the account token. Save
                     // only the account session and re-install it cleanly into WebView.
-                    CustomLiveStreamSession.captureCookies()
+                    captureSessionAndReschedule()
                     CustomLiveStreamSession.restoreCookies()
                 }
                 Log.i(
@@ -232,7 +282,7 @@ class CustomLiveStreamProvider : MainAPI() {
                 Log.i(TAG, "auto import skipped: urls=${urls.size} allowed=$allowed")
             }
         }
-        if (token.isNotBlank()) CustomLiveStreamSession.captureCookies()
+        if (token.isNotBlank()) captureSessionAndReschedule()
         if (token.isBlank()) {
             token = CustomLiveStreamApi.guestToken(force = retry || force)
             Log.i(TAG, "guest session tokenPresent=${token.isNotBlank()}")
@@ -540,9 +590,11 @@ class CustomLiveStreamProvider : MainAPI() {
         val initial = consumeInitialSessionRefresh()
         val currentToken = sessionToken()
         val cold = !CustomLiveStreamApi.hasCached(data, currentToken)
-        val fresh = renewed || cold
+        // The first manual play must take the same verified path as renewal. Otherwise the
+        // result-page preload can hand the player a short-lived cached link that fails once.
+        val fresh = renewed || cold || initial
         val token = if (fresh) {
-            sessionToken(bypassCache = true, force = true)
+            sessionToken(bypassCache = true, force = renewed)
         } else {
             currentToken
         }

@@ -227,6 +227,10 @@ interface IPlayer {
     fun setPlaybackSpeed(speed: Float)
 
     fun getIsPlaying(): Boolean
+    /** Whether playback was requested by the user, even while buffering or recovering. */
+    fun getPlayWhenReady(): Boolean
+    /** True only after an explicit UI pause, so automatic recovery never pauses by itself. */
+    fun hasUserPaused(): Boolean
     /** Current player duration in milliseconds */
     fun getDuration(): Long?
     /** Current player position in milliseconds */
