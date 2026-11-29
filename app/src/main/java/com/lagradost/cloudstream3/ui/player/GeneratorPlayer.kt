@@ -370,7 +370,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             "source failed, trying next source " +
                     "${videoLinkKey(candidate)?.let { StreamRequestContext.safeTarget(it) } ?: "unknown"}"
         )
-        loadLink(candidate, sameEpisode = true, forcePlay = true, freshStart = true)
+        loadLink(candidate, sameEpisode = true, forcePlay = player.getIsPlaying(), freshStart = true)
         return true
     }
 
@@ -2187,7 +2187,10 @@ class GeneratorPlayer : FullScreenPlayer() {
                     "playerError: transient failure, exp-backoff prepare() retry " +
                             "$attempt/${PrepareRetryPolicy.MAX_RETRIES}"
                 )
-                player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
+                // A background retry must not override an explicit pause.
+                if (player.getIsPlaying()) {
+                    player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
+                }
                 return
             }
         }
@@ -2359,7 +2362,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 "renewed CDN host/path changed, reloading once " +
                         "target=${StreamRequestContext.safeTarget(freshLink.url)}"
             )
-            loadLink(freshPair, sameEpisode = true, forcePlay = true)
+            loadLink(freshPair, sameEpisode = true, forcePlay = player.getIsPlaying())
             return
         }
 
@@ -2440,7 +2443,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 BrowserScreen.replaceDetectedMediaUrl(
                     current.url, warmedLink.url, warmedLink.headers
                 )
-                loadLink(freshPair, sameEpisode = true, forcePlay = true)
+                loadLink(freshPair, sameEpisode = true, forcePlay = player.getIsPlaying())
             }
         }
     }
@@ -2918,7 +2921,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                 if (setSubtitles(current, false)) {
                     player.saveData()
                     player.reloadPlayer(ctx)
-                    player.handleEvent(CSPlayerEvent.Play)
+                    if (player.getIsPlaying()) {
+                        player.handleEvent(CSPlayerEvent.Play)
+                    }
                     return true
                 }
             } else if (!langCode.isNullOrEmpty()) {
@@ -2928,7 +2933,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                     if (setSubtitles(sub, false)) {
                         player.saveData()
                         player.reloadPlayer(ctx)
-                        player.handleEvent(CSPlayerEvent.Play)
+                        if (player.getIsPlaying()) {
+                            player.handleEvent(CSPlayerEvent.Play)
+                        }
                         return true
                     }
                 }
@@ -2950,7 +2957,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
         player.saveData()
         player.reloadPlayer(ctx)
-        player.handleEvent(CSPlayerEvent.Play)
+        if (player.getIsPlaying()) {
+            player.handleEvent(CSPlayerEvent.Play)
+        }
     }
 
     private fun autoSelectSubtitles() {

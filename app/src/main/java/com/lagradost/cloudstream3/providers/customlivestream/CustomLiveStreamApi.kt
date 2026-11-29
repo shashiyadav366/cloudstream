@@ -979,6 +979,47 @@ object CustomLiveStreamApi {
         return MediaItem(title, clean, event.logo, kind, subtitle, source, event.landscape)
     }
 
+    private val mediaDescriptionCache = ConcurrentHashMap<String, String>()
+
+    private val descriptionRegex = Regex(""""description"\s*:\s*"((?:\\.|[^"\\])*)"""")
+
+    private fun cleanDescription(raw: String): String = raw
+        .replace(Regex("<[^>]+>"), " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    /** Card payloads have no synopsis, so read it from the same detail BFF the site uses. */
+    suspend fun fetchMediaDescription(url: String, token: String): String {
+        val contentId = Regex("/in/(?:movies|shows)/[^/]+/(\\d+)").find(url)?.groupValues?.get(1)
+            ?: return ""
+        mediaDescriptionCache[contentId]?.let { return it }
+        val query = "series"
+        val headers = webHeaders(token, encodeQuery(query)) + mapOf(
+            "Referer" to url.substringBefore("?").trim().trimEnd('/'),
+            "Origin" to MAIN,
+        )
+        val payload = fetchJson(
+            "$DETAIL_API?content_id=$contentId&${mediaQueryParams(query)}",
+            headers,
+            label = "media detail",
+        ) ?: return ""
+        val description = descriptionRegex.findAll(payload.raw)
+            .map { match ->
+                runCatching {
+                    JSONObject("{\"v\":\"${match.groupValues[1]}\"}").optString("v", "")
+                }.getOrDefault("")
+            }
+            .map(::cleanDescription)
+            .firstOrNull { it.length >= 40 }
+            .orEmpty()
+        if (description.isNotBlank()) mediaDescriptionCache[contentId] = description
+        return description
+    }
+
     private suspend fun fetchMediaPage(
         endpoint: String,
         token: String,
@@ -1404,9 +1445,6 @@ object CustomLiveStreamApi {
         val slug = value.substringBefore("?").lowercase()
         return CLIP_URL_REGEX.containsMatchIn(slug)
     }
-
-    /** Conservative cricket context used for live row placement as well. */
-    fun hasCricketContext(text: String): Boolean = UPCOMING_CRICKET_RE.containsMatchIn(text)
 
     /** Keeps only genuine future fixtures: cricket context, a match, and no recap wording. */
     fun isUpcomingCricketTitle(title: String, context: String): Boolean {

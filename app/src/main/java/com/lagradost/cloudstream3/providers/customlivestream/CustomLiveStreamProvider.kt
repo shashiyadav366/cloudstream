@@ -134,9 +134,9 @@ class CustomLiveStreamProvider : MainAPI() {
         val title = "$line1 $line2".lowercase()
         val channelPath = "/tv/" in url
         val vijay = "vijay" in url || "vijay" in title
-        // TV channel cards stay in the TV row even when the channel name mentions a sport.
-        val cricket = !channelPath &&
-            ("/cricket/" in url || CustomLiveStreamApi.hasCricketContext(title))
+        // Live cricket is determined only by the Hotstar URL path. A title word such as
+        // "Series" must not pull rugby or other sports into the cricket row.
+        val cricket = !channelPath && "/cricket/" in url
         val sports = "/sports/" in url
         return when {
             vijay -> "vijay"
@@ -397,12 +397,16 @@ class CustomLiveStreamProvider : MainAPI() {
         val media = CustomLiveStreamApi.mediaFor(url)
         if (media != null) {
             val playUrl = CustomLiveStreamApi.watchUrl(url)
+            var description = media.subtitle
+            if (description.isBlank() && media.kind != CustomLiveStreamApi.MediaKind.VIDEO) {
+                description = CustomLiveStreamApi.fetchMediaDescription(url, mediaToken())
+            }
             if (media.kind == CustomLiveStreamApi.MediaKind.MOVIE) {
                 preloadMediaLink(playUrl)
                 return newMovieLoadResponse(media.title, url, TvType.Movie, playUrl) {
                     posterUrl = media.poster
                     posterHeaders = CustomLiveStreamApi.imageHeaders()
-                    plot = media.subtitle
+                    plot = description
                     sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
                     comingSoon = false
                 }
@@ -412,7 +416,7 @@ class CustomLiveStreamProvider : MainAPI() {
                 return newLiveStreamLoadResponse(media.title, url, playUrl) {
                     posterUrl = media.poster
                     posterHeaders = CustomLiveStreamApi.imageHeaders()
-                    plot = media.subtitle
+                    plot = description
                     comingSoon = false
                 }
             }
@@ -447,7 +451,7 @@ class CustomLiveStreamProvider : MainAPI() {
             return newTvSeriesLoadResponse(media.title, url, TvType.TvSeries, episodes) {
                 posterUrl = media.poster
                 posterHeaders = CustomLiveStreamApi.imageHeaders()
-                plot = media.subtitle
+                plot = description
                 sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
                 comingSoon = false
             }
@@ -490,7 +494,10 @@ class CustomLiveStreamProvider : MainAPI() {
                 plot = event?.subtitle
             }
         }
+        // The home can be restored from cache before the live feed has been fetched, so
+        // refresh the event once when the in-memory lookup misses.
         val event = CustomLiveStreamApi.eventFor(url)
+            ?: channels().firstOrNull { it.url == url }
         val title = event?.line2?.ifBlank { event.line1 }
             ?: CustomLiveStreamApi.extractSlugPath(url)
                 ?.substringAfterLast("/")
@@ -500,6 +507,19 @@ class CustomLiveStreamProvider : MainAPI() {
         return newLiveStreamLoadResponse(title, url, url) {
             posterUrl = event?.logo
             posterHeaders = CustomLiveStreamApi.imageHeaders()
+            // Same plot field other plugins use for the result page description.
+            plot = listOfNotNull(
+                event?.line1?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) },
+                event?.startTime?.takeIf { it.isNotBlank() },
+            ).joinToString(" • ").ifBlank {
+                when {
+                    "/cricket/" in url -> "Live Cricket"
+                    "/sports/" in url -> "Live Sports"
+                    "/tv/" in url -> "Live TV"
+                    "/shows/" in url -> "Live Shows"
+                    else -> null
+                }
+            }
         }
     }
 
