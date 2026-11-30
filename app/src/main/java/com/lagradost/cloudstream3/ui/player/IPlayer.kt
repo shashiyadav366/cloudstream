@@ -288,6 +288,12 @@ interface IPlayer {
      */
     fun updateActiveStreamUrl(url: String, headers: Map<String, String>? = null) {}
 
+    /**
+     * Captures the current video rendition and hides the buffering spinner for one renewal
+     * handoff, so a renewed clip does not show a loader or drop back to auto quality.
+     */
+    fun beginSeamlessRenewal() {}
+
     fun reloadPlayer(context: Context)
 
     fun getPreview(fraction : Float) : Bitmap?

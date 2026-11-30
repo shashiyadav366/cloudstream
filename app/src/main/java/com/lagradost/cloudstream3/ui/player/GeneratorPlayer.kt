@@ -184,6 +184,13 @@ class GeneratorPlayer : FullScreenPlayer() {
          */
         private const val REMEMBER_PLAYBACK_CONFIRM_MS = 2_000L
 
+        /**
+         * Final warm-up checkpoint just before a short-lived link dies. Earlier checkpoints do
+         * the real work; this one is a best-effort handoff for streams whose next clip appears
+         * only at the last moment.
+         */
+        private const val FINAL_PREROLL_LEAD_MS = 4_000L
+
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
 
         /**
@@ -258,6 +265,8 @@ class GeneratorPlayer : FullScreenPlayer() {
      * avoids a second provider round trip when the stream actually dies a moment later.
      */
     private var pendingWarmedLink: PendingWarmedLink? = null
+    /** The last-chance pre-roll checkpoint is tried once per URL, outside the normal budget. */
+    private var finalPreRollAttemptedUrl: String? = null
 
     private data class PendingWarmedLink(
         val oldUrl: String,
@@ -385,6 +394,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             "source failed, trying next source " +
                     "${videoLinkKey(candidate)?.let { StreamRequestContext.safeTarget(it) } ?: "unknown"}"
         )
+        player.beginSeamlessRenewal()
         loadLink(
             candidate,
             sameEpisode = true,
@@ -405,6 +415,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (!isAdded) return
         if (!isCurrentItemLive()) {
             pendingLiveSourceLink = null
+            player.beginSeamlessRenewal()
             loadLink(link, sameEpisode = true, forcePlay = forcePlay)
             return
         }
@@ -413,6 +424,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             val pending = pendingLiveSourceLink ?: return@postDelayed
             pendingLiveSourceLink = null
             if (isAdded) {
+                player.beginSeamlessRenewal()
                 loadLink(pending, sameEpisode = true, forcePlay = forcePlay, freshStart = true)
             }
         }, LIVE_SOURCE_SWITCH_DEBOUNCE_MS)
@@ -851,6 +863,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         liveSourceSwitchHandler.removeCallbacksAndMessages(null)
         pendingLiveSourceLink = null
         pendingWarmedLink = null
+        finalPreRollAttemptedUrl = null
         if (!sameEpisode) failedSourceKeys.clear()
         isPlayerActive.set(true)
         // manage UI
@@ -2253,6 +2266,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         // hidden-WebView renewal can replace them before the stream dies.
         val unsignedSignedLink = expiry == null && MediaSniffer.isSignedCdnUrl(current.url)
         val now = System.currentTimeMillis()
+        val finalTrigger = expiry?.let { it - FINAL_PREROLL_LEAD_MS }
         val triggers = if (expiry != null) {
             // Keep the helper's late checks as the final safety net, but add earlier windows while
             // the current URL is still healthy. The budget allows enough attempts to use them.
@@ -2260,7 +2274,11 @@ class GeneratorPlayer : FullScreenPlayer() {
             val earlier = listOf(15L, 10L, 5L, 2L)
                 .map { expiry - it * 60_000L }
                 .filter { it - now >= 5_000L && expiry - it >= 5_000L }
-            (standard + earlier).distinct().sorted()
+            buildList {
+                addAll(standard)
+                addAll(earlier)
+                finalTrigger?.takeIf { it - now >= 1_000L }?.let { add(it) }
+            }.distinct().sorted()
         } else if (unsignedSignedLink) {
             listOf(now + 5 * 60_000L)
         } else return
@@ -2289,7 +2307,14 @@ class GeneratorPlayer : FullScreenPlayer() {
                 }
                 // Let an actual error renewal win; its fresh link will reschedule itself.
                 if (streamRenewalJob?.isActive == true) continue
-                if (!proactiveRefreshBudget.tryBeginAttempt(current.url)) continue
+                val isFinalPreRoll = finalTrigger != null && triggerAt == finalTrigger
+                if (isFinalPreRoll) {
+                    // The last checkpoint must not be swallowed by the regular 60s interval.
+                    if (finalPreRollAttemptedUrl == current.url) continue
+                    finalPreRollAttemptedUrl = current.url
+                } else if (!proactiveRefreshBudget.tryBeginAttempt(current.url)) {
+                    continue
+                }
 
                 PlaybackTelemetry.recordRenewalAttempt()
                 Log.i(
@@ -2381,6 +2406,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         currentSelectedLink = freshPair
         BrowserScreen.replaceDetectedMediaUrl(oldUrl, freshLink.url, freshLink.headers)
 
+        finalPreRollAttemptedUrl = null
+
         // A header swap only works while the CDN host and path stay the same. The provider rotates
         // between Akamai and CloudFront hosts for the same live path;
         // the already-loaded HLS variants still point at the old host and cannot be re-pointed
@@ -2391,6 +2418,10 @@ class GeneratorPlayer : FullScreenPlayer() {
                 "renewed CDN host/path changed, reloading once " +
                         "target=${StreamRequestContext.safeTarget(freshLink.url)}"
             )
+            // Capture the active rendition and hide the spinner only when a reload is actually
+            // needed. A pure credential swap keeps the current tracks and must not leave a stale
+            // quality override behind.
+            player.beginSeamlessRenewal()
             PlaybackTelemetry.recordReload()
             PlaybackTelemetry.logSummary(TAG)
             loadLink(freshPair, sameEpisode = true, forcePlay = forcePlay)
@@ -3458,6 +3489,7 @@ fun closePlayerForActivityDestroy() {
             viewModel.loadLinks()
         } else {
             // Recreated view, so we need to recreate the
+            player.beginSeamlessRenewal()
             loadLink(selectedLink, true)
         }
 

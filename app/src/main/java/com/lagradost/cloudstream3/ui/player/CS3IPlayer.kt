@@ -198,6 +198,11 @@ class CS3IPlayer : IPlayer {
     private var currentDownloadedFile: ExtractorUri? = null
     private var hasUsedFirstRender = false
 
+    /** Set for one renewal handoff: keep the old UI status visible instead of a buffering spinner. */
+    private var suppressBufferingStatus = false
+    /** Rendition captured before a renewal reload, re-applied when the new clip's tracks arrive. */
+    private var pendingVideoQuality: Pair<Int, Int>? = null
+
     private var currentWindow: Int = 0
     private var playbackPosition: Long = 0
 
@@ -1875,7 +1880,9 @@ return exoPlayerBuilder.build().apply {
             exoPlayer?.prepare()
 
             exoPlayer?.let { exo ->
-                event(StatusEvent(CSPlayerLoading.IsBuffering, CSPlayerLoading.IsBuffering))
+                if (!suppressBufferingStatus) {
+                    event(StatusEvent(CSPlayerLoading.IsBuffering, CSPlayerLoading.IsBuffering))
+                }
                 isPlaying = exo.isPlaying
             }
 
@@ -1892,6 +1899,7 @@ return exoPlayerBuilder.build().apply {
                 override fun onTracksChanged(tracks: Tracks) {
                     safe {
                         updateAudioOnlyStream(tracks)
+                        applyPendingVideoQuality(tracks)
 
                         val textTracks = tracks.groups.filter { it.type == TRACK_TYPE_TEXT }
 
@@ -1935,18 +1943,24 @@ return exoPlayerBuilder.build().apply {
                 // fixme: Use onPlaybackStateChanged(int) and onPlayWhenReadyChanged(boolean, int) instead.
                 @Suppress("OVERRIDE_DEPRECATION")
                 override fun onPlayerStateChanged(playWhenReady: Boolean, playbackState: Int) {
+                    if (playbackState != Player.STATE_BUFFERING) suppressBufferingStatus = false
                     exoPlayer?.let { exo ->
-                        event(
-                            StatusEvent(
-                                wasPlaying = if (isPlaying) CSPlayerLoading.IsPlaying else CSPlayerLoading.IsPaused,
-                                isPlaying =
-                                    when (playbackState) {
-                                        Player.STATE_ENDED -> CSPlayerLoading.IsEnded
-                                        Player.STATE_BUFFERING -> CSPlayerLoading.IsBuffering
-                                        else -> if (exo.isPlaying) CSPlayerLoading.IsPlaying else CSPlayerLoading.IsPaused
-                                    }
+                        val nextStatus =
+                            when (playbackState) {
+                                Player.STATE_ENDED -> CSPlayerLoading.IsEnded
+                                Player.STATE_BUFFERING -> CSPlayerLoading.IsBuffering
+                                else -> if (exo.isPlaying) CSPlayerLoading.IsPlaying else CSPlayerLoading.IsPaused
+                            }
+                        // During a renewal clip handoff the spinner would flash between two
+                        // otherwise continuous clips. Keep the previous UI status until READY.
+                        if (playbackState != Player.STATE_BUFFERING || !suppressBufferingStatus) {
+                            event(
+                                StatusEvent(
+                                    wasPlaying = if (isPlaying) CSPlayerLoading.IsPlaying else CSPlayerLoading.IsPaused,
+                                    isPlaying = nextStatus,
+                                )
                             )
-                        )
+                        }
                         isPlaying = exo.isPlaying
                     }
 
@@ -2531,6 +2545,56 @@ return exoPlayerBuilder.build().apply {
 
     override fun updateActiveStreamUrl(url: String, headers: Map<String, String>?) {
         activeRequestContext?.updateStream(url, headers)
+    }
+
+    override fun beginSeamlessRenewal() {
+        pendingVideoQuality = exoPlayer?.videoFormat?.let { format ->
+            val width = format.width.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0
+            val height = format.height.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0
+            if (height > 0) width to height else null
+        }
+        suppressBufferingStatus = true
+    }
+
+    /** Applies the rendition captured before a renewal once the new source reports its tracks. */
+    private fun applyPendingVideoQuality(tracks: Tracks) {
+        val pending = pendingVideoQuality ?: return
+        val (width, height) = pending
+        if (height <= 0) {
+            pendingVideoQuality = null
+            return
+        }
+        val candidates = tracks.groups
+            .filter { it.type == TRACK_TYPE_VIDEO }
+            .flatMap { group ->
+                (0 until group.mediaTrackGroup.length).map { index ->
+                    Triple(group.getTrackFormat(index), group, index)
+                }
+            }
+        if (candidates.isEmpty()) return
+
+        val exact = candidates.firstOrNull { (format, _, _) ->
+            format.height == height && (width <= 0 || format.width == width)
+        }
+        val nearest = exact ?: candidates.minByOrNull { (format, _, _) ->
+            val trackHeight = format.height.takeIf { it != Format.NO_VALUE } ?: Int.MAX_VALUE
+            kotlin.math.abs(trackHeight - height)
+        }
+        exoPlayer?.let { player ->
+            val parameters = player.trackSelectionParameters.buildUpon()
+            if (nearest != null &&
+                nearest.first.height != Format.NO_VALUE &&
+                nearest.first.width != Format.NO_VALUE
+            ) {
+                parameters.setOverrideForType(
+                    TrackSelectionOverride(nearest.second.mediaTrackGroup, nearest.third)
+                )
+            } else {
+                parameters.setMaxVideoSize(width, height)
+            }
+            player.trackSelectionParameters = parameters.build()
+        }
+        pendingVideoQuality = null
     }
 
     override fun reloadPlayer(context: Context) {
