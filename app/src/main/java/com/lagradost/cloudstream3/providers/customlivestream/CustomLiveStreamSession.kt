@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.providers.customlivestream
 import android.webkit.CookieManager
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKeySync
+import com.lagradost.cloudstream3.ui.browser.BrowserSettings
 import org.json.JSONObject
 import java.net.URI
 import java.util.Date
@@ -34,6 +35,8 @@ object CustomLiveStreamSession {
     // Auto renewal only owns the account token cookies. Device/profile cookies are left untouched.
     private val TOKEN_COOKIES = listOf("userUP", "sessionUserUP")
     private const val MAX_AGE_SECONDS = 365L * 24 * 3600
+    /** Tokens without an exp claim still need a horizon so renewal can stay armed. */
+    private const val FALLBACK_SESSION_TTL_MS = 12 * 60 * 60 * 1000L
 
     private data class SubscriptionPlan(
         val name: String,
@@ -107,8 +110,13 @@ object CustomLiveStreamSession {
         if (chosenToken.isBlank()) return
 
         val expiry = jwtExpiryMillis(chosenToken)
-        if (expiry > 0L) sessionExpiresAt = expiry
-        lastRefreshAt = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        if (expiry > 0L) {
+            sessionExpiresAt = expiry
+        } else if (sessionExpiresAt <= now) {
+            sessionExpiresAt = now + FALLBACK_SESSION_TTL_MS
+        }
+        lastRefreshAt = now
 
         // Auto renewal only replaces token cookies. Device/profile cookies are not touched.
         val cleanPairs = linkedMapOf<String, String>()
@@ -340,6 +348,17 @@ object CustomLiveStreamSession {
             .map { it.substringAfter("=").trim() }
             .firstOrNull { isAccountToken(it) }
             .orEmpty()
+
+    /** Page loaded by the setup-free silent session refresh. */
+    fun homeUrl(): String = MAIN
+
+    /** User-supplied URLs in priority order: provider field, then browser field. */
+    fun renewalUrls(): List<String> = buildList {
+        cookieUrl.takeIf { it.isNotBlank() }?.let { add(it) }
+        runCatching { BrowserSettings.cookieImportUrl }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { add(it) }
+    }.distinctBy { it.trim() }
 
     /** True for inbuilt-browser pages that can carry this provider's login session. */
     fun isProviderUrl(url: String): Boolean {

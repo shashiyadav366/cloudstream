@@ -1355,6 +1355,23 @@ object BrowserScreen : Screen {
                             modifier = Modifier.padding(4.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            // The WebView owns D-pad focus after navigation, so the top chrome
+                            // arrows can be skipped on TV. Keep navigation reachable here too.
+                            BrowserIconButton(
+                                icon = R.drawable.ic_baseline_arrow_back_24,
+                                description = stringResource(R.string.browser_back),
+                                enabled = tab?.canGoBack == true || currentUrl.isNotBlank(),
+                                onClick = {
+                                    if (tab?.canGoBack == true) manager.goBack()
+                                    else manager.goHome()
+                                },
+                            )
+                            BrowserIconButton(
+                                icon = R.drawable.ic_baseline_arrow_forward_24,
+                                description = stringResource(R.string.browser_forward),
+                                enabled = tab?.canGoForward == true,
+                                onClick = { manager.goForward() },
+                            )
                             BrowserIconButton(
                                 icon = R.drawable.round_keyboard_arrow_up_24,
                                 description = stringResource(R.string.browser_scroll_up),
@@ -1597,6 +1614,13 @@ object BrowserScreen : Screen {
                         refreshCollections()
                         manager.applySettings()
                         showToast(R.string.browser_data_cleared)
+                    },
+                    onClearAllData = {
+                        manager.clearAllData()
+                        refreshCollections()
+                        manager.applySettings()
+                        cookieImportUrl = ""
+                        showToast(R.string.browser_all_data_cleared)
                     },
                 )
             }
@@ -2688,6 +2712,7 @@ private fun SettingsSheetContent(
     onOpenHistory: () -> Unit,
     onOpenRecent: () -> Unit,
     onClearData: () -> Unit,
+    onClearAllData: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -2880,6 +2905,12 @@ private fun SettingsSheetContent(
                 onClick = onClearData,
             )
         }
+        Spacer(Modifier.height(8.dp))
+        WhiteButton(
+            text = stringResource(R.string.browser_clear_all_data),
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onClearAllData,
+        )
         Spacer(Modifier.height(24.dp))
     }
 }

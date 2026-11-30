@@ -442,6 +442,18 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         runCatching { clearCache(true) }
     }
 
+    /** Clears everything this WebView can hold locally: storage, cache, form data and navigation. */
+    fun clearAllBrowserData() {
+        runCatching {
+            evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(e){}", null)
+        }
+        runCatching { clearFormData() }
+        runCatching { clearHistory() }
+        runCatching { clearSslPreferences() }
+        runCatching { clearCache(true) }
+        runCatching { loadUrl("about:blank") }
+    }
+
     /**
      * Direct media links are handed to the native player UI instead of being rendered by the
      * WebView, which otherwise shows a black page or starts the site's own player.

@@ -189,7 +189,14 @@ class GeneratorPlayer : FullScreenPlayer() {
          * the real work; this one is a best-effort handoff for streams whose next clip appears
          * only at the last moment.
          */
-        private const val FINAL_PREROLL_LEAD_MS = 4_000L
+        private const val FINAL_PREROLL_LEAD_MS = 5_000L
+
+        /**
+         * A host/path change cannot be swapped into already-loaded HLS variants in place. Fetch
+         * the fresh URL at the 5s pre-roll, but keep the current stream alive until just before
+         * its own token expires, then reload once with the warmed link.
+         */
+        private const val DOMAIN_SWITCH_INSTALL_LEAD_MS = 750L
 
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
 
@@ -267,12 +274,27 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var pendingWarmedLink: PendingWarmedLink? = null
     /** The last-chance pre-roll checkpoint is tried once per URL, outside the normal budget. */
     private var finalPreRollAttemptedUrl: String? = null
+    /** A prefetched fresh link on another host/path, waiting for the old link to expire. */
+    private var pendingDomainSwitch: PendingDomainSwitch? = null
+    /** Timer that installs [pendingDomainSwitch] just before the current URL expires. */
+    private var domainSwitchInstallJob: Job? = null
 
     private data class PendingWarmedLink(
         val oldUrl: String,
         val previous: VideoLink?,
         val fresh: ExtractorLink,
         val generation: Long,
+    )
+
+    private data class PendingDomainSwitch(
+        val oldUrl: String,
+        val previous: VideoLink?,
+        val fresh: ExtractorLink,
+        val generation: Long,
+        val installAt: Long,
+        // Identity guard only; viewModel.generator is nullable and star-projected.
+        val generator: Any?,
+        val episodeIndex: Int,
     )
 
     /** Exponential-backoff re-prepare budget for transient playback errors (reference-player tier 1). */
@@ -859,10 +881,12 @@ class GeneratorPlayer : FullScreenPlayer() {
         cancelRememberPlaybackConfirmation()
         signedUrlRefreshJob?.cancel()
         streamRenewalJob?.cancel()
+        domainSwitchInstallJob?.cancel()
         prepareRetryPolicy.reset()
         liveSourceSwitchHandler.removeCallbacksAndMessages(null)
         pendingLiveSourceLink = null
         pendingWarmedLink = null
+        pendingDomainSwitch = null
         finalPreRollAttemptedUrl = null
         if (!sameEpisode) failedSourceKeys.clear()
         isPlayerActive.set(true)
@@ -2183,9 +2207,24 @@ class GeneratorPlayer : FullScreenPlayer() {
             return
         }
 
-        if (activeLink != null && errorKind == StreamErrorKind.AuthorizationExpired) {
-            // The authorization on this stream URL ran out: re-resolve the stream through
-            // the provider (legitimate, cache-bypassing) instead of surfacing the error.
+        // Signed live links (bundled provider and browser-detected CDN links) are short-lived.
+        // Any HTTP refusal means that URL is no longer usable, not that the video is gone.
+        // Re-resolve immediately instead of spending the same-URL backoff budget on it.
+        val signedLiveHttpFailure = activeLink != null &&
+            (activeLink.source == CustomLiveStreamApi.SOURCE ||
+                MediaSniffer.isSignedCdnUrl(activeLink.url) ||
+                StreamLinkRenewal.signedExpiryMillis(activeLink.url) != null) &&
+            errorKind in setOf(
+                StreamErrorKind.AuthorizationExpired,
+                StreamErrorKind.NotFound,
+                StreamErrorKind.BadHttpStatus,
+                StreamErrorKind.ServerError,
+                StreamErrorKind.TransientNetwork,
+            )
+        val shouldRenew = errorKind == StreamErrorKind.AuthorizationExpired || signedLiveHttpFailure
+        if (activeLink != null && shouldRenew) {
+            // The authorization on this stream URL ran out or the CDN refused it: re-resolve
+            // through the provider (cache-bypassing) instead of surfacing the error.
             // While re-resolution runs, further errors are swallowed — the fresh load will
             // either succeed or produce its own final error.
             if (streamRenewalJob?.isActive == true) {
@@ -2197,13 +2236,13 @@ class GeneratorPlayer : FullScreenPlayer() {
                 // schedule its own next refresh when it is loaded.
                 signedUrlRefreshJob?.cancel()
                 PlaybackTelemetry.recordRenewalAttempt()
-                Log.i(TAG, "playerError: authorization expired, re-resolving stream from provider")
+                Log.i(TAG, "playerError: signed live link failed ($errorKind), re-resolving stream from provider")
                 PlaybackTelemetry.logSummary(TAG)
                 startAuthorizationRenewal(activeLink, exception)
                 return
             }
             Log.i(TAG, "playerError: re-resolution budget exhausted, trying another source")
-        } else if (errorKind != StreamErrorKind.AuthorizationExpired) {
+        } else if (!shouldRenew) {
             // Some failures can never be fixed by asking the same URL again. Go straight to the
             // other sources instead of spending the exponential-backoff budget on a dead link.
             val sameUrlRetryUseless = when (errorKind) {
@@ -2380,7 +2419,12 @@ class GeneratorPlayer : FullScreenPlayer() {
                     }
 
                     pendingWarmedLink = null
-                    installRenewedLinkInPlace(current.url, previousLink, warmedLink)
+                    installRenewedLinkInPlace(
+                        current.url,
+                        previousLink,
+                        warmedLink,
+                        currentExpiry = expiry,
+                    )
                 }
                 return@ioSafe
             }
@@ -2388,16 +2432,52 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     /**
-     * Installs a renewed signed link without touching the player instance. The stream resolver
-     * swaps its credentials atomically, so Media3 keeps decoding and its next live playlist
-     * refresh picks up the fresh URL — no source reload and therefore no black frame.
+     * Installs a renewed signed link. When the CDN keeps the same host and path, the stream
+     * resolver swaps its credentials atomically and Media3 keeps decoding without a reload.
+     *
+     * A host/path change cannot be re-pointed inside the already-loaded HLS variants. The fresh
+     * URL is prefetched at the 5s pre-roll, but the reload is deferred until just before the
+     * current URL expires ([currentExpiry]) so the old stream keeps playing meanwhile.
      */
     private fun installRenewedLinkInPlace(
         oldUrl: String,
         previous: VideoLink?,
         freshLink: ExtractorLink,
         forcePlay: Boolean = !player.hasUserPaused(),
+        deferDomainSwitch: Boolean = true,
+        currentExpiry: Long? = null,
     ) {
+        if (deferDomainSwitch &&
+            currentExpiry != null &&
+            !StreamRequestContext.isSameLocation(oldUrl, freshLink.url)
+        ) {
+            val installAt = currentExpiry - DOMAIN_SWITCH_INSTALL_LEAD_MS
+            if (installAt > System.currentTimeMillis()) {
+                val pending = PendingDomainSwitch(
+                    oldUrl = oldUrl,
+                    previous = previous,
+                    fresh = freshLink,
+                    generation = sourceLoadGeneration,
+                    installAt = installAt,
+                    generator = viewModel.generator,
+                    episodeIndex = viewModel.episodeIndex,
+                )
+                pendingDomainSwitch = pending
+                scheduleDomainSwitchInstall(pending)
+                Log.i(
+                    TAG,
+                    "signed URL moved to a different location, keeping current stream " +
+                            "until just before expiry " +
+                            "target=${StreamRequestContext.safeTarget(freshLink.url)}"
+                )
+                PlaybackTelemetry.logSummary(TAG, info = false)
+                return
+            }
+        }
+
+        pendingDomainSwitch = null
+        domainSwitchInstallJob?.cancel()
+
         val freshPair: VideoLink = freshLink to null
         viewModel.modifyState {
             if (previous != null && previous !== freshPair) replace(previous, freshPair)
@@ -2408,10 +2488,10 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         finalPreRollAttemptedUrl = null
 
-        // A header swap only works while the CDN host and path stay the same. The provider rotates
-        // between Akamai and CloudFront hosts for the same live path;
-        // the already-loaded HLS variants still point at the old host and cannot be re-pointed
-        // in place. In that case reload once with the warmed fresh URL.
+        // A header swap only works while the CDN host and path stay the same. The provider can
+        // move the same live item to a different host or path; the already-loaded HLS variants
+        // still point at the old location and cannot be re-pointed in place. Reload only when the
+        // old token is about to die, with the spinner suppressed by beginSeamlessRenewal().
         if (!StreamRequestContext.isSameLocation(oldUrl, freshLink.url)) {
             Log.i(
                 TAG,
@@ -2436,6 +2516,46 @@ class GeneratorPlayer : FullScreenPlayer() {
         PlaybackTelemetry.logSummary(TAG, info = false)
     }
 
+    /** Installs a prefetched host/path change just before the old URL expires. */
+    private fun scheduleDomainSwitchInstall(pending: PendingDomainSwitch) {
+        domainSwitchInstallJob?.cancel()
+        domainSwitchInstallJob = ioSafe {
+            val waitMs = pending.installAt - System.currentTimeMillis()
+            if (waitMs > 0) delay(waitMs)
+            if (!isActive || !isAdded || !isPlayerActive.get()) return@ioSafe
+            if (sourceLoadGeneration != pending.generation ||
+                currentSelectedLink !== pending.previous ||
+                pendingDomainSwitch !== pending ||
+                viewModel.generator !== pending.generator ||
+                viewModel.episodeIndex != pending.episodeIndex
+            ) {
+                Log.i(TAG, "deferred domain reload discarded: source changed")
+                return@ioSafe
+            }
+            runOnMainThread {
+                if (!isAdded || !isPlayerActive.get() ||
+                    sourceLoadGeneration != pending.generation ||
+                    currentSelectedLink !== pending.previous ||
+                    pendingDomainSwitch !== pending ||
+                    viewModel.generator !== pending.generator ||
+                    viewModel.episodeIndex != pending.episodeIndex
+                ) return@runOnMainThread
+                pendingDomainSwitch = null
+                Log.i(
+                    TAG,
+                    "installing prefetched domain-changed stream before expiry " +
+                            "target=${StreamRequestContext.safeTarget(pending.fresh.url)}"
+                )
+                installRenewedLinkInPlace(
+                    pending.oldUrl,
+                    pending.previous,
+                    pending.fresh,
+                    deferDomainSwitch = false,
+                )
+            }
+        }
+    }
+
     /**
      * Re-resolves the current episode's links from the provider (clearing local caches),
      * picks a fresh variant of the expired link and reloads it through the normal
@@ -2445,19 +2565,38 @@ class GeneratorPlayer : FullScreenPlayer() {
         // Captured on the main thread before regeneration; playerError is always main.
         val previousLink = currentSelectedLink
         val generation = sourceLoadGeneration
+        // The old URL can fail just before the deferred domain reload fires. Reuse the already
+        // warmed fresh link instead of making the viewer wait for another provider round trip.
+        val pendingDomainLink = pendingDomainSwitch?.takeIf {
+            it.generation == generation && it.oldUrl == current.url
+        }
+        if (pendingDomainLink != null) {
+            pendingDomainSwitch = null
+            domainSwitchInstallJob?.cancel()
+        }
 
         streamRenewalJob = ioSafe {
+            var alreadyWarmed = false
             val freshLink = try {
                 val pending = pendingWarmedLink?.takeIf {
                     it.oldUrl == current.url && it.generation == generation
                 }
                 pendingWarmedLink = null
-                if (pending != null) {
-                    Log.i(TAG, "stream re-resolution using already warmed fresh link")
-                    pending.fresh
-                } else {
-                    val candidates = regenerateFreshLinks()
-                    StreamLinkRenewal.pickFreshCandidate(current, candidates)
+                when {
+                    pending != null -> {
+                        Log.i(TAG, "stream re-resolution using already warmed fresh link")
+                        alreadyWarmed = true
+                        pending.fresh
+                    }
+                    pendingDomainLink != null -> {
+                        Log.i(TAG, "stream re-resolution using prefetched domain-changed link")
+                        alreadyWarmed = true
+                        pendingDomainLink.fresh
+                    }
+                    else -> {
+                        val candidates = regenerateFreshLinks()
+                        StreamLinkRenewal.pickFreshCandidate(current, candidates)
+                    }
                 }
             } catch (t: Throwable) {
                 logError(t)
@@ -2477,7 +2616,11 @@ class GeneratorPlayer : FullScreenPlayer() {
             // The player already errored here, so an in-place credential swap cannot restart
             // it. Warm the fresh manifest first, then reload - this is the last-resort path,
             // proactive renewal should have kept the stream alive before this point.
-            val warmedLink = OfflinePlaybackHelper.prefetchSignedMedia(freshLink) ?: freshLink
+            val warmedLink = if (alreadyWarmed) {
+                freshLink
+            } else {
+                OfflinePlaybackHelper.prefetchSignedMedia(freshLink) ?: freshLink
+            }
             streamRenewalBudget.recordRenewed(warmedLink.url)
             Log.i(
                 TAG,
@@ -2497,7 +2640,18 @@ class GeneratorPlayer : FullScreenPlayer() {
                 }
 
                 val wasPlaying = !player.hasUserPaused()
-                installRenewedLinkInPlace(current.url, previousLink, warmedLink, forcePlay = wasPlaying)
+                if (StreamRequestContext.isSameLocation(current.url, warmedLink.url)) {
+                    // Player already errored. Hide the transitional buffer state before asking it
+                    // to play again; the fresh credentials are already installed in place.
+                    player.beginSeamlessRenewal()
+                }
+                installRenewedLinkInPlace(
+                    current.url,
+                    previousLink,
+                    warmedLink,
+                    forcePlay = wasPlaying,
+                    deferDomainSwitch = false,
+                )
                 if (StreamRequestContext.isSameLocation(current.url, warmedLink.url)) {
                     // Player already errored; in-place swap updated credentials but cannot restart it.
                     player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
@@ -2845,8 +2999,10 @@ class GeneratorPlayer : FullScreenPlayer() {
         cancelRememberPlaybackConfirmation()
         streamRenewalJob?.cancel()
         signedUrlRefreshJob?.cancel()
+        domainSwitchInstallJob?.cancel()
         liveSourceSwitchHandler.removeCallbacksAndMessages(null)
         pendingLiveSourceLink = null
+        pendingDomainSwitch = null
         super.onDestroy()
     }
 
@@ -3378,8 +3534,10 @@ fun releasePlayer() {
     cancelRememberPlaybackConfirmation()
     streamRenewalJob?.cancel()
     signedUrlRefreshJob?.cancel()
+    domainSwitchInstallJob?.cancel()
     liveSourceSwitchHandler.removeCallbacksAndMessages(null)
     pendingLiveSourceLink = null
+    pendingDomainSwitch = null
     failedSourceKeys.clear()
     cancelFallbackStart()
     binding?.overlayLoadingSkipButton?.isVisible = false

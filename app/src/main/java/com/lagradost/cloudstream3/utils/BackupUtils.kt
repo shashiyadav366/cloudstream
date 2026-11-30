@@ -32,7 +32,9 @@ import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionCookie
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionCookies
 import com.lagradost.cloudstream3.ui.browser.BrowserVisit
+import com.lagradost.cloudstream3.ui.browser.MediaSniffer
 import com.lagradost.cloudstream3.ui.home.HomeCategorySettings
+import com.lagradost.cloudstream3.ui.player.StreamLinkRenewal
 import com.lagradost.cloudstream3.ui.home.ChildProviderSettings
 import com.lagradost.cloudstream3.ui.home.CustomHomeSources
 import com.lagradost.cloudstream3.ui.playlists.M3uPlaylist
@@ -256,6 +258,51 @@ object BackupUtils {
             .toJson()
     }
 
+    /** Removes signed query values from a URL kept in a portable backup. */
+    private fun backupSafeMediaUrl(url: String): String =
+        if (MediaSniffer.isSignedCdnUrl(url) ||
+            MediaSniffer.isAivCdnUrl(url) ||
+            backupHostOf(url)?.contains("hotstar", ignoreCase = true) == true ||
+            StreamLinkRenewal.signedExpiryMillis(url) != null
+        ) {
+            url.substringBefore('?')
+        } else {
+            url
+        }
+
+    /**
+     * Recent/history entries must survive a backup even when the site is a signed CDN host.
+     * They are sanitized instead of dropped: no signed URL, cookie or token travels with them.
+     */
+    private inline fun <reified T : Any> capBackupListKeepingSignedHosts(
+        raw: String?,
+        crossinline timestamp: (T) -> Long,
+        crossinline sanitize: (T) -> T,
+    ): String? {
+        if (raw == null) return null
+        val items = runCatching { parseJson<List<T>>(raw) }.getOrElse { emptyList() }
+        return items
+            .sortedByDescending(timestamp)
+            .take(BACKUP_LIST_LIMIT)
+            .map { sanitize(it) }
+            .toJson()
+    }
+
+    private fun BrowserRecentMedia.sanitizeForBackup(): BrowserRecentMedia = copy(
+        url = backupSafeMediaUrl(url),
+        poster = poster?.let(::backupSafeMediaUrl),
+        pageUrl = pageUrl?.let(::backupSafeMediaUrl),
+        headers = headers.filterKeys { name ->
+            name.equals("Referer", ignoreCase = true) ||
+                name.equals("User-Agent", ignoreCase = true) ||
+                name.equals("Origin", ignoreCase = true) ||
+                name.equals("Accept-Language", ignoreCase = true)
+        },
+    )
+
+    private fun BrowserVisit.sanitizeForBackup(): BrowserVisit =
+        copy(url = backupSafeMediaUrl(url))
+
     private fun capBackupPrefix(
         data: Map<String, Any?>,
         prefix: String,
@@ -295,12 +342,14 @@ object BackupUtils {
         val cleaned = data.toMutableMap()
         cleaned.remove("ES_HOTSTAR_FEED")
 
-        capBackupList<BrowserRecentMedia>(cleaned[BrowserRecentMediaStore.BACKUP_KEY] as? String) {
-            it.playedAt
-        }?.let { cleaned[BrowserRecentMediaStore.BACKUP_KEY] = it }
-        capBackupList<BrowserVisit>(cleaned["browser_history"] as? String) {
-            it.visitedAt
-        }?.let { cleaned["browser_history"] = it }
+        capBackupListKeepingSignedHosts<BrowserRecentMedia>(
+            cleaned[BrowserRecentMediaStore.BACKUP_KEY] as? String,
+            { it.playedAt },
+        ) { it.sanitizeForBackup() }?.let { cleaned[BrowserRecentMediaStore.BACKUP_KEY] = it }
+        capBackupListKeepingSignedHosts<BrowserVisit>(
+            cleaned["browser_history"] as? String,
+            { it.visitedAt },
+        ) { it.sanitizeForBackup() }?.let { cleaned["browser_history"] = it }
         capBackupList<String>(cleaned["browser_open_tabs"] as? String)?.let {
             cleaned["browser_open_tabs"] = it
         }

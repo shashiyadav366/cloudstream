@@ -14,7 +14,6 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
-import com.lagradost.cloudstream3.ui.browser.BrowserSettings
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
@@ -156,13 +155,6 @@ class CustomLiveStreamRenewalWorker(
             !CustomLiveStreamApi.isGuestToken(token)
     }
 
-    private fun renewalUrls(): List<String> = buildList {
-        CustomLiveStreamSession.cookieUrl.takeIf { it.isNotBlank() }?.let { add(it) }
-        runCatching { BrowserSettings.cookieImportUrl }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
-            ?.let { add(it) }
-    }.distinctBy { it.trim() }
-
     override suspend fun doWork(): Result {
         if (!CustomLiveStreamVisibility.isEnabled(applicationContext)) return Result.success()
 
@@ -183,7 +175,22 @@ class CustomLiveStreamRenewalWorker(
             return Result.success()
         }
 
-        val urls = renewalUrls()
+        // No saved URL is required: the site rotates its own token when its home page is
+        // loaded with the saved cookies. Capture that rotation before falling back to URLs.
+        if (!hasFreshToken() || inRefreshWindow) {
+            val refreshed = CustomLiveStreamCookieRefresher.refresh(applicationContext)
+            if (refreshed && hasFreshToken()) {
+                val nextExpiry = CustomLiveStreamSession.sessionExpiresAt
+                if (nextExpiry > System.currentTimeMillis() + PRE_EXPIRY_WINDOW_MS) {
+                    CustomLiveStreamSession.restoreCookies()
+                    CustomLiveStreamProvider.invalidateCaches()
+                    enqueue(applicationContext)
+                    return Result.success()
+                }
+            }
+        }
+
+        val urls = CustomLiveStreamSession.renewalUrls()
         if (urls.isEmpty()) {
             scheduleRetry(applicationContext, expiry)
             return Result.success()

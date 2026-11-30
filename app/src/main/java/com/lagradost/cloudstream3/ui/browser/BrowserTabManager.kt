@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.browser
 import android.content.Context
 import android.graphics.Color
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.widget.FrameLayout
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -11,6 +12,7 @@ import androidx.compose.runtime.setValue
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
 import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.LinkBlocker
@@ -423,6 +425,36 @@ class BrowserTabManager(context: Context) {
 
     fun clearError() {
         lastError = null
+    }
+
+    /**
+     * Full reset: WebView storage/cookies plus every saved copy that can restore the old session.
+     * Keeps general preferences (adblock, desktop site, autoplay) but drops all login state.
+     */
+    fun clearAllData() {
+        views.values.forEach { it.clearAllBrowserData() }
+        runCatching {
+            val manager = CookieManager.getInstance()
+            manager.removeAllCookies { }
+            manager.flush()
+        }
+        BrowserSessionBackup.clear(appContext)
+        BrowserSettings.clearSessionState()
+        CustomLiveStreamSession.clear()
+        CustomLiveStreamProvider.invalidateCaches()
+
+        views.values.forEach { view ->
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.destroyBrowser()
+        }
+        views.clear()
+        tabs.clear()
+        tabs += BrowserTabState(nextId++)
+        activeIndex = 0
+        refreshLayout?.isRefreshing = false
+        attachActiveView()
+        saveTabs()
+        clearError()
     }
 
     fun pause(onPaused: (() -> Unit)? = null) {

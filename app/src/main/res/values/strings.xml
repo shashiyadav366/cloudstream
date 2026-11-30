@@ -179,6 +179,8 @@
     <string name="browser_anti_adblock_bypass_disabled">Anti-adblock bypass disabled</string>
     <string name="browser_clear_data">Clear browsing data</string>
     <string name="browser_data_cleared">Browsing data cleared</string>
+    <string name="browser_clear_all_data">Clear cookies + site data</string>
+    <string name="browser_all_data_cleared">Cookies and site data cleared</string>
     <string name="browser_media_download">Download</string>
     <string name="browser_open_media_link">Open media link</string>
     <string name="browser_media_link_hint">Paste a direct video, HLS/DASH playlist or share page. CloudStream detects it with the same video finder used on websites.</string>

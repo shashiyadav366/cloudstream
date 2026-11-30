@@ -24,7 +24,6 @@ import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
-import com.lagradost.cloudstream3.ui.browser.BrowserSettings
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -106,7 +105,8 @@ class CustomLiveStreamProvider : MainAPI() {
 
         fun markSetupPending() {
             val needsSetup = runCatching {
-                renewalUrls().isEmpty() && !CustomLiveStreamSession.hasSavedCookies()
+                CustomLiveStreamSession.renewalUrls()
+                    .isEmpty() && !CustomLiveStreamSession.hasSavedCookies()
             }.getOrDefault(false)
             if (needsSetup) setupPending.set(true)
         }
@@ -124,14 +124,6 @@ class CustomLiveStreamProvider : MainAPI() {
                 CloudStreamApp.context?.let { CustomLiveStreamRenewalWorker.enqueue(it) }
             }
         }
-
-        /** User-supplied URLs in priority order: this provider's field, then the browser field. */
-        private fun renewalUrls(): List<String> = buildList {
-            CustomLiveStreamSession.cookieUrl.takeIf { it.isNotBlank() }?.let { add(it) }
-            runCatching { BrowserSettings.cookieImportUrl }.getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { add(it) }
-        }.distinctBy { it.trim() }
 
         /** Drops short-lived in-memory state when the user replaces the cookie URL. */
         fun invalidateCaches() {
@@ -227,7 +219,7 @@ class CustomLiveStreamProvider : MainAPI() {
 
         var token = CustomLiveStreamApi.userToken()
         // Any URL the user entered, here or in the browser, can supply fresh cookies.
-        val urls = renewalUrls()
+        val urls = CustomLiveStreamSession.renewalUrls()
         Log.i(
             TAG,
             "session token: present=${token.isNotBlank()} len=${token.length} " +

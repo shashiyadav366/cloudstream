@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.browser
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKeySync
+import com.lagradost.cloudstream3.ui.player.StreamLinkRenewal
 import kotlinx.serialization.Serializable
 import java.util.Locale
 
@@ -59,8 +60,25 @@ object BrowserRecentMediaStore {
 
     fun getAll(): List<BrowserRecentMedia> = getKey<List<BrowserRecentMedia>>(KEY).orEmpty()
 
+    /** Signed tokens change on every renewal; the media path is the stable identity. */
+    private fun canonicalMediaUrl(url: String): String =
+        if (MediaSniffer.isSignedCdnUrl(url) ||
+            MediaSniffer.isAivCdnUrl(url) ||
+            StreamLinkRenewal.signedExpiryMillis(url) != null
+        ) {
+            url.substringBefore('?')
+        } else {
+            url
+        }
+
     private fun keyOf(url: String): String? =
-        BrowserUrls.cleanNavigationUrl(url)?.lowercase(Locale.ROOT)?.trimEnd('/')
+        BrowserUrls.cleanNavigationUrl(canonicalMediaUrl(url))
+            ?.lowercase(Locale.ROOT)?.trimEnd('/')
+
+    private fun sameMedia(first: String, second: String): Boolean {
+        val firstKey = keyOf(first) ?: return false
+        return firstKey == keyOf(second)
+    }
 
     private fun deletedKeys(): LinkedHashSet<String> =
         getKey<List<String>>(DELETED_KEY).orEmpty()
@@ -71,7 +89,7 @@ object BrowserRecentMediaStore {
         setKey(DELETED_KEY, keys.toList().takeLast(TOMBSTONE_LIMIT))
 
     fun get(url: String): BrowserRecentMedia? =
-        getAll().firstOrNull { BrowserUrls.samePage(it.url, url) }
+        getAll().firstOrNull { sameMedia(it.url, url) }
 
     fun add(
         media: DetectedMedia,
@@ -83,8 +101,8 @@ object BrowserRecentMediaStore {
         val clean = BrowserUrls.cleanNavigationUrl(media.url) ?: return
         val key = keyOf(clean) ?: return
         val saved = getAll()
-        val previous = saved.firstOrNull { BrowserUrls.samePage(it.url, clean) }
-        val existing = saved.filterNot { BrowserUrls.samePage(it.url, clean) }.toMutableList()
+        val previous = saved.firstOrNull { sameMedia(it.url, clean) }
+        val existing = saved.filterNot { sameMedia(it.url, clean) }.toMutableList()
         existing.add(
             0,
             BrowserRecentMedia(
@@ -147,7 +165,7 @@ object BrowserRecentMediaStore {
         if (!BrowserSettings.saveRecentlyPlayed) return
         if (duration <= 0L || position < 0L) return
         val all = getAll()
-        val index = all.indexOfFirst { BrowserUrls.samePage(it.url, url) }
+        val index = all.indexOfFirst { sameMedia(it.url, url) }
         if (index < 0) return
 
         val updated = all.toMutableList()
@@ -351,5 +369,16 @@ object BrowserSettings {
         BrowserHistory.clear()
         BrowserRecentMediaStore.clear()
         BrowserFilterLists.clear()
+    }
+
+    /**
+     * Clears every browser-owned setting that can bring an old session back. Preferences such as
+     * adblock, desktop site and autoplay are left alone because they are not login state.
+     */
+    fun clearSessionState() {
+        cookieImportUrl = ""
+        setKey(IMPORTED_COOKIE_DOMAINS_KEY, emptySet<String>())
+        clearBrowsingData()
+        saveTabs(emptyList(), 0)
     }
 }

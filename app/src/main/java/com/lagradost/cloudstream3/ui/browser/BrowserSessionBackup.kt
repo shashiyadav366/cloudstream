@@ -586,4 +586,11 @@ object BrowserSessionBackup {
         }
         runCatching { manager.flush() }
     }
+
+    /** Drops the saved session snapshot so a fresh login cannot be overridden by an old copy. */
+    fun clear(context: Context) {
+        runCatching {
+            context.getSharedPrefs().edit(commit = true) { remove(KEY) }
+        }
+    }
 }

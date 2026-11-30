@@ -1987,8 +1987,8 @@ object CustomLiveStreamApi {
         val signedLinks = built.filter { it.first.signed }.map { it.second }.toHashSet()
         val allLinks = built.map { it.second }
         // Auth/expiry failures must not be handed to the player as an unverified fallback:
-        // that is what surfaces as a bad-HTTP-status playback error. Range-only failures are
-        // harmless, so those links can still be tried.
+        // that is what surfaces as a bad-HTTP-status playback error. Rate limits, server errors
+        // and range-only failures are harmless, so those links can still be tried.
         val links = allLinks.filter { it in verifiedSet }
             .ifEmpty { if (rejected > 0) emptyList<ExtractorLink>() else allLinks.take(2) }
             .take(2)
@@ -2055,7 +2055,10 @@ object CustomLiveStreamApi {
         results
     }
 
-    private enum class LinkProbe { OK, RANGE_UNSUPPORTED, REJECTED }
+    private enum class LinkProbe { OK, SOFT, REJECTED }
+
+    private val SOFT_PROBE_STATUSES = setOf(429, 500, 502, 503, 504)
+    private val PLAIN_RETRY_STATUSES = setOf(401, 403, 404, 410)
 
     /** Metadata-only probe. It never reads or logs a playlist body. */
     private suspend fun verifyLinks(
@@ -2064,12 +2067,16 @@ object CustomLiveStreamApi {
         if (links.isEmpty()) return@coroutineScope emptyList<ExtractorLink>() to 0
         val started = System.currentTimeMillis()
         val checked = links.map { link -> async { link to verifyLink(link) } }.awaitAll()
-        val ok = checked.filter { it.second == LinkProbe.OK }.map { it.first }
+        // A rate-limited or transient probe is not proof that the signed link is dead. Keep
+        // those links usable; only real auth/expiry answers are rejected before playback.
+        val ok = checked.filter { it.second != LinkProbe.REJECTED }.map { it.first }
+        val soft = checked.count { it.second == LinkProbe.SOFT }
         val rejected = checked.count { it.second == LinkProbe.REJECTED }
         LiveTelemetry.record(
             "verify",
             "checked=${links.size}",
             "ok=${ok.size}",
+            "soft=$soft",
             "rejected=$rejected",
             "ms=${LiveTelemetry.elapsed(started)}",
         )
@@ -2090,18 +2097,24 @@ object CustomLiveStreamApi {
             }.getOrNull()
         }
 
-    /** Ranged GET probe with a plain retry so strict CDNs are not mistaken for expired links. */
+    /**
+     * Ranged GET probe with a plain retry so strict CDNs are not mistaken for expired links.
+     * Rate limits and server errors are SOFT: keep the link and let the player retry it instead
+     * of reporting "No Links Found" for a link that is still valid.
+     */
     private suspend fun verifyLink(link: ExtractorLink): LinkProbe {
-        val ranged = probeStatusCode(link, ranged = true) ?: return LinkProbe.REJECTED
-        return when {
-            ranged in 200..299 -> LinkProbe.OK
-            ranged in setOf(405, 416, 501) -> LinkProbe.RANGE_UNSUPPORTED
-            ranged in setOf(401, 403, 404, 410) -> {
-                val plain = probeStatusCode(link, ranged = false)
-                if (plain in 200..299) LinkProbe.OK else LinkProbe.REJECTED
+        val ranged = probeStatusCode(link, ranged = true) ?: return LinkProbe.SOFT
+        if (ranged in 200..299) return LinkProbe.OK
+        if (ranged in SOFT_PROBE_STATUSES) return LinkProbe.SOFT
+        if (ranged in PLAIN_RETRY_STATUSES) {
+            val plain = probeStatusCode(link, ranged = false) ?: return LinkProbe.SOFT
+            return when {
+                plain in 200..299 -> LinkProbe.OK
+                plain in SOFT_PROBE_STATUSES -> LinkProbe.SOFT
+                else -> LinkProbe.REJECTED
             }
-            else -> LinkProbe.REJECTED
         }
+        return LinkProbe.REJECTED
     }
 
     private suspend fun buildLink(resolved: StreamResult): ExtractorLink? = runCatching {
