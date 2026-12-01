@@ -420,6 +420,9 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
     fun clearSiteData(url: String) {
         val host = runCatching { Uri.parse(url).host }.getOrNull()
             ?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return
+        // The anti-adblock bypass must not throw away an account login. Hotstar keeps the
+        // session only in these cookies, so clearing them is exactly what logs the user out.
+        val keepLogin = host == "hotstar.com" || host.endsWith(".hotstar.com")
         runCatching {
             val manager = CookieManager.getInstance()
             val expired = "Expires=Thu, 01 Jan 1970 00:00:00 GMT"
@@ -430,6 +433,9 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
                 .forEach { cookie ->
                     val name = cookie.substringBefore('=').trim()
                     if (name.isEmpty()) return@forEach
+                    if (keepLogin && LOGIN_COOKIE_NAMES.any { it.equals(name, ignoreCase = true) }) {
+                        return@forEach
+                    }
                     manager.setCookie(url, "$name=; $expired; Path=/")
                     manager.setCookie(url, "$name=; $expired; Path=/; Domain=$host")
                     manager.setCookie("https://$host/", "$name=; $expired; Path=/; Domain=$host")
@@ -1038,5 +1044,8 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
         private const val MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
+
+        /** Account-session cookies that a site-state cleanup must keep. */
+        private val LOGIN_COOKIE_NAMES = setOf("userup", "sessionuserup")
     }
 }

@@ -65,6 +65,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.internal.closeQuietly
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -236,14 +237,41 @@ object BackupUtils {
     private fun isBackupSessionHost(host: String?): Boolean =
         host?.let { it in backupSessionHosts } == true
 
-    private fun keepBackupTokenPairs(header: String): String = header.split(';')
-        .map { it.trim() }
-        .filter { pair ->
-            pair.contains('=') && backupTokenCookieNames.any {
-                it.equals(pair.substringBefore("=").trim(), ignoreCase = true)
+    private fun keepBackupTokenPairs(header: String): String {
+        val nowSeconds = System.currentTimeMillis() / 1000L
+        val best = LinkedHashMap<String, Triple<String, String, Long>>()
+        header.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { pair ->
+            val name = pair.substringBefore("=").trim()
+            val value = pair.substringAfter("=").trim()
+            if (value.isBlank() ||
+                backupTokenCookieNames.none { it.equals(name, ignoreCase = true) }
+            ) {
+                return@forEach
+            }
+            val payload = runCatching {
+                val segment = value.split('.').getOrNull(1) ?: return@forEach
+                val padded = segment + "=".repeat((4 - segment.length % 4) % 4)
+                String(
+                    Base64.decode(padded, Base64.URL_SAFE or Base64.NO_WRAP),
+                    Charsets.UTF_8,
+                )
+            }.getOrNull() ?: return@forEach
+            if (payload.contains("guest", ignoreCase = true) ||
+                payload.contains("\"accountType\":1", ignoreCase = true)
+            ) {
+                return@forEach
+            }
+            val expiry = runCatching { JSONObject(payload).optLong("exp", 0L) }.getOrDefault(0L)
+            if (expiry > 0L && expiry <= nowSeconds) return@forEach
+            val canonical = if (name.equals("userUP", ignoreCase = true)) "userUP" else "sessionUserUP"
+            val key = canonical.lowercase(Locale.ROOT)
+            val existing = best[key]
+            if (existing == null || expiry > existing.third) {
+                best[key] = Triple(canonical, value, expiry)
             }
         }
-        .joinToString("; ")
+        return best.values.joinToString("; ") { "${it.first}=${it.second}" }
+    }
 
     private inline fun <reified T : Any> capBackupList(
         raw: String?,

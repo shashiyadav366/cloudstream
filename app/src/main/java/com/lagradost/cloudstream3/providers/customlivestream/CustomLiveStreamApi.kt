@@ -120,6 +120,12 @@ object CustomLiveStreamApi {
             headers.forEach { (name, value) -> builder.addHeader(name, value) }
             if (body != null) builder.post(body) else builder.get()
             client.newCall(builder.build()).execute().use { response ->
+                // The BFF rotates the account token on ordinary API calls. Persist the newest
+                // one immediately, otherwise the next request keeps using the token it just
+                // replaced and the account session can lapse mid-session.
+                response.headers.get("x-hs-updatedusertoken")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { CustomLiveStreamSession.storeRotatedToken(it) }
                 RawResult(
                     code = response.code,
                     text = response.body?.string().orEmpty(),
@@ -527,16 +533,31 @@ object CustomLiveStreamApi {
      * never mask them, and an expired account token falls through to re-import / guest mode.
      */
     fun userToken(): String {
-        val cookies = runCatching {
-            android.webkit.CookieManager.getInstance()?.getCookie("$MAIN/")
-        }.getOrNull().orEmpty()
+        // Read both hosts: the browser may hold the account token as a host-only cookie on the
+        // apex domain, which a www-only lookup would miss and treat as a logout.
+        val cookies = listOf("$MAIN/", "https://hotstar.com/")
+            .mapNotNull { url ->
+                runCatching { android.webkit.CookieManager.getInstance()?.getCookie(url) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            }
+            .joinToString("; ")
         val candidates = cookies.split(";")
             .map { it.trim() }
             .filter { it.startsWith("userUP=", ignoreCase = true) }
             .map { it.substringAfter("=").trim() }
             .filter { it.isNotBlank() && !isGuestToken(it) }
-        return candidates.firstOrNull { !isExpiredToken(it) }
-            ?: candidates.firstOrNull().orEmpty()
+        // Never hand an expired token to callers: that only fast-fails and can make the jar
+        // look logged in while every request is rejected. Empty means "needs import/guest".
+        return candidates.filter { !isExpiredToken(it) }
+            .maxByOrNull { tokenExpiryMillis(it) }
+            .orEmpty()
+    }
+
+    /** JWT exp in milliseconds; 0 when absent. Used to keep the newest token. */
+    internal fun tokenExpiryMillis(token: String): Long {
+        val decoded = jwtPayload(token) ?: return 0L
+        return runCatching { JSONObject(decoded).optLong("exp", 0L) * 1000L }.getOrDefault(0L)
     }
 
     // ------------------------------------------------------------------ events

@@ -95,21 +95,24 @@ object CustomLiveStreamSession {
     /** Saves only the renewed account token cookies after a successful import. */
     fun captureCookies() {
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
-        val raw = runCatching { manager.getCookie("$MAIN/") }.getOrNull().orEmpty()
-        val pairs = raw.split(";")
-            .map { it.trim() }
-            .filter { pair ->
-                val name = pair.substringBefore("=").trim()
-                pair.contains("=") && TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) }
-            }
-            .filter { it.substringAfter("=").isNotBlank() }
-        val chosenToken = pairs.firstOrNull { pair ->
-            pair.substringBefore("=").trim().equals("userUP", ignoreCase = true) &&
-                isAccountToken(pair.substringAfter("="))
-        }?.substringAfter("=")?.trim().orEmpty()
+        // Read both the www and apex hosts: a host-only cookie on one host must not hide the
+        // account token the other host is using.
+        val pairs = currentSessionPairs(manager)
+        val chosenToken = pairs
+            .filter { (name, _) -> name.equals("userUP", ignoreCase = true) }
+            .map { (_, value) -> value }
+            .filter { isAccountToken(it) }
+            .maxByOrNull { jwtExpiryMillis(it) }
+            .orEmpty()
         if (chosenToken.isBlank()) return
 
         val expiry = jwtExpiryMillis(chosenToken)
+        // The browser jar can still hold an older copy (for example after a rotation was saved
+        // only privately). Never replace a later-expiring token with an earlier one.
+        if (jwtExpiryMillis(savedUserToken()) > expiry) {
+            restoreCookies(force = true)
+            return
+        }
         val now = System.currentTimeMillis()
         if (expiry > 0L) {
             sessionExpiresAt = expiry
@@ -121,10 +124,13 @@ object CustomLiveStreamSession {
         // Auto renewal only replaces token cookies. Device/profile cookies are not touched.
         val cleanPairs = linkedMapOf<String, String>()
         cleanPairs["userup"] = "userUP=$chosenToken"
-        val sessionValue = pairs.firstOrNull { pair ->
-            pair.substringBefore("=").trim().equals("sessionUserUP", ignoreCase = true)
-        }?.substringAfter("=")?.trim().orEmpty()
-        if (isAccountToken(sessionValue)) {
+        val sessionValue = pairs
+            .filter { (name, _) -> name.equals("sessionUserUP", ignoreCase = true) }
+            .map { (_, value) -> value }
+            .filter { isAccountToken(it) }
+            .maxByOrNull { jwtExpiryMillis(it) }
+            .orEmpty()
+        if (sessionValue.isNotBlank()) {
             cleanPairs["sessionuserup"] = "sessionUserUP=$sessionValue"
         }
         setKeySync(COOKIE_HEADER_KEY, cleanPairs.values.joinToString("; "))
@@ -155,18 +161,12 @@ object CustomLiveStreamSession {
         }
 
     private fun hasBadSessionState(pairs: List<Pair<String, String>>): Boolean {
-        val byName = LinkedHashMap<String, String>()
-        pairs.forEach { (name, value) ->
-            val key = name.lowercase()
-            val existing = byName[key]
-            if (existing != null && !existing.equals(value, ignoreCase = true)) return true
-            if (existing == null) byName[key] = value
-        }
-        val userToken = byName["userup"].orEmpty()
-        if (!isAccountToken(userToken)) return true
-        val sessionToken = byName["sessionuserup"]
-        if (sessionToken != null && !isAccountToken(sessionToken)) return true
-        return false
+        // Only a missing/guest/expired userUP is fatal. Duplicate values across cookie paths are
+        // common and must never make the app wipe an otherwise valid login.
+        val userTokens = pairs.filter { (name, _) -> name.equals("userUP", ignoreCase = true) }
+            .map { (_, value) -> value }
+            .filter { it.isNotBlank() }
+        return userTokens.none { isAccountToken(it) }
     }
 
     private fun expireSessionCookies(manager: CookieManager) {
@@ -189,26 +189,54 @@ object CustomLiveStreamSession {
         runCatching { manager.flush() }
     }
 
-    /** Re-installs only the saved token cookies before the provider makes any request. */
-    fun restoreCookies() {
+    /**
+     * Re-installs only the saved token cookies before the provider makes any request.
+     *
+     * A healthy live jar is kept unless [force] is set or the saved copy has a later expiry. This
+     * matters after the site (or a background refresh) rotates the account token: an older saved
+     * copy must never overwrite a newer login.
+     */
+    fun restoreCookies(force: Boolean = false) {
         val savedToken = savedUserToken()
         if (savedToken.isBlank()) return
-        val tokenPairs = LinkedHashMap<String, String>()
+        val bestPairs = LinkedHashMap<String, Triple<String, String, Long>>()
         savedCookieHeader().split(";").map { it.trim() }.filter { it.contains("=") }
             .forEach { pair ->
                 val name = pair.substringBefore("=").trim()
                 val value = pair.substringAfter("=").trim()
-                val key = name.lowercase()
+                val key = name.lowercase(Locale.US)
                 if (TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) } &&
-                    isAccountToken(value) && !tokenPairs.containsKey(key)
+                    isAccountToken(value)
                 ) {
                     val canonical = if (key == "userup") "userUP" else "sessionUserUP"
-                    tokenPairs[key] = "$canonical=$value"
+                    val expiry = jwtExpiryMillis(value)
+                    val existing = bestPairs[key]
+                    if (existing == null || expiry > existing.third) {
+                        bestPairs[key] = Triple(canonical, value, expiry)
+                    }
                 }
             }
+        val tokenPairs = bestPairs.mapValues { (_, triple) -> "${triple.first}=${triple.second}" }
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         val current = currentSessionPairs(manager)
-        if (current.isNotEmpty() && !hasBadSessionState(current)) return
+        val currentToken = current.filter { (name, _) ->
+            name.equals("userUP", ignoreCase = true)
+        }.map { (_, value) -> value }
+            .filter { it.isNotBlank() }
+            .maxByOrNull { jwtExpiryMillis(it) }
+            .orEmpty()
+        val currentExpiry = jwtExpiryMillis(currentToken)
+        val savedExpiry = jwtExpiryMillis(savedToken)
+        if (!force && current.isNotEmpty() && !hasBadSessionState(current) &&
+            savedExpiry <= currentExpiry
+        ) {
+            // The live jar already has the newest login. Keep it and realign the renewal alarm
+            // with the token actually in use (a restored older backup must not shorten it).
+            if (currentExpiry > 0L && currentExpiry != sessionExpiresAt) {
+                sessionExpiresAt = currentExpiry
+            }
+            return
+        }
 
         // Replace only guest/expired token cookies. Device/profile cookies are left untouched.
         expireSessionCookies(manager)
@@ -221,6 +249,64 @@ object CustomLiveStreamSession {
             }
         }
         runCatching { manager.flush() }
+        if (savedExpiry > 0L) sessionExpiresAt = savedExpiry
+    }
+
+    /**
+     * Persists a token rotated by the site itself (the BFF returns it as
+     * `x-hs-updatedusertoken`). This is the automatic renewal path: the account session is
+     * replaced before it expires, without asking the user to log in again. Guest tokens are
+     * ignored so a guest rotation can never overwrite an account session.
+     *
+     * @return true when a newer account token was stored.
+     */
+    fun storeRotatedToken(token: String): Boolean {
+        val value = token.trim()
+        if (!isAccountToken(value)) return false
+        val previous = savedUserToken()
+        val newExpiry = jwtExpiryMillis(value)
+        val previousExpiry = jwtExpiryMillis(previous)
+        // Only accept a token that is at least as long-lived as the stored one. A response from
+        // an older request can arrive after a newer rotation and must not shorten the session.
+        if (previousExpiry > 0L && (newExpiry == 0L || newExpiry < previousExpiry)) return false
+        if (value == previous) return false
+
+        val pairs = LinkedHashMap<String, String>()
+        savedCookieHeader().split(";").map { it.trim() }.filter { it.contains("=") }
+            .forEach { pair ->
+                val name = pair.substringBefore("=").trim()
+                val pairValue = pair.substringAfter("=").trim()
+                val key = name.lowercase(Locale.US)
+                if (TOKEN_COOKIES.any { it.equals(name, ignoreCase = true) } &&
+                    isAccountToken(pairValue) && !pairs.containsKey(key)
+                ) {
+                    val canonical = if (key == "userup") "userUP" else "sessionUserUP"
+                    pairs[key] = "$canonical=$pairValue"
+                }
+            }
+        pairs["userup"] = "userUP=$value"
+
+        setKeySync(COOKIE_HEADER_KEY, pairs.values.joinToString("; "))
+        val expiry = jwtExpiryMillis(value)
+        val now = System.currentTimeMillis()
+        sessionExpiresAt = if (expiry > 0L) expiry else now + FALLBACK_SESSION_TTL_MS
+        lastRefreshAt = now
+
+        // Install the rotated token into the live WebView jar straight away. Requests read the
+        // token back from CookieManager, so saving only the private copy would keep sending the
+        // token the server just replaced.
+        runCatching {
+            val manager = CookieManager.getInstance()
+            expireSessionCookies(manager)
+            pairs.values.forEach { pair ->
+                manager.setCookie(
+                    "$MAIN/",
+                    "$pair; Domain=$DOMAIN; Path=/; Max-Age=$MAX_AGE_SECONDS; Secure",
+                )
+            }
+            manager.flush()
+        }
+        return true
     }
 
     /** Removes broken restored state so a fresh import is not shadowed by a duplicate. */
@@ -346,7 +432,8 @@ object CustomLiveStreamSession {
             .map { it.trim() }
             .filter { it.startsWith("userUP=", ignoreCase = true) }
             .map { it.substringAfter("=").trim() }
-            .firstOrNull { isAccountToken(it) }
+            .filter { isAccountToken(it) }
+            .maxByOrNull { jwtExpiryMillis(it) }
             .orEmpty()
 
     /** Page loaded by the setup-free silent session refresh. */

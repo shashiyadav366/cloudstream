@@ -236,7 +236,9 @@ class CustomLiveStreamProvider : MainAPI() {
             stale = sessionExpiry <= 0L || now >= sessionExpiry - SESSION_REFRESH_MARGIN_MS
         }
         val expired = sessionExpiry > 0L && now >= sessionExpiry
-        val needsImport = token.isBlank() || retry || force || expired
+        val needsImport = token.isBlank() ||
+            CustomLiveStreamApi.isExpiredToken(token) ||
+            retry || force || expired
         if (needsImport) {
             val context = CloudStreamApp.context
             val allowed = retry || force || expired || now - lastAutoImportAt > 60_000L

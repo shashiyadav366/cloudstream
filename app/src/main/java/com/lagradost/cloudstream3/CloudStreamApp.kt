@@ -24,6 +24,8 @@ import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeAsync
 import com.lagradost.cloudstream3.network.PhoneIdentitySettings
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
@@ -123,6 +125,12 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
         // Put the last inbuilt-browser session back before any WebView is created. Cookies
         // captured on exit are otherwise lost when Android kills the app between visits.
         runCatching { BrowserSessionBackup.restore(this) }
+        // The provider keeps its own copy of the account token. Re-install it too, so opening the
+        // inbuilt browser after a cold start never looks like a logout even when the snapshot is
+        // older than the last rotation.
+        runCatching {
+            if (CustomLiveStreamVisibility.isEnabled(this)) CustomLiveStreamSession.restoreCookies()
+        }
         // If we want to initialize Coil as early as possible, maybe when
         // loading an image or GIF in a splash screen activity.
         // buildImageLoader(applicationContext)

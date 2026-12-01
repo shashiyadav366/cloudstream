@@ -405,14 +405,63 @@ object BrowserSessionBackup {
 
     private fun isSessionUrl(url: String): Boolean = hostOf(url)?.let { it in sessionHosts } == true
 
-    private fun filterManagedPairs(header: String): String = header.split(';')
+    private data class ManagedCookie(
+        val name: String,
+        val value: String,
+        val expirySeconds: Long,
+    )
+
+    private fun jwtExpirySeconds(payload: String?): Long =
+        payload?.let { runCatching { JSONObject(it).optLong("exp", 0L) }.getOrDefault(0L) } ?: 0L
+
+    private fun isGuestPayload(payload: String): Boolean =
+        payload.contains("guest", ignoreCase = true) ||
+            payload.contains("\"accountType\":1", ignoreCase = true)
+
+    private fun canonicalManagedName(name: String): String =
+        if (name.equals("userUP", ignoreCase = true)) "userUP" else "sessionUserUP"
+
+    /**
+     * Keeps the freshest usable account token per name. Guest, expired and malformed values are
+     * dropped so neither a snapshot nor a restore can turn a logged-in jar into a logged-out one.
+     */
+    private fun managedCookies(
+        header: String,
+        nowSeconds: Long = System.currentTimeMillis() / 1000L,
+    ): List<ManagedCookie> = header.split(';')
         .map { it.trim() }
-        .filter { pair ->
-            pair.contains('=') && managedCookieNames.any {
-                it.equals(pair.substringBefore("=").trim(), ignoreCase = true)
+        .filter { it.contains('=') }
+        .mapNotNull { pair ->
+            val name = pair.substringBefore('=').trim()
+            val value = pair.substringAfter('=').trim()
+            if (value.isBlank() ||
+                managedCookieNames.none { it.equals(name, ignoreCase = true) }
+            ) {
+                return@mapNotNull null
+            }
+            val payload = jwtPayload(value)
+            if (payload != null && isGuestPayload(payload)) return@mapNotNull null
+            val expiry = jwtExpirySeconds(payload)
+            if (expiry > 0L && expiry <= nowSeconds) return@mapNotNull null
+            ManagedCookie(canonicalManagedName(name), value, expiry)
+        }
+
+    private fun bestManagedCookies(vararg headers: String): List<ManagedCookie> {
+        val best = LinkedHashMap<String, ManagedCookie>()
+        headers.forEach { header ->
+            managedCookies(header).forEach { cookie ->
+                val key = cookie.name.lowercase(Locale.US)
+                val existing = best[key]
+                if (existing == null || cookie.expirySeconds > existing.expirySeconds) {
+                    best[key] = cookie
+                }
             }
         }
-        .joinToString("; ")
+        return best.values.toList()
+    }
+
+    private fun bestManagedHeader(vararg headers: String): String =
+        bestManagedCookies(*headers).joinToString("; ") { "${it.name}=${it.value}" }
 
     private fun BrowserImportedCookie.host(): String = domain.removePrefix(".").trimEnd('.')
 
@@ -508,6 +557,16 @@ object BrowserSessionBackup {
     fun capture(context: Context) {
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         val cookies = LinkedHashMap<String, String>()
+        // A snapshot must never downgrade the saved account session. The live WebView jar can
+        // hold an older token (or a guest cookie the site wrote after expiry), so merge with the
+        // previous snapshot and keep whichever token expires later.
+        val stored = runCatching {
+            context.getSharedPrefs().getString(KEY, null)
+                ?.let { parseJson<BrowserSessionCookies>(it) }
+        }.getOrNull()
+        val storedSessionHeader = stored?.entries.orEmpty()
+            .filter { isSessionUrl(it.url) }
+            .joinToString("; ") { it.cookie }
 
         fun remember(url: String?) {
             if (url.isNullOrBlank() || !MediaSniffer.isHttpUrl(url)) return
@@ -517,13 +576,27 @@ object BrowserSessionBackup {
             }
             val raw = runCatching { manager.getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: return
-            val value = if (isSessionUrl(url)) filterManagedPairs(raw) else raw
+            val value = if (isSessionUrl(url)) {
+                bestManagedHeader(raw, storedSessionHeader)
+            } else {
+                raw
+            }
             if (value.isBlank()) return
             cookies[url] = value.take(COOKIE_LIMIT)
         }
 
         // Account token cookies are first so link caps can never push them out of a backup.
         listOf("https://www.hotstar.com/", "https://hotstar.com/").forEach(::remember)
+
+        // If the live jar has no usable token at all, keep the previous snapshot's token rather
+        // than writing an empty entry that would erase a still-valid login.
+        if (cookies.keys.none { isSessionUrl(it) }) {
+            val kept = bestManagedHeader(storedSessionHeader)
+            if (kept.isNotBlank()) {
+                cookies["https://www.hotstar.com/"] = kept.take(COOKIE_LIMIT)
+                cookies["https://hotstar.com/"] = kept.take(COOKIE_LIMIT)
+            }
+        }
 
         val recent = BrowserRecentMediaStore.getAll()
         recent.take(10).forEach { item ->
@@ -562,16 +635,39 @@ object BrowserSessionBackup {
             stored.entries.mapNotNull { entry -> runCatching { Uri.parse(entry.url).host }.getOrNull() }
         )
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        val nowSeconds = System.currentTimeMillis() / 1000L
 
         stored.entries.take(URL_LIMIT).forEach { entry ->
             if (!MediaSniffer.isHttpUrl(entry.url)) return@forEach
             val host = hostOf(entry.url).orEmpty()
-            val header = if (isSessionUrl(entry.url)) {
-                filterManagedPairs(entry.cookie)
-            } else {
-                entry.cookie
+            if (isSessionUrl(entry.url)) {
+                // Never replace a newer live account token with an older saved one. This is what
+                // used to log the inbuilt browser out on the next cold start after a rotation.
+                val live = managedCookies(
+                    runCatching { manager.getCookie(entry.url).orEmpty() }.getOrDefault(""),
+                    nowSeconds,
+                ).associateBy { it.name.lowercase(Locale.US) }
+                bestManagedCookies(entry.cookie).forEach cookieLoop@{ cookie ->
+                    val current = live[cookie.name.lowercase(Locale.US)]
+                    if (current != null && current.expirySeconds >= cookie.expirySeconds) {
+                        return@cookieLoop
+                    }
+                    val maxAge = if (cookie.expirySeconds > nowSeconds) {
+                        (cookie.expirySeconds - nowSeconds).coerceAtLeast(60L)
+                    } else {
+                        RESTORED_COOKIE_MAX_AGE_SECONDS
+                    }
+                    val persistent = "${cookie.name}=${cookie.value}; Path=/; Max-Age=$maxAge"
+                    runCatching { manager.setCookie(entry.url, persistent) }
+                    if (host.isNotBlank()) {
+                        runCatching {
+                            manager.setCookie(entry.url, "$persistent; Domain=$host")
+                        }
+                    }
+                }
+                return@forEach
             }
-            header.split(';')
+            entry.cookie.split(';')
                 .map { it.trim() }
                 .filter { it.contains('=') && it.length <= COOKIE_LIMIT }
                 .forEach { pair ->
