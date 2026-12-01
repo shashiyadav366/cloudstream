@@ -17,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -29,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -75,7 +77,7 @@ object CustomLiveStreamApi {
         app.baseClient.newBuilder().cache(null).build()
     }
 
-    /** Short, cache-free client for metadata-only link checks. Bodies are never read or logged. */
+    /** Short, cache-free client for pre-play checks. Only a small body prefix is read, never logged. */
     private val verifyHttp by lazy {
         rawHttp.newBuilder()
             .connectTimeout(4, TimeUnit.SECONDS)
@@ -2057,18 +2059,30 @@ object CustomLiveStreamApi {
 
     private enum class LinkProbe { OK, SOFT, REJECTED }
 
-    private val SOFT_PROBE_STATUSES = setOf(429, 500, 502, 503, 504)
-    private val PLAIN_RETRY_STATUSES = setOf(401, 403, 404, 410)
+    private data class PlaylistProbe(
+        val status: Int?,
+        val ready: Boolean,
+        val authInvalid: Boolean,
+    )
 
-    /** Metadata-only probe. It never reads or logs a playlist body. */
+    private val AUTH_INVALID_STATUSES = setOf(401, 403)
+    private val WARMUP_DELAYS_MS = longArrayOf(150L, 300L, 600L, 1_000L)
+    private const val READINESS_WINDOW_MS = 4_500L
+    private const val PLAIN_PROBE_BYTES = 16 * 1024
+
+    /**
+     * Silent pre-play check. A fresh signed link can be valid before the CDN has published its
+     * manifest, so a status-only answer is not enough: the small body prefix must look like the
+     * playlist the player expects.
+     */
     private suspend fun verifyLinks(
         links: List<ExtractorLink>,
     ): Pair<List<ExtractorLink>, Int> = coroutineScope {
         if (links.isEmpty()) return@coroutineScope emptyList<ExtractorLink>() to 0
         val started = System.currentTimeMillis()
         val checked = links.map { link -> async { link to verifyLink(link) } }.awaitAll()
-        // A rate-limited or transient probe is not proof that the signed link is dead. Keep
-        // those links usable; only real auth/expiry answers are rejected before playback.
+        // A rate-limited or not-yet-published link is not proof that the signature is dead. Keep
+        // those links usable; only a repeated, clearly auth-invalid answer is rejected.
         val ok = checked.filter { it.second != LinkProbe.REJECTED }.map { it.first }
         val soft = checked.count { it.second == LinkProbe.SOFT }
         val rejected = checked.count { it.second == LinkProbe.REJECTED }
@@ -2083,38 +2097,95 @@ object CustomLiveStreamApi {
         ok to rejected
     }
 
-    private suspend fun probeStatusCode(link: ExtractorLink, ranged: Boolean): Int? =
+    private suspend fun probePlaylist(link: ExtractorLink, ranged: Boolean): PlaylistProbe =
         withContext(Dispatchers.IO) {
             runCatching {
                 val headers = playbackHeaders(link.url).toMutableMap()
-                if (ranged) headers["Range"] = "bytes=0-0"
+                if (ranged) headers["Range"] = "bytes=0-${PLAIN_PROBE_BYTES - 1}"
                 val request = Request.Builder()
                     .url(link.url)
                     .headers(headers.toHeaders())
                     .get()
                     .build()
-                verifyHttp.newCall(request).execute().use { it.code }
-            }.getOrNull()
+                verifyHttp.newCall(request).execute().use { response ->
+                    val prefix = runCatching {
+                        val buffer = Buffer()
+                        response.body?.source()?.read(buffer, PLAIN_PROBE_BYTES.toLong())
+                        buffer.readUtf8()
+                    }.getOrDefault("")
+                    val status = response.code
+                    PlaylistProbe(
+                        status = status,
+                        ready = status != null && status in 200..299 && isPlaylistBody(link.type, prefix),
+                        authInvalid = status != null && status in AUTH_INVALID_STATUSES &&
+                            looksAuthInvalid(prefix),
+                    )
+                }
+            }.getOrElse { PlaylistProbe(null, false, false) }
         }
 
-    /**
-     * Ranged GET probe with a plain retry so strict CDNs are not mistaken for expired links.
-     * Rate limits and server errors are SOFT: keep the link and let the player retry it instead
-     * of reporting "No Links Found" for a link that is still valid.
-     */
-    private suspend fun verifyLink(link: ExtractorLink): LinkProbe {
-        val ranged = probeStatusCode(link, ranged = true) ?: return LinkProbe.SOFT
-        if (ranged in 200..299) return LinkProbe.OK
-        if (ranged in SOFT_PROBE_STATUSES) return LinkProbe.SOFT
-        if (ranged in PLAIN_RETRY_STATUSES) {
-            val plain = probeStatusCode(link, ranged = false) ?: return LinkProbe.SOFT
-            return when {
-                plain in 200..299 -> LinkProbe.OK
-                plain in SOFT_PROBE_STATUSES -> LinkProbe.SOFT
-                else -> LinkProbe.REJECTED
-            }
+    /** Accepts only a manifest body, not a 200 HTML/error page from an edge cache. */
+    private fun isPlaylistBody(type: ExtractorLinkType, body: String): Boolean {
+        val head = body.take(PLAIN_PROBE_BYTES)
+        return when (type) {
+            ExtractorLinkType.M3U8 ->
+                head.contains("#EXTM3U", ignoreCase = true) &&
+                    (head.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
+                        head.contains("#EXTINF", ignoreCase = true))
+
+            ExtractorLinkType.DASH ->
+                head.contains("<MPD", ignoreCase = true) &&
+                    (head.contains("AdaptationSet", ignoreCase = true) ||
+                        head.contains("Representation", ignoreCase = true))
+
+            else -> true
         }
-        return LinkProbe.REJECTED
+    }
+
+    /** Detects a definitive auth/expiry answer without ever logging the body or signed URL. */
+    private fun looksAuthInvalid(body: String): Boolean {
+        val text = body.take(PLAIN_PROBE_BYTES).lowercase()
+        val strong = listOf(
+            "signature expired",
+            "signature not valid",
+            "invalid signature",
+            "token expired",
+            "invalid token",
+            "unauthorized",
+            "not authorized",
+        )
+        val generic = listOf("access denied", "forbidden")
+        val qualified = listOf("signature", "token", "expired", "author", "credential")
+        return strong.any { text.contains(it) } ||
+            (generic.any { text.contains(it) } && qualified.any { text.contains(it) })
+    }
+
+    private suspend fun verifyLink(link: ExtractorLink): LinkProbe =
+        withTimeoutOrNull(READINESS_WINDOW_MS) { verifyLinkWithWarmup(link) } ?: LinkProbe.SOFT
+
+    /**
+     * Ranged GET keeps strict CDNs happy; the plain retry confirms the manifest is really ready.
+     * 401/403/404/410/429/5xx are retried briefly because a just-signed link can be published a
+     * moment later. Only a repeated clearly auth-invalid answer is rejected before playback.
+     */
+    private suspend fun verifyLinkWithWarmup(link: ExtractorLink): LinkProbe {
+        val initial = probePlaylist(link, ranged = true)
+        if (initial.ready) return LinkProbe.OK
+
+        var latest = probePlaylist(link, ranged = false)
+        if (latest.ready) return LinkProbe.OK
+        for (delayMs in WARMUP_DELAYS_MS) {
+            delay(delayMs)
+            latest = probePlaylist(link, ranged = false)
+            if (latest.ready) return LinkProbe.OK
+        }
+        return if (latest.status != null && latest.status in AUTH_INVALID_STATUSES &&
+            latest.authInvalid
+        ) {
+            LinkProbe.REJECTED
+        } else {
+            LinkProbe.SOFT
+        }
     }
 
     private suspend fun buildLink(resolved: StreamResult): ExtractorLink? = runCatching {
