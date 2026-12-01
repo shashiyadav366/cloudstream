@@ -2123,6 +2123,8 @@ return exoPlayerBuilder.build().apply {
                 override fun onRenderedFirstFrame() {
                     super.onRenderedFirstFrame()
                     onRenderFirst()
+                    // Release a frozen renewal frame only after ExoPlayer has drawn a real frame.
+                    event(ClearFreezeFrameEvent())
                     updatedTime(source = PlayerEventSource.Player)
                 }
             }.also { playerListener = it })

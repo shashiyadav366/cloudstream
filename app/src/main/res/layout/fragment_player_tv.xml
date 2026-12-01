@@ -37,15 +37,6 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
-        <ImageView
-            android:id="@+id/player_frozen_frame"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:contentDescription="@null"
-            android:scaleType="fitCenter"
-            android:visibility="gone"
-            tools:visibility="gone" />
-
         <com.google.android.material.button.MaterialButton
             android:id="@+id/overlay_loading_skip_button"
             style="@style/VideoButtonTV"
@@ -101,6 +92,19 @@
                 android:nextFocusDown="@id/overlay_loading_skip_button" />
         </FrameLayout>
     </FrameLayout>
+
+    <ImageView
+        android:id="@+id/player_frozen_frame"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitCenter"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent"
+        tools:visibility="gone" />
 
     <!--<FrameLayout
         android:id="@+id/player_torrent_info"

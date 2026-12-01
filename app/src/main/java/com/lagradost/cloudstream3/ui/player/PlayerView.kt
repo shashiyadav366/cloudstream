@@ -120,6 +120,8 @@ class PlayerView @JvmOverloads constructor(
         fun prevEpisode() {}
         fun playerPositionChanged(position: Long, duration: Long) {}
         fun playerStatusChanged() {}
+        /** Called after the frozen renewal frame is removed and the new source has rendered. */
+        fun frozenFrameCleared() {}
         fun onPlaybackSpeedChanged() {}
         fun playerDimensionsLoaded(width: Int, height: Int) {}
         fun subtitlesChanged() {}
@@ -212,6 +214,7 @@ class PlayerView @JvmOverloads constructor(
     private var loadingSpinner: View? = null
     private var loadingSkipButton: View? = null
     private var frozenFrameView: ImageView? = null
+    private var frozenFrameActive = false
     private var exoDuration: TextView? = null
     private var timeLeft: TextView? = null
     private var exoPosition: TextView? = null
@@ -594,7 +597,7 @@ class PlayerView @JvmOverloads constructor(
 
         keepScreenOn(isPlayingRightNow || isBuffering)
 
-        if (isBuffering) {
+        if (isBuffering && !frozenFrameActive) {
             playerPausePlayHolderHolder?.isVisible = false
             playerBuffering?.isVisible = true
         } else {
@@ -676,8 +679,9 @@ class PlayerView @JvmOverloads constructor(
         val bitmap = runCatching { texture.getBitmap() }.getOrNull() ?: return
         frozenFrameView?.setImageBitmap(bitmap)
         frozenFrameView?.isVisible = true
-        loadingOverlay?.isVisible = true
-        // The frame itself is the handoff indicator; a spinner would flash over live video.
+        frozenFrameActive = true
+        // The frame itself is the handoff indicator; neither loader spinner may flash over it.
+        playerBuffering?.isVisible = false
         loadingSpinner?.isVisible = false
         loadingSkipButton?.isVisible = false
     }
@@ -686,8 +690,10 @@ class PlayerView @JvmOverloads constructor(
     fun clearFrozenFrame() {
         frozenFrameView?.isVisible = false
         frozenFrameView?.setImageBitmap(null)
-        loadingSpinner?.isVisible = true
-        loadingOverlay?.isVisible = false
+        frozenFrameActive = false
+        playerBuffering?.isVisible = false
+        loadingSpinner?.isVisible = false
+        loadingSkipButton?.isVisible = false
     }
 
     private fun onSubStyleChanged(style: SaveCaptionStyle) {
@@ -830,7 +836,10 @@ class PlayerView @JvmOverloads constructor(
             }
             is PlayerAttachedEvent -> playerUpdated(event.player)
             is RequestFreezeFrameEvent -> freezeFrame()
-            is ClearFreezeFrameEvent -> clearFrozenFrame()
+            is ClearFreezeFrameEvent -> {
+                clearFrozenFrame()
+                callbacks?.frozenFrameCleared()
+            }
             is SubtitlesUpdatedEvent -> callbacks?.subtitlesChanged()
             is TimestampSkippedEvent -> callbacks?.onTimestampSkipped(event.timestamp)
             is TimestampInvokedEvent -> callbacks?.onTimestamp(event.timestamp)

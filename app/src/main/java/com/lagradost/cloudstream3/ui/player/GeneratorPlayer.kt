@@ -565,12 +565,6 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun playerStatusChanged() {
         super.playerStatusChanged()
-        // Release the held frame on any non-buffering status, including a renewed stream that
-        // finished while explicitly paused. Never let a frozen frame outlive its source.
-        if (frozenFrameActive) {
-            player.clearFreezeFrame()
-            frozenFrameActive = false
-        }
         binding?.playerLoadingOverlay?.isVisible = false
         if (!player.getIsPlaying()) return
         viewModel.forceClearCache = false
@@ -597,6 +591,11 @@ class GeneratorPlayer : FullScreenPlayer() {
                 rememberSource(link)
             }
         }
+    }
+
+    override fun frozenFrameCleared() {
+        frozenFrameActive = false
+        binding?.playerLoadingOverlay?.isVisible = false
     }
 
     private fun noSubtitles(): Boolean {
