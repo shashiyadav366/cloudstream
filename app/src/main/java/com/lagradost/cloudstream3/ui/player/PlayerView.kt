@@ -677,8 +677,21 @@ class PlayerView @JvmOverloads constructor(
     fun freezeFrame() {
         val texture = exoPlayerView?.videoSurfaceView as? TextureView ?: return
         val bitmap = runCatching { texture.getBitmap() }.getOrNull() ?: return
-        frozenFrameView?.setImageBitmap(bitmap)
-        frozenFrameView?.isVisible = true
+        val frame = frozenFrameView ?: return
+        // Match how the live video is currently displayed: stretched, letterboxed, cropped, or
+        // manually zoomed/panned. Otherwise the held frame snaps to a different size for a moment.
+        val video = exoPlayerView?.videoSurfaceView
+        frame.scaleType = when (exoPlayerView?.resizeMode) {
+            AspectRatioFrameLayout.RESIZE_MODE_FILL -> ImageView.ScaleType.FIT_XY
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> ImageView.ScaleType.CENTER_CROP
+            else -> ImageView.ScaleType.FIT_CENTER
+        }
+        frame.setImageBitmap(bitmap)
+        frame.scaleX = video?.scaleX ?: 1f
+        frame.scaleY = video?.scaleY ?: 1f
+        frame.translationX = video?.translationX ?: 0f
+        frame.translationY = video?.translationY ?: 0f
+        frame.isVisible = true
         frozenFrameActive = true
         // The frame itself is the handoff indicator; neither loader spinner may flash over it.
         playerBuffering?.isVisible = false
@@ -688,8 +701,14 @@ class PlayerView @JvmOverloads constructor(
 
     @MainThread
     fun clearFrozenFrame() {
-        frozenFrameView?.isVisible = false
-        frozenFrameView?.setImageBitmap(null)
+        frozenFrameView?.let { frame ->
+            frame.isVisible = false
+            frame.setImageBitmap(null)
+            frame.scaleX = 1f
+            frame.scaleY = 1f
+            frame.translationX = 0f
+            frame.translationY = 0f
+        }
         frozenFrameActive = false
         playerBuffering?.isVisible = false
         loadingSpinner?.isVisible = false
