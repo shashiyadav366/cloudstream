@@ -2547,6 +2547,10 @@ return exoPlayerBuilder.build().apply {
         activeRequestContext?.updateStream(url, headers)
     }
 
+    override fun requestFreezeFrame() = event(RequestFreezeFrameEvent())
+
+    override fun clearFreezeFrame() = event(ClearFreezeFrameEvent())
+
     override fun beginSeamlessRenewal() {
         pendingVideoQuality = exoPlayer?.videoFormat?.let { format ->
             val width = format.width.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0

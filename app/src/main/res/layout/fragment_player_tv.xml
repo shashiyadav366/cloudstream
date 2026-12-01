@@ -37,6 +37,15 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
+        <ImageView
+            android:id="@+id/player_frozen_frame"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:contentDescription="@null"
+            android:scaleType="fitCenter"
+            android:visibility="gone"
+            tools:visibility="gone" />
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/overlay_loading_skip_button"
             style="@style/VideoButtonTV"

@@ -193,10 +193,10 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         /**
          * A host/path change cannot be swapped into already-loaded HLS variants in place. Fetch
-         * the fresh URL at the 5s pre-roll, but keep the current stream alive until just before
-         * its own token expires, then reload once with the warmed link.
+         * and install the fresh URL at the same 5s pre-roll as the final credential checkpoint,
+         * while the old link is still healthy. The last frame is held until the new one renders.
          */
-        private const val DOMAIN_SWITCH_INSTALL_LEAD_MS = 750L
+        private const val DOMAIN_SWITCH_INSTALL_LEAD_MS = 5_000L
 
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
 
@@ -276,8 +276,10 @@ class GeneratorPlayer : FullScreenPlayer() {
     private var finalPreRollAttemptedUrl: String? = null
     /** A prefetched fresh link on another host/path, waiting for the old link to expire. */
     private var pendingDomainSwitch: PendingDomainSwitch? = null
-    /** Timer that installs [pendingDomainSwitch] just before the current URL expires. */
+    /** Timer that installs [pendingDomainSwitch] at the pre-roll checkpoint. */
     private var domainSwitchInstallJob: Job? = null
+    /** True while the view is holding the previous frame across a CDN host/path reload. */
+    private var frozenFrameActive = false
 
     private data class PendingWarmedLink(
         val oldUrl: String,
@@ -563,10 +565,14 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun playerStatusChanged() {
         super.playerStatusChanged()
-        if (!player.getIsPlaying()) return
-        // The initial spinner is only released once frames are really rendering. Renewals hide it
-        // earlier in loadLink(), so this is harmless for same-episode reloads.
+        // Release the held frame on any non-buffering status, including a renewed stream that
+        // finished while explicitly paused. Never let a frozen frame outlive its source.
+        if (frozenFrameActive) {
+            player.clearFreezeFrame()
+            frozenFrameActive = false
+        }
         binding?.playerLoadingOverlay?.isVisible = false
+        if (!player.getIsPlaying()) return
         viewModel.forceClearCache = false
         // Retry budget can reopen as soon as rendering is proven; only the remembered
         // source needs the longer confirmation below.
@@ -892,12 +898,16 @@ class GeneratorPlayer : FullScreenPlayer() {
         pendingWarmedLink = null
         pendingDomainSwitch = null
         finalPreRollAttemptedUrl = null
-        if (!sameEpisode) failedSourceKeys.clear()
+        // A brand-new item must not inherit a frozen frame from the previous stream.
+        if (!sameEpisode) {
+            failedSourceKeys.clear()
+            frozenFrameActive = false
+        }
         isPlayerActive.set(true)
         // manage UI
-        // Initial loads keep the spinner until the first playing frame; same-episode reloads
-        // (renewal/mirror switch) stay loader-free so they remain seamless.
-        binding?.playerLoadingOverlay?.isVisible = !sameEpisode
+        // Initial loads keep the spinner until the first playing frame. A domain-changing renewal
+        // keeps the frozen-frame overlay visible instead, so there is never a black handoff.
+        binding?.playerLoadingOverlay?.isVisible = !sameEpisode || frozenFrameActive
         val isTorrent =
             link.first?.type == ExtractorLinkType.MAGNET || link.first?.type == ExtractorLinkType.TORRENT
 
@@ -2498,21 +2508,28 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         // A header swap only works while the CDN host and path stay the same. The provider can
         // move the same live item to a different host or path; the already-loaded HLS variants
-        // still point at the old location and cannot be re-pointed in place. Reload only when the
-        // old token is about to die, with the spinner suppressed by beginSeamlessRenewal().
+        // still point at the old location and cannot be re-pointed in place. Reload at the pre-roll
+        // while the last frame is held on screen, so the handoff never turns black.
         if (!StreamRequestContext.isSameLocation(oldUrl, freshLink.url)) {
             Log.i(
                 TAG,
                 "renewed CDN host/path changed, reloading once " +
                         "target=${StreamRequestContext.safeTarget(freshLink.url)}"
             )
-            // Capture the active rendition and hide the spinner only when a reload is actually
-            // needed. A pure credential swap keeps the current tracks and must not leave a stale
-            // quality override behind.
+            // Capture the active rendition and the last decoded frame before the old surface is
+            // released. A pure credential swap keeps the current tracks and leaves no stale frame.
+            player.requestFreezeFrame()
+            frozenFrameActive = true
             player.beginSeamlessRenewal()
             PlaybackTelemetry.recordReload()
             PlaybackTelemetry.logSummary(TAG)
-            loadLink(freshPair, sameEpisode = true, forcePlay = forcePlay)
+            // A new CDN location has its own live timeline; never carry the old position/window.
+            loadLink(
+                freshPair,
+                sameEpisode = true,
+                forcePlay = forcePlay,
+                freshStart = isCurrentItemLive(),
+            )
             return
         }
 
@@ -2524,7 +2541,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         PlaybackTelemetry.logSummary(TAG, info = false)
     }
 
-    /** Installs a prefetched host/path change just before the old URL expires. */
+    /** Installs a prefetched host/path change at the final pre-roll checkpoint. */
     private fun scheduleDomainSwitchInstall(pending: PendingDomainSwitch) {
         domainSwitchInstallJob?.cancel()
         domainSwitchInstallJob = ioSafe {
@@ -2769,6 +2786,10 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     /** The original error handling path: mark the link errored, log, surface to the UI. */
     private fun handlePlayerError(exception: Throwable) {
+        if (frozenFrameActive) {
+            player.clearFreezeFrame()
+            frozenFrameActive = false
+        }
         binding?.playerLoadingOverlay?.isVisible = false
         currentSelectedLink?.let { link ->
             viewModel.modifyState { this.addError(link) }
@@ -3548,6 +3569,8 @@ fun releasePlayer() {
     pendingLiveSourceLink = null
     pendingDomainSwitch = null
     failedSourceKeys.clear()
+    frozenFrameActive = false
+    player.clearFreezeFrame()
     cancelFallbackStart()
     binding?.overlayLoadingSkipButton?.isVisible = false
     binding?.playerLoadingOverlay?.isVisible = true

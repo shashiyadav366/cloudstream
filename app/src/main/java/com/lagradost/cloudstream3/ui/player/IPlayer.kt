@@ -102,6 +102,16 @@ data class StatusEvent(
     override val source: PlayerEventSource = PlayerEventSource.Player
 ) : PlayerEvent()
 
+/** Ask the view to hold the last decoded frame while a stream is reloaded. */
+data class RequestFreezeFrameEvent(
+    override val source: PlayerEventSource = PlayerEventSource.Player,
+) : PlayerEvent()
+
+/** Release the held frame once the new stream has rendered. */
+data class ClearFreezeFrameEvent(
+    override val source: PlayerEventSource = PlayerEventSource.Player,
+) : PlayerEvent()
+
 /** Event when tracks are changed, used for UI changes */
 data class TracksChangedEvent(
     override val source: PlayerEventSource = PlayerEventSource.Player
@@ -293,6 +303,12 @@ interface IPlayer {
      * handoff, so a renewed clip does not show a loader or drop back to auto quality.
      */
     fun beginSeamlessRenewal() {}
+
+    /** Hold the last frame on screen while a domain-changing renewal reloads the player. */
+    fun requestFreezeFrame() {}
+
+    /** Remove the held frame after the renewed stream has rendered. */
+    fun clearFreezeFrame() {}
 
     fun reloadPlayer(context: Context)
 

@@ -18,6 +18,7 @@ import android.os.Looper
 import android.text.format.DateUtils
 import android.util.AttributeSet
 import android.util.Log
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -207,6 +208,10 @@ class PlayerView @JvmOverloads constructor(
     /** Accessed by [PlayerGestureHelper.showOrHideSpeedUp]. */
     internal var playerSpeedupButton: View? = null
     var playerHolder: FrameLayout? = null
+    private var loadingOverlay: View? = null
+    private var loadingSpinner: View? = null
+    private var loadingSkipButton: View? = null
+    private var frozenFrameView: ImageView? = null
     private var exoDuration: TextView? = null
     private var timeLeft: TextView? = null
     private var exoPosition: TextView? = null
@@ -237,6 +242,10 @@ class PlayerView @JvmOverloads constructor(
         exoDuration = root.findViewById(androidx.media3.ui.R.id.exo_duration)
         exoFfwdText = root.findViewById(R.id.exo_ffwd_text)
         exoPlayerView = root.findViewById(R.id.player_view)
+        loadingOverlay = root.findViewById(R.id.player_loading_overlay)
+        loadingSpinner = root.findViewById(R.id.main_load)
+        loadingSkipButton = root.findViewById(R.id.overlay_loading_skip_button)
+        frozenFrameView = root.findViewById(R.id.player_frozen_frame)
         exoPosition = root.findViewById(R.id.exo_position)
         exoRewText = root.findViewById(R.id.exo_rew_text)
         piphide = root.findViewById(R.id.piphide)
@@ -471,6 +480,7 @@ class PlayerView @JvmOverloads constructor(
 
     /** Releases all player resources. */
     fun release() {
+        clearFrozenFrame()
         callbacks?.playerUpdated(null)
         player.release()
         player.releaseCallbacks()
@@ -656,6 +666,30 @@ class PlayerView @JvmOverloads constructor(
         callbacks?.playerUpdated(player)
     }
 
+    /**
+     * Keeps the last decoded frame visible while a renewal rebuilds the player for a new CDN
+     * domain. TextureView is used for online playback, so the current surface can be copied.
+     */
+    @MainThread
+    fun freezeFrame() {
+        val texture = exoPlayerView?.videoSurfaceView as? TextureView ?: return
+        val bitmap = runCatching { texture.getBitmap() }.getOrNull() ?: return
+        frozenFrameView?.setImageBitmap(bitmap)
+        frozenFrameView?.isVisible = true
+        loadingOverlay?.isVisible = true
+        // The frame itself is the handoff indicator; a spinner would flash over live video.
+        loadingSpinner?.isVisible = false
+        loadingSkipButton?.isVisible = false
+    }
+
+    @MainThread
+    fun clearFrozenFrame() {
+        frozenFrameView?.isVisible = false
+        frozenFrameView?.setImageBitmap(null)
+        loadingSpinner?.isVisible = true
+        loadingOverlay?.isVisible = false
+    }
+
     private fun onSubStyleChanged(style: SaveCaptionStyle) {
         player.updateSubtitleStyle(style)
         // Forcefully update the subtitle encoding in case the edge size is changed.
@@ -795,6 +829,8 @@ class PlayerView @JvmOverloads constructor(
                 callbacks?.playerDimensionsLoaded(event.width, event.height)
             }
             is PlayerAttachedEvent -> playerUpdated(event.player)
+            is RequestFreezeFrameEvent -> freezeFrame()
+            is ClearFreezeFrameEvent -> clearFrozenFrame()
             is SubtitlesUpdatedEvent -> callbacks?.subtitlesChanged()
             is TimestampSkippedEvent -> callbacks?.onTimestampSkipped(event.timestamp)
             is TimestampInvokedEvent -> callbacks?.onTimestamp(event.timestamp)
