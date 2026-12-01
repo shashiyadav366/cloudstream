@@ -200,6 +200,11 @@ class CS3IPlayer : IPlayer {
 
     /** Set for one renewal handoff: keep the old UI status visible instead of a buffering spinner. */
     private var suppressBufferingStatus = false
+    /**
+     * Set by [beginSeamlessRenewal] and consumed by the next same-episode [loadPlayer]. Reusing the
+     * current player swaps only its media source, so the surface and decoders never tear down.
+     */
+    private var inPlaceRenewalPending = false
     /** Rendition captured before a renewal reload, re-applied when the new clip's tracks arrive. */
     private var pendingVideoQuality: Pair<Int, Int>? = null
 
@@ -374,8 +379,19 @@ class CS3IPlayer : IPlayer {
         // freshly prepared live player using stale position/window values.
         if (forcePlay) isPlaying = true
 
-        // release the current exoplayer and cache
-        releasePlayer()
+        // A seamless renewal rebuilds only the media source on the current player. Releasing
+        // here would tear down the surface and decoders and cause a visible gap, so keep the
+        // player whenever a renewal asked for it and the next load is the same online episode.
+        val reuseForRenewal = inPlaceRenewalPending &&
+                sameEpisode &&
+                exoPlayer != null &&
+                link != null &&
+                link.type != ExtractorLinkType.MAGNET &&
+                link.type != ExtractorLinkType.TORRENT
+        inPlaceRenewalPending = false
+        if (!reuseForRenewal) {
+            releasePlayer()
+        }
 
         // Detect common audio files up front so they start at 1x instead of briefly using a
         // remembered video speed. Streams without an audio extension are detected from tracks.
@@ -397,7 +413,7 @@ class CS3IPlayer : IPlayer {
                 }
             }
 
-            loadOnlinePlayer(context, link, forcePlay = forcePlay)
+            loadOnlinePlayer(context, link, forcePlay = forcePlay, inPlace = reuseForRenewal)
         } else if (data != null) {
             (imageGenerator as? PreviewGenerator)?.let { gen ->
                 if (preview) {
@@ -728,6 +744,8 @@ class CS3IPlayer : IPlayer {
         Log.i(TAG, "releasePlayer")
         eventLooperIndex += 1
         hasFatalPlaybackError = false
+        // A released player cannot take an in-place renewal anymore.
+        inPlaceRenewalPending = false
         if (saveTime)
             updatedTime()
 
@@ -1545,6 +1563,64 @@ class CS3IPlayer : IPlayer {
                         ).build()
                 )
 
+        val mediaSource = createMediaSource(
+            context = context,
+            mediaItemSlices = mediaItemSlices,
+            subSources = subSources,
+            audioSources = audioSources,
+            onlineSource = onlineSource
+        )
+
+        return exoPlayerBuilder.build().apply {
+            setPlayWhenReady(playWhenReady)
+
+            // This preserves watch history for VOD.
+            // For live streams, playbackPosition is already TIME_UNSET,
+            // so ExoPlayer automatically starts at the live edge.
+            setMediaSource(mediaSource, playbackPosition)
+
+            setHandleAudioBecomingNoisy(true)
+            setPlaybackSpeed(playBackSpeed)
+
+            addAnalyticsListener(tracksAnalyticsListener)
+
+            addListener(object : Player.Listener {
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState != Player.STATE_READY) return
+
+                    val timeline = currentTimeline
+                    if (timeline.isEmpty) return
+
+                    val window = Timeline.Window()
+                    timeline.getWindow(currentMediaItemIndex, window)
+
+                    val wasLive = isLiveStream
+                    isLiveStream = window.isLive
+                    if (isLiveStream && !wasLive) {
+                        this@CS3IPlayer.playBackSpeed = 1.0f
+                    }
+                    updateAudioOnlyStream(currentTracks)
+                    setPlaybackSpeed(this@CS3IPlayer.playBackSpeed)
+                    event(PlaybackSpeedChangedEvent(this@CS3IPlayer.getPlaybackSpeed()))
+                    catchUpToLiveEdge()
+                }
+            })
+        }
+    }
+
+    /**
+     * Builds the media source graph for the given slices without creating a player. Reusing it
+     * for a renewal keeps the current surface, renderers and audio pipeline alive, so only the
+     * timeline is replaced instead of the whole player.
+     */
+    private fun createMediaSource(
+        context: Context,
+        mediaItemSlices: List<MediaItemSlice>,
+        subSources: List<SingleSampleMediaSource>,
+        audioSources: List<MediaSource>,
+        onlineSource: DataSource.Factory?,
+    ): MediaSource {
         // Because "Java rules" the media3 team hates to do open classes so we have to copy paste the entire thing to add a custom extractor
         // This includes the updated MKV extractor that enabled seeking in formats where the seek information is at the back of the file
         val extractorFactor = UpdatedDefaultExtractorsFactory()
@@ -1687,11 +1763,7 @@ class CS3IPlayer : IPlayer {
                 source
             }
         }
-return exoPlayerBuilder.build().apply {
-    setPlayWhenReady(playWhenReady)
-
-    val mediaSource =
-        if (subSources.isNotEmpty() || audioSources.isNotEmpty()) {
+        return if (subSources.isNotEmpty() || audioSources.isNotEmpty()) {
             MergingMediaSource(
                 videoMediaSource,
                 *subSources.toTypedArray(),
@@ -1700,40 +1772,6 @@ return exoPlayerBuilder.build().apply {
         } else {
             videoMediaSource
         }
-
-    // This preserves watch history for VOD.
-    // For live streams, playbackPosition is already TIME_UNSET,
-    // so ExoPlayer automatically starts at the live edge.
-    setMediaSource(mediaSource, playbackPosition)
-
-    setHandleAudioBecomingNoisy(true)
-    setPlaybackSpeed(playBackSpeed)
-
-    addAnalyticsListener(tracksAnalyticsListener)
-
-    addListener(object : Player.Listener {
-
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState != Player.STATE_READY) return
-
-            val timeline = currentTimeline
-            if (timeline.isEmpty) return
-
-            val window = Timeline.Window()
-            timeline.getWindow(currentMediaItemIndex, window)
-
-            val wasLive = isLiveStream
-            isLiveStream = window.isLive
-            if (isLiveStream && !wasLive) {
-                this@CS3IPlayer.playBackSpeed = 1.0f
-            }
-            updateAudioOnlyStream(currentTracks)
-            setPlaybackSpeed(this@CS3IPlayer.playBackSpeed)
-            event(PlaybackSpeedChangedEvent(this@CS3IPlayer.getPlaybackSpeed()))
-            catchUpToLiveEdge()
-        }
-    })
-}
     }
 
     private fun loadExo(
@@ -1943,7 +1981,12 @@ return exoPlayerBuilder.build().apply {
                 // fixme: Use onPlaybackStateChanged(int) and onPlayWhenReadyChanged(boolean, int) instead.
                 @Suppress("OVERRIDE_DEPRECATION")
                 override fun onPlayerStateChanged(playWhenReady: Boolean, playbackState: Int) {
-                    if (playbackState != Player.STATE_BUFFERING) suppressBufferingStatus = false
+                    // Only a source that is actually ready ends the suppressed-buffering window.
+                    // An in-place swap passes through IDLE, and clearing the flag there would let
+                    // the spinner flash over the held frame.
+                    if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+                        suppressBufferingStatus = false
+                    }
                     exoPlayer?.let { exo ->
                         val nextStatus =
                             when (playbackState) {
@@ -2339,6 +2382,8 @@ return exoPlayerBuilder.build().apply {
         link: ExtractorLink,
         retry: Boolean = false,
         forcePlay: Boolean = false,
+        /** Renewal hint: replace the current player's source instead of releasing the player. */
+        inPlace: Boolean = false,
     ) {
         Log.i(TAG, "loadOnlinePlayer name=${link.name} target=${StreamRequestContext.safeTarget(link.url)}")
         liveEdgeCatchupAppliedFor = null
@@ -2506,7 +2551,10 @@ return exoPlayerBuilder.build().apply {
 
             subtitleHelper.setActiveSubtitles(activeSubtitles.toSet())
 
-            loadExo(
+            // A renewal keeps the current ExoPlayer so its surface, renderers and audio sink
+            // survive the CDN change. Only when nothing can be applied in place do we fall back
+            // to a full rebuild.
+            val appliedInPlace = inPlace && applyMediaSourceInPlace(
                 context = context,
                 mediaSlices = mediaItems,
                 subSources = subSources,
@@ -2514,9 +2562,68 @@ return exoPlayerBuilder.build().apply {
                 onlineSource = onlineSourceFactory,
                 forcePlay = forcePlay,
             )
+            if (!appliedInPlace) {
+                if (inPlace) {
+                    // The current player could not take the new source; rebuild it cleanly.
+                    releasePlayer(false)
+                }
+                loadExo(
+                    context = context,
+                    mediaSlices = mediaItems,
+                    subSources = subSources,
+                    audioSources = audioSources,
+                    onlineSource = onlineSourceFactory,
+                    forcePlay = forcePlay,
+                )
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "loadOnlinePlayer error", t)
             event(ErrorEvent(t))
+        }
+    }
+
+    /**
+     * Swaps the media source on the current player instead of releasing it. The player keeps its
+     * surface, renderers and audio pipeline, so a CDN host/path change does not tear down the
+     * decoder and the visible handoff has nothing to re-initialise.
+     *
+     * @return true when the current player accepted the new source.
+     */
+    private fun applyMediaSourceInPlace(
+        context: Context,
+        mediaSlices: List<MediaItemSlice>,
+        subSources: List<SingleSampleMediaSource>,
+        audioSources: List<MediaSource>,
+        onlineSource: DataSource.Factory,
+        forcePlay: Boolean,
+    ): Boolean {
+        val player = exoPlayer ?: return false
+        return try {
+            val mediaSource = createMediaSource(
+                context = context,
+                mediaItemSlices = mediaSlices,
+                subSources = subSources,
+                audioSources = audioSources,
+                onlineSource = onlineSource,
+            )
+            // Live sources have their own timeline; always start them at the live edge.
+            val startPosition = if (player.isCurrentMediaItemLive) TIME_UNSET else player.currentPosition
+            val playWhenReady = forcePlay || player.playWhenReady || player.isPlaying
+
+            // The new source will render its own first frame; until then keep the frozen frame.
+            hasUsedFirstRender = false
+            suppressBufferingStatus = true
+            isLiveStream = false
+            audioOnlyStream = audioOnlyHint || urlAudioOnlyHint
+
+            player.setMediaSource(mediaSource, startPosition)
+            player.playWhenReady = playWhenReady
+            player.prepare()
+            Log.i(TAG, "applyMediaSourceInPlace start=$startPosition play=$playWhenReady")
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "applyMediaSourceInPlace failed", t)
+            false
         }
     }
 
@@ -2560,6 +2667,7 @@ return exoPlayerBuilder.build().apply {
             if (height > 0) width to height else null
         }
         suppressBufferingStatus = true
+        inPlaceRenewalPending = true
     }
 
     /** Applies the rendition captured before a renewal once the new source reports its tracks. */
