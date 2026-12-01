@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.providers.customlivestream
 
 import android.util.Base64
 import android.util.Log
+import android.webkit.CookieManager
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
@@ -2114,15 +2115,56 @@ object CustomLiveStreamApi {
                         buffer.readUtf8()
                     }.getOrDefault("")
                     val status = response.code
+                    // A successful master response mints the signed CDN cookies. Save them now,
+                    // otherwise the player's first variant request sees a different cookie jar
+                    // and fails before the reactive renewal can warm it.
+                    val setCookies = response.headers.values("Set-Cookie")
+                    val jarCookie = if (status in 200..299 && setCookies.isNotEmpty()) {
+                        persistProbeCookies(link.url, setCookies)
+                    } else null
+                    mergeProbeCookie(findHeader(link.headers, "Cookie"), jarCookie)?.let { merged ->
+                        val key = link.headers.keys.firstOrNull { it.equals("Cookie", true) }
+                            ?: "Cookie"
+                        link.headers = link.headers + (key to merged)
+                    }
                     PlaylistProbe(
                         status = status,
-                        ready = status != null && status in 200..299 && isPlaylistBody(link.type, prefix),
-                        authInvalid = status != null && status in AUTH_INVALID_STATUSES &&
-                            looksAuthInvalid(prefix),
+                        ready = status in 200..299 && isPlaylistBody(link.type, prefix),
+                        authInvalid = status in AUTH_INVALID_STATUSES && looksAuthInvalid(prefix),
                     )
                 }
             }.getOrElse { PlaylistProbe(null, false, false) }
         }
+
+    private suspend fun persistProbeCookies(url: String, cookies: List<String>): String? =
+        withContext(Dispatchers.Main) {
+            runCatching {
+                val jar = CookieManager.getInstance()
+                jar.setAcceptCookie(true)
+                cookies.forEach { jar.setCookie(url, it) }
+                jar.flush()
+                jar.getCookie(url)
+            }.getOrNull()
+        }
+
+    private fun findHeader(headers: Map<String, String>, name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+    /** Merges by cookie name so the probe's fresh value wins without sending a pair twice. */
+    private fun mergeProbeCookie(existing: String?, fresh: String?): String? {
+        val result = LinkedHashMap<String, String>()
+        fun add(raw: String?) {
+            raw?.split(';')?.forEach { part ->
+                val cookie = part.trim()
+                if (cookie.isEmpty()) return@forEach
+                val name = cookie.substringBefore('=').trim()
+                if (name.isNotEmpty()) result[name] = cookie
+            }
+        }
+        add(existing)
+        add(fresh)
+        return result.values.takeIf { it.isNotEmpty() }?.joinToString("; ")
+    }
 
     /** Accepts only a manifest body, not a 200 HTML/error page from an edge cache. */
     private fun isPlaylistBody(type: ExtractorLinkType, body: String): Boolean {

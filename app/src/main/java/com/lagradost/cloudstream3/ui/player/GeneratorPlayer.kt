@@ -564,6 +564,9 @@ class GeneratorPlayer : FullScreenPlayer() {
     override fun playerStatusChanged() {
         super.playerStatusChanged()
         if (!player.getIsPlaying()) return
+        // The initial spinner is only released once frames are really rendering. Renewals hide it
+        // earlier in loadLink(), so this is harmless for same-episode reloads.
+        binding?.playerLoadingOverlay?.isVisible = false
         viewModel.forceClearCache = false
         // Retry budget can reopen as soon as rendering is proven; only the remembered
         // source needs the longer confirmation below.
@@ -873,7 +876,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         freshStart: Boolean = false,
     ) {
         if (link == null) return
-        val freshLiveSource = freshStart && isCurrentItemLive()
+        val currentItemLive = isCurrentItemLive()
+        val freshLiveSource = freshStart && currentItemLive
         // Any link switch invalidates refresh/renewal planned for the previous source and gives
         // the new source its own clean retry budget. The generation guard stops a slow
         // re-resolution from overwriting a newer user-selected source.
@@ -891,7 +895,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (!sameEpisode) failedSourceKeys.clear()
         isPlayerActive.set(true)
         // manage UI
-        binding?.playerLoadingOverlay?.isVisible = false
+        // Initial loads keep the spinner until the first playing frame; same-episode reloads
+        // (renewal/mirror switch) stay loader-free so they remain seamless.
+        binding?.playerLoadingOverlay?.isVisible = !sameEpisode
         val isTorrent =
             link.first?.type == ExtractorLinkType.MAGNET || link.first?.type == ExtractorLinkType.TORRENT
 
@@ -963,7 +969,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                 (if (sameEpisode) currentSelectedSubtitles else null) ?: getAutoSelectSubtitle(
                     subtitles, settings = true, downloads = true
                 ),
-                preview = true,
+                // Live previews fetch extra manifest/segment work and can flash a stale cached
+                // frame before the real source. Live UI has no seek preview anyway.
+                preview = !currentItemLive,
                 freshStart = freshLiveSource,
                 // Keep a live switch playing at load time. The extra Play event below is
                 // skipped for fresh sources, so this must carry the resume intent itself.
@@ -2761,6 +2769,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     /** The original error handling path: mark the link errored, log, surface to the UI. */
     private fun handlePlayerError(exception: Throwable) {
+        binding?.playerLoadingOverlay?.isVisible = false
         currentSelectedLink?.let { link ->
             viewModel.modifyState { this.addError(link) }
         }
