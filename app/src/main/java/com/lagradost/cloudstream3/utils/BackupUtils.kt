@@ -29,8 +29,6 @@ import com.lagradost.cloudstream3.syncproviders.providers.KitsuApi.Companion.KIT
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMedia
 import com.lagradost.cloudstream3.ui.browser.BrowserRecentMediaStore
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
-import com.lagradost.cloudstream3.ui.browser.BrowserSessionCookie
-import com.lagradost.cloudstream3.ui.browser.BrowserSessionCookies
 import com.lagradost.cloudstream3.ui.browser.BrowserVisit
 import com.lagradost.cloudstream3.ui.browser.MediaSniffer
 import com.lagradost.cloudstream3.ui.home.HomeCategorySettings
@@ -65,7 +63,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.internal.closeQuietly
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -131,6 +128,17 @@ object BackupUtils {
         // would make two devices present the same id to the same account, which is a fraud
         // signal rather than a portability feature.
         "customlivestream_device_id",
+
+        // Live account session material must never travel in a backup. A single-device plan
+        // does not allow the same login to move to another device, and restoring the same token
+        // (especially with the same device id) looks like account sharing or a cloned session.
+        // Each install signs in once in the inbuilt browser and auto-renews its own session.
+        "customlivestream_cookie_header",
+        "customlivestream_cookie_url",
+        "customlivestream_session_expiry",
+        "customlivestream_last_refresh_at",
+        "browser_session_cookies",
+        "browser_cookie_import_url",
 
         // No access rights after restore data from backup
         "download_path_key",
@@ -230,53 +238,11 @@ object BackupUtils {
         startsWith("$DOWNLOAD_HEADER_CACHE/") || startsWith("$DOWNLOAD_HEADER_CACHE_BACKUP/")
 
     private const val BACKUP_LIST_LIMIT = 10
-    private const val BACKUP_SESSION_ENTRY_LIMIT = 12
-    private val backupTokenCookieNames = setOf("userUP", "sessionUserUP")
-    private val backupSessionHosts = setOf("hotstar.com", "www.hotstar.com")
 
     private fun String.mentionsHotstar(): Boolean = contains("hotstar", ignoreCase = true)
 
     private fun backupHostOf(url: String): String? =
         runCatching { Uri.parse(url).host?.lowercase(Locale.ROOT)?.trimEnd('.') }.getOrNull()
-
-    private fun isBackupSessionHost(host: String?): Boolean =
-        host?.let { it in backupSessionHosts } == true
-
-    private fun keepBackupTokenPairs(header: String): String {
-        val nowSeconds = System.currentTimeMillis() / 1000L
-        val best = LinkedHashMap<String, Triple<String, String, Long>>()
-        header.split(';').map { it.trim() }.filter { it.contains('=') }.forEach { pair ->
-            val name = pair.substringBefore("=").trim()
-            val value = pair.substringAfter("=").trim()
-            if (value.isBlank() ||
-                backupTokenCookieNames.none { it.equals(name, ignoreCase = true) }
-            ) {
-                return@forEach
-            }
-            val payload = runCatching {
-                val segment = value.split('.').getOrNull(1) ?: return@forEach
-                val padded = segment + "=".repeat((4 - segment.length % 4) % 4)
-                String(
-                    Base64.decode(padded, Base64.URL_SAFE or Base64.NO_WRAP),
-                    Charsets.UTF_8,
-                )
-            }.getOrNull() ?: return@forEach
-            if (payload.contains("guest", ignoreCase = true) ||
-                payload.contains("\"accountType\":1", ignoreCase = true)
-            ) {
-                return@forEach
-            }
-            val expiry = runCatching { JSONObject(payload).optLong("exp", 0L) }.getOrDefault(0L)
-            if (expiry > 0L && expiry <= nowSeconds) return@forEach
-            val canonical = if (name.equals("userUP", ignoreCase = true)) "userUP" else "sessionUserUP"
-            val key = canonical.lowercase(Locale.ROOT)
-            val existing = best[key]
-            if (existing == null || expiry > existing.third) {
-                best[key] = Triple(canonical, value, expiry)
-            }
-        }
-        return best.values.joinToString("; ") { "${it.first}=${it.second}" }
-    }
 
     private inline fun <reified T : Any> capBackupList(
         raw: String?,
@@ -351,26 +317,12 @@ object BackupUtils {
         }
     }
 
-    private fun cleanBackupSessionCookies(raw: String?): String {
-        val stored = runCatching { parseJson<BrowserSessionCookies>(raw.orEmpty()) }
-            .getOrElse { BrowserSessionCookies() }
-        val entries = stored.entries.mapNotNull { entry ->
-            val host = backupHostOf(entry.url)
-            if (host != null && host.mentionsHotstar() && !isBackupSessionHost(host)) {
-                return@mapNotNull null
-            }
-            val header = if (isBackupSessionHost(host)) {
-                keepBackupTokenPairs(entry.cookie)
-            } else {
-                entry.cookie
-            }
-            header.takeIf { it.isNotBlank() }?.let { entry.copy(cookie = it) }
-        }.sortedByDescending { isBackupSessionHost(backupHostOf(it.url)) }
-            .take(BACKUP_SESSION_ENTRY_LIMIT)
-        return BrowserSessionCookies(entries).toJson()
-    }
-
-    /** Keeps a small, regenerable browser snapshot while preserving the account session. */
+    /**
+     * Keeps the small, regenerable browser snapshot.
+     *
+     * The live login is deliberately absent: session cookies are non-transferable, so a
+     * restored backup can never move an account session to another device.
+     */
     private fun cleanBackupData(data: Map<String, Any?>): Map<String, Any?> {
         val cleaned = data.toMutableMap()
         cleaned.remove("ES_HOTSTAR_FEED")
@@ -385,12 +337,6 @@ object BackupUtils {
         ) { it.sanitizeForBackup() }?.let { cleaned["browser_history"] = it }
         capBackupList<String>(cleaned["browser_open_tabs"] as? String)?.let {
             cleaned["browser_open_tabs"] = it
-        }
-
-        cleaned[BrowserSessionBackup.BACKUP_KEY] =
-            cleanBackupSessionCookies(cleaned[BrowserSessionBackup.BACKUP_KEY] as? String)
-        (cleaned["customlivestream_cookie_header"] as? String)?.let { header ->
-            cleaned["customlivestream_cookie_header"] = keepBackupTokenPairs(header)
         }
 
         val domains = when (val raw = cleaned["browser_imported_cookie_domains"]) {
@@ -916,7 +862,11 @@ object BackupUtils {
         val values = backup.datastore.string.orEmpty()
         val editor = DataStore.editor(context)
         values.forEach { (key, value) ->
-            if (key == BrowserSessionBackup.BACKUP_KEY) editor.setKeyRaw(key, value)
+            // Older backups may still contain the account session. isTransferable() rejects it,
+            // so this refresh can never copy a login from another device.
+            if (key == BrowserSessionBackup.BACKUP_KEY && key.isTransferable()) {
+                editor.setKeyRaw(key, value)
+            }
         }
         editor.apply()
         // Merge instead of overwrite: links played on this device must survive a refresh, and
