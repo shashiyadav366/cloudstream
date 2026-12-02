@@ -32,7 +32,6 @@ object CustomLiveStreamVisibility {
      * the normal plugin-loaded refresh still owns the first Home load.
      */
     internal fun applyState(enabled: Boolean, notify: Boolean = true) {
-        var added = false
         var removed = false
 
         allProviders.withLock {
@@ -41,7 +40,6 @@ object CustomLiveStreamVisibility {
                 val provider = CustomLiveStreamProvider()
                 provider.init()
                 allProviders.add(provider)
-                added = true
             } else if (!enabled && current.isNotEmpty()) {
                 allProviders.removeAll(current)
                 removed = true
@@ -50,7 +48,6 @@ object CustomLiveStreamVisibility {
             APIHolder.apiMap = null
         }
 
-        if (added) CustomLiveStreamProvider.markSetupPending()
         if (removed) CustomLiveStreamProvider.invalidateCaches()
 
         if (notify) {

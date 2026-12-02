@@ -26,6 +26,8 @@ object CustomLiveStreamSession {
     private const val COOKIE_HEADER_KEY = "customlivestream_cookie_header"
     private const val LAST_REFRESH_KEY = "customlivestream_last_refresh_at"
     private const val SESSION_EXPIRY_KEY = "customlivestream_session_expiry"
+    private const val GUEST_TOKEN_KEY = "customlivestream_guest_token"
+    private const val GUEST_BOOTSTRAP_KEY = "customlivestream_guest_bootstrap_at"
     private const val DEVICE_ID_KEY = "customlivestream_device_id"
     private const val MAIN = "https://www.hotstar.com"
     private const val DOMAIN = ".hotstar.com"
@@ -86,27 +88,54 @@ object CustomLiveStreamSession {
     internal val deviceId: String
         get() = loadOrCreateDeviceId()
 
-    private fun jwtPayload(value: String): JSONObject? {
-        val parts = value.split(".")
-        if (parts.size < 2) return null
-        return runCatching {
-            val padded = parts[1] + "=".repeat((4 - parts[1].length % 4) % 4)
-            val bytes = android.util.Base64.decode(
-                padded,
-                android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING,
-            )
-            JSONObject(String(bytes, Charsets.UTF_8))
-        }.getOrNull()
-    }
-
     private fun jwtExpiryMillis(value: String): Long =
-        jwtPayload(value)?.optLong("exp", 0L)?.times(1000L) ?: 0L
+        CustomLiveStreamToken.expiryMillis(value)
 
     /** Only a non-guest, unexpired account token may be restored or saved. */
     private fun isAccountToken(token: String): Boolean =
         token.isNotBlank() &&
             !CustomLiveStreamApi.isExpiredToken(token) &&
             !CustomLiveStreamApi.isGuestToken(token)
+
+    /**
+     * Persisted guest token. It lives in its own private key, never in the shared cookie jar and
+     * never in a portable backup, so it cannot overwrite or mix with an account login. Keeping it
+     * across launches means a guest session is created once instead of on every app start.
+     */
+    private var guestTokenValue: String
+        get() = getKey<String>(GUEST_TOKEN_KEY, defVal = "") ?: ""
+        set(value) = setKeySync(GUEST_TOKEN_KEY, value.trim())
+
+    /** A persisted guest token that is still usable, or empty. */
+    fun savedGuestToken(): String {
+        val value = guestTokenValue
+        if (value.isBlank()) return ""
+        if (!CustomLiveStreamApi.isGuestToken(value)) return ""
+        if (CustomLiveStreamApi.isExpiredToken(value)) return ""
+        return value
+    }
+
+    /** Saves a newer guest token. Older/expired copies are ignored so a late response cannot win. */
+    fun storeGuestToken(token: String): Boolean {
+        val value = token.trim()
+        if (value.isBlank() || !CustomLiveStreamApi.isGuestToken(value)) return false
+        if (CustomLiveStreamApi.isExpiredToken(value)) return false
+        val previous = guestTokenValue
+        val previousExpiry = jwtExpiryMillis(previous)
+        val newExpiry = jwtExpiryMillis(value)
+        if (previousExpiry > 0L && (newExpiry == 0L || newExpiry < previousExpiry)) return false
+        if (value == previous) return false
+        guestTokenValue = value
+        return true
+    }
+
+    /**
+     * Last automatic guest-session bootstrap attempt. Persisted so a device whose WebView cannot
+     * complete the handshake does not pay the timeout again on every cold start.
+     */
+    var guestBootstrapAt: Long
+        get() = getKey(GUEST_BOOTSTRAP_KEY, 0L) ?: 0L
+        set(value) = setKeySync(GUEST_BOOTSTRAP_KEY, value)
 
     /** Remembers a user-supplied URL seen in the browser importer for later renewal. */
     fun rememberCookieUrl(url: String) {
@@ -281,14 +310,19 @@ object CustomLiveStreamSession {
     /**
      * Persists a token rotated by the site itself (the BFF returns it as
      * `x-hs-updatedusertoken`). This is the automatic renewal path: the account session is
-     * replaced before it expires, without asking the user to log in again. Guest tokens are
-     * ignored so a guest rotation can never overwrite an account session.
+     * replaced before it expires, without asking the user to log in again.
      *
-     * @return true when a newer account token was stored.
+     * Guest rotations are routed to the separate guest store, so they can never overwrite an
+     * account session.
+     *
+     * @return true when a newer token was stored.
      */
     fun storeRotatedToken(token: String): Boolean {
         val value = token.trim()
-        if (!isAccountToken(value)) return false
+        if (value.isBlank() || CustomLiveStreamApi.isExpiredToken(value)) return false
+        // Guest rotations belong to the separate guest store; they must never touch the account
+        // cookie copy. Account rotations continue through the existing path below.
+        if (CustomLiveStreamApi.isGuestToken(value)) return storeGuestToken(value)
         val previous = savedUserToken()
         val newExpiry = jwtExpiryMillis(value)
         val previousExpiry = jwtExpiryMillis(previous)
@@ -406,7 +440,8 @@ object CustomLiveStreamSession {
     }
 
     private fun bestSubscriptionPlan(token: String): SubscriptionPlan? {
-        val subscriptions = jwtPayload(token)?.optJSONObject("subscriptions") ?: return null
+        val subscriptions = CustomLiveStreamToken.json(token)?.optJSONObject("subscriptions")
+            ?: return null
         val plans = ArrayList<SubscriptionPlan>()
 
         fun scan(node: JSONObject, depth: Int) {
@@ -465,6 +500,9 @@ object CustomLiveStreamSession {
     /** Page loaded by the setup-free silent session refresh. */
     fun homeUrl(): String = MAIN
 
+    /** Cookie-jar URLs covering every host the site uses for its session. */
+    fun cookieJarUrls(): List<String> = SESSION_URLS
+
     /** User-supplied URLs in priority order: provider field, then browser field. */
     fun renewalUrls(): List<String> = buildList {
         cookieUrl.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -488,11 +526,13 @@ object CustomLiveStreamSession {
         setKeySync(COOKIE_HEADER_KEY, "")
     }
 
-    /** Removes the plugin's URL and cookie copy entirely. */
+    /** Removes the plugin's URL, account cookie copy and guest session entirely. */
     fun clear() {
         setKeySync(COOKIE_URL_KEY, "")
         setKeySync(LAST_REFRESH_KEY, 0L)
         setKeySync(SESSION_EXPIRY_KEY, 0L)
+        setKeySync(GUEST_TOKEN_KEY, "")
+        setKeySync(GUEST_BOOTSTRAP_KEY, 0L)
         clearSavedCookies()
     }
 }

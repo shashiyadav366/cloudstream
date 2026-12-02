@@ -137,6 +137,10 @@ object BackupUtils {
         "customlivestream_cookie_url",
         "customlivestream_session_expiry",
         "customlivestream_last_refresh_at",
+        // A guest session is device-local too. It must never travel in a backup or be restored
+        // next to another install's account session.
+        "customlivestream_guest_token",
+        "customlivestream_guest_bootstrap_at",
         "browser_session_cookies",
         "browser_cookie_import_url",
 

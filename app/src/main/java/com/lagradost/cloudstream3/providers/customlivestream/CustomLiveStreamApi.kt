@@ -5,6 +5,7 @@ import android.util.Log
 import android.webkit.CookieManager
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -22,6 +23,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
@@ -97,6 +100,15 @@ object CustomLiveStreamApi {
             .build()
     }
 
+    /** Bounded client for guest-session creation, which runs while the session mutex is held. */
+    private val guestHttp by lazy {
+        rawHttp.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
     private data class RawResult(val code: Int, val text: String, val headers: Headers)
 
     private data class CatalogBundle(
@@ -145,10 +157,21 @@ object CustomLiveStreamApi {
         }.getOrNull()
     }
 
-    // Guest session issued by the website's own start API. Kept in memory only: writing it
-    // into the shared CookieManager would overwrite imported account cookies.
+    // Guest session issued by the website's own start API. Kept in a private preference (never
+    // in the shared CookieManager) so it survives app restarts without touching account cookies.
     private var guestTokenCache: String = ""
     private var guestTokenExpiresAt = 0L
+    /** Earliest time a near-expiry guest token may be refreshed again after a failed attempt. */
+    private var guestRefreshAfter = 0L
+    private val guestTokenMutex = Mutex()
+    /** Refresh a persisted guest token this long before it expires. */
+    private const val GUEST_REFRESH_MARGIN_MS = 60 * 60 * 1000L
+    /** After a failed refresh, keep serving the still-valid token for this long before retrying. */
+    private const val GUEST_RETRY_BACKOFF_MS = 10 * 60 * 1000L
+    /** Horizon used when a token has no `exp` claim. */
+    private const val GUEST_FALLBACK_TTL_MS = 12 * 60 * 60 * 1000L
+    /** Never run the one-time WebView bootstrap more often than this. Persisted across launches. */
+    private const val GUEST_BOOTSTRAP_COOLDOWN_MS = 10 * 60 * 1000L
 
     private const val MAIN = "https://www.hotstar.com"
     private const val IMAGE_BASE = "https://img10.hotstar.com/image/upload/f_auto,q_auto,w_640"
@@ -209,7 +232,7 @@ object CustomLiveStreamApi {
     private const val MAX_MORE_PAGES = 20
     private const val MAX_EPISODE_PAGES = 300
 
-    private val CATEGORY_SEARCH_QUERIES = listOf("live show", "live tv", "football")
+    private val CATEGORY_SEARCH_QUERIES = listOf("live show", "live tv", "football", "cricket")
     private val HINDI_CATALOG_QUERIES = buildList {
         addAll(
             listOf(
@@ -437,40 +460,153 @@ object CustomLiveStreamApi {
         if (token.isNotBlank()) put("x-hs-usertoken", token)
     }
 
-    private fun jwtPayload(token: String): String? {
-        val payload = token.split(".").getOrNull(1) ?: return null
-        return runCatching {
-            val bytes = Base64.decode(payload, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-            String(bytes, Charsets.UTF_8)
-        }.getOrNull()
-    }
-
     /** True for the guest token the website creates before any login. */
-    internal fun isGuestToken(token: String): Boolean {
-        val decoded = jwtPayload(token) ?: return false
-        return decoded.contains("guest", ignoreCase = true) ||
-            decoded.contains("\"accountType\":1", ignoreCase = true)
-    }
+    internal fun isGuestToken(token: String): Boolean = CustomLiveStreamToken.isGuest(token)
 
     /** JWT exp claim (with a little clock-skew slack); tokens without exp never count as expired. */
-    internal fun isExpiredToken(token: String): Boolean {
-        val decoded = jwtPayload(token) ?: return false
-        val exp = runCatching { JSONObject(decoded).optLong("exp", 0L) }.getOrDefault(0L)
-        if (exp <= 0L) return false
-        return exp * 1000L + 300_000L < System.currentTimeMillis()
+    internal fun isExpiredToken(token: String): Boolean = CustomLiveStreamToken.isExpired(token)
+
+    /** JWT exp in milliseconds; 0 when absent. Used to keep the newest token. */
+    internal fun tokenExpiryMillis(token: String): Long =
+        CustomLiveStreamToken.expiryMillis(token)
+
+    /**
+     * A cached guest token that may still be used, or empty when it is time to refresh.
+     *
+     * A token is refreshed [GUEST_REFRESH_MARGIN_MS] before expiry. If that refresh fails, the
+     * still-valid token keeps being served until the backoff passes, so live rows never blank.
+     */
+    private fun usableGuestToken(now: Long): String {
+        val token = guestTokenCache
+        if (token.isBlank()) return ""
+        val expiry = guestTokenExpiresAt
+        if (expiry > 0L && now >= expiry) return ""
+        val due = expiry > 0L && now >= expiry - GUEST_REFRESH_MARGIN_MS
+        if (!due || now < guestRefreshAfter) return token
+        return ""
+    }
+
+    /** Replaces the in-memory guest session and clears any previous failure backoff. */
+    private fun cacheGuestToken(token: String, now: Long) {
+        val expiry = tokenExpiryMillis(token)
+        guestTokenCache = token
+        guestTokenExpiresAt = if (expiry > 0L) expiry else now + GUEST_FALLBACK_TTL_MS
+        guestRefreshAfter = 0L
+    }
+
+    /** Keeps a still-valid token during a refresh failure and delays the next attempt. */
+    private fun keepGuestTokenDuringBackoff(token: String, now: Long): String {
+        if (token.isNotBlank()) {
+            val expiry = tokenExpiryMillis(token)
+            guestTokenCache = token
+            guestTokenExpiresAt = if (expiry > 0L) expiry else now + GUEST_FALLBACK_TTL_MS
+            guestRefreshAfter = now + GUEST_RETRY_BACKOFF_MS
+        }
+        return token
     }
 
     /**
      * Guest session straight from the website's start API — the same call the site itself makes
-     * before login. The token stays in memory; it is never written into the shared cookie store,
-     * so imported account cookies can never be overwritten by a guest session.
+     * before login. The token is persisted privately (never in the shared cookie store), so a
+     * single successful creation survives app restarts and is reused instead of asking again.
      */
-    suspend fun guestToken(force: Boolean = false): String {
+    suspend fun guestToken(force: Boolean = false): String = guestTokenMutex.withLock {
         val now = System.currentTimeMillis()
-        if (!force && guestTokenCache.isNotBlank() && now < guestTokenExpiresAt) {
-            return guestTokenCache
+        if (!force) {
+            val cached = usableGuestToken(now)
+            if (cached.isNotBlank()) return@withLock cached
         }
-        val deviceId = CustomLiveStreamSession.deviceId
+
+        // A previously created guest session is reused across app launches. Refresh it only
+        // when it is close to expiry (or when a caller explicitly forces a retry).
+        val saved = CustomLiveStreamSession.savedGuestToken()
+        val savedExpiry = if (saved.isNotBlank()) tokenExpiryMillis(saved) else 0L
+        if (!force && saved.isNotBlank() &&
+            (savedExpiry <= 0L || savedExpiry - now > GUEST_REFRESH_MARGIN_MS)
+        ) {
+            cacheGuestToken(saved, now)
+            Log.i(TAG, "guest session restored from storage")
+            return@withLock saved
+        }
+
+        // First try the stable install id. If the server refuses it, a throwaway guest id is
+        // used only for this public guest session; the account device identity is unchanged.
+        var token = requestGuestToken(CustomLiveStreamSession.deviceId)
+        if (token.isBlank()) {
+            token = requestGuestToken(UUID.randomUUID().toString())
+            if (token.isNotBlank()) Log.i(TAG, "guest session issued with fallback id")
+        }
+        // Reuse a guest token the inbuilt browser already holds. No login needed.
+        if (token.isBlank()) {
+            token = browserGuestToken()
+            if (token.isNotBlank()) Log.i(TAG, "guest session reused from browser")
+        }
+        // Automate the website step itself: let the real page create the guest cookie inside a
+        // WebView, then persist it. This removes the manual "open the site" chore.
+        if (token.isBlank()) {
+            token = bootstrapGuestTokenFromWebView()
+            if (token.isNotBlank()) Log.i(TAG, "guest session created automatically")
+        }
+        if (token.isBlank()) {
+            // A refresh failure must not drop a still-valid saved session.
+            if (saved.isNotBlank()) {
+                Log.i(TAG, "guest refresh failed; keeping saved session")
+                return@withLock keepGuestTokenDuringBackoff(saved, now)
+            }
+            Log.i(TAG, "guest session unavailable")
+            return@withLock ""
+        }
+        cacheGuestToken(token, now)
+        CustomLiveStreamSession.storeGuestToken(token)
+        Log.i(TAG, "guest session issued len=${token.length}")
+        token
+    }
+
+    /** Drops only the in-memory guest layer; the persisted token is reloaded on next use. */
+    internal fun invalidateGuestSession() {
+        guestTokenCache = ""
+        guestTokenExpiresAt = 0L
+        guestRefreshAfter = 0L
+    }
+
+    /**
+     * Last-resort automatic guest creation. Loads the real page in a WebView so the site's own
+     * JavaScript performs its normal freshstart handshake and installs the guest cookie. The
+     * cookie is then saved privately, so later launches never need this again.
+     *
+     * The attempt time is persisted, so a device with a broken WebView does not pay the timeout
+     * on every cold start.
+     */
+    private suspend fun bootstrapGuestTokenFromWebView(): String {
+        val now = System.currentTimeMillis()
+        if (now - CustomLiveStreamSession.guestBootstrapAt < GUEST_BOOTSTRAP_COOLDOWN_MS) {
+            Log.i(TAG, "guest auto-create skipped: cooldown")
+            return ""
+        }
+        CustomLiveStreamSession.guestBootstrapAt = now
+        Log.i(TAG, "guest auto-create: opening site once")
+        val before = browserGuestToken()
+        if (before.isNotBlank()) return before
+        // A logged-in account already has full access; never pop a WebView for a guest session.
+        if (userToken().isNotBlank()) return ""
+        if (CustomLiveStreamSession.hasSavedCookies()) return ""
+        return runCatching {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("$MAIN/api/internal/bff/v2/_never_match_guest_bootstrap"),
+                userAgent = WEB_UA,
+                useOkhttp = false,
+                timeout = 12_000L,
+            )
+            resolver.resolveUsingWebView("$MAIN/in")
+            delay(1_000L)
+            browserGuestToken()
+        }.onFailure {
+            Log.i(TAG, "guest auto-create failed: ${it.javaClass.simpleName}")
+        }.getOrDefault("")
+    }
+
+    /** One freshstart attempt. Never logs the id or the token, only whether a header arrived. */
+    private suspend fun requestGuestToken(deviceId: String): String {
         val body = JSONObject()
             .put("deeplink_url", "$MAIN/in")
             .put("app_launch_count", 1)
@@ -493,22 +629,19 @@ object CustomLiveStreamApi {
             "$MAIN/api/internal/bff/v2/freshstart",
             headers,
             body.toRequestBody("application/json".toMediaTypeOrNull()),
+            client = guestHttp,
         )
-        val token = result?.headers?.get("x-hs-updatedusertoken")
-            ?.takeIf { it.isNotBlank() }
-            ?: result?.headers?.get("x-hs-usertoken")?.takeIf { it.isNotBlank() }
+        val updated = result?.headers?.get("x-hs-updatedusertoken")
+        val plain = result?.headers?.get("x-hs-usertoken")
+        Log.i(
+            TAG,
+            "guest start http=${result?.code ?: -1} bytes=${result?.text?.length ?: 0} " +
+                "updated=${!updated.isNullOrBlank()} plain=${!plain.isNullOrBlank()} " +
+                "idLen=${deviceId.length}",
+        )
+        return updated?.takeIf { it.isNotBlank() }
+            ?: plain?.takeIf { it.isNotBlank() }
             ?: ""
-        if (token.isBlank()) {
-            Log.i(TAG, "guest start API returned no token")
-            return guestTokenCache
-        }
-        guestTokenCache = token
-        val exp = runCatching {
-            JSONObject(jwtPayload(token).orEmpty()).optLong("exp", 0L)
-        }.getOrDefault(0L)
-        guestTokenExpiresAt = if (exp > 0L) exp * 1000L - 60_000L else now + 12 * 3600_000L
-        Log.i(TAG, "guest session issued len=${token.length}")
-        return token
     }
 
     /** Free/guest playback identity; used when no imported account cookie is available. */
@@ -533,36 +666,47 @@ object CustomLiveStreamApi {
     }
 
     /**
-     * Reads the account session token from cookies installed by the browser cookie importer.
-     * Imported account cookies always win: a guest userUP left in the shared cookie store must
-     * never mask them, and an expired account token falls through to re-import / guest mode.
+     * Every `userUP` value held by the shared browser jar, across both hosts.
+     *
+     * A host-only cookie on the apex domain is invisible to a www-only lookup, so both are read.
      */
-    fun userToken(): String {
-        // Read both hosts: the browser may hold the account token as a host-only cookie on the
-        // apex domain, which a www-only lookup would miss and treat as a logout.
-        val cookies = listOf("$MAIN/", "https://hotstar.com/")
+    private fun browserUserUpTokens(): List<String> {
+        val cookies = CustomLiveStreamSession.cookieJarUrls()
             .mapNotNull { url ->
-                runCatching { android.webkit.CookieManager.getInstance()?.getCookie(url) }
+                runCatching { CookieManager.getInstance()?.getCookie(url) }
                     .getOrNull()
                     ?.takeIf { it.isNotBlank() }
             }
             .joinToString("; ")
-        val candidates = cookies.split(";")
+        return cookies.split(";")
             .map { it.trim() }
             .filter { it.startsWith("userUP=", ignoreCase = true) }
             .map { it.substringAfter("=").trim() }
-            .filter { it.isNotBlank() && !isGuestToken(it) }
-        // Never hand an expired token to callers: that only fast-fails and can make the jar
-        // look logged in while every request is rejected. Empty means "needs import/guest".
-        return candidates.filter { !isExpiredToken(it) }
-            .maxByOrNull { tokenExpiryMillis(it) }
-            .orEmpty()
+            .filter { it.isNotBlank() }
     }
 
-    /** JWT exp in milliseconds; 0 when absent. Used to keep the newest token. */
-    internal fun tokenExpiryMillis(token: String): Long {
-        val decoded = jwtPayload(token) ?: return 0L
-        return runCatching { JSONObject(decoded).optLong("exp", 0L) * 1000L }.getOrDefault(0L)
+    /**
+     * Reads the account session token from cookies installed by the browser cookie importer.
+     * Imported account cookies always win: a guest userUP left in the shared cookie store must
+     * never mask them, and an expired account token falls through to re-import / guest mode.
+     */
+    fun userToken(): String = browserUserUpTokens()
+        .filter { !isGuestToken(it) && !isExpiredToken(it) }
+        .maxByOrNull { tokenExpiryMillis(it) }
+        .orEmpty()
+
+    /**
+     * A guest token already held by the inbuilt browser. Guest browsing needs no login, so this
+     * lets the provider keep working when the freshstart endpoint refuses to mint a new guest
+     * session. Account tokens are never returned here.
+     */
+    internal fun browserGuestToken(): String {
+        val token = browserUserUpTokens()
+            .filter { isGuestToken(it) && !isExpiredToken(it) }
+            .maxByOrNull { tokenExpiryMillis(it) }
+            .orEmpty()
+        if (token.isNotBlank()) Log.i(TAG, "browser guest token reused")
+        return token
     }
 
     // ------------------------------------------------------------------ events
@@ -615,6 +759,56 @@ object CustomLiveStreamApi {
             merged.values.forEach { eventByUrl[it.url] = it }
         }
         merged.values.toList()
+    }
+
+    /**
+     * Guest-visible live cricket cards. A guest search for "cricket" includes the current
+     * match cards even when the account search does not, so the home screen can merge these
+     * in without requiring a login. The raw slug scan is deliberate: a malformed card in the
+     * JSON must never hide a live match.
+     */
+    suspend fun fetchCricketLive(token: String): List<LiveEvent> {
+        val q = encodeQuery("cricket")
+        val queryParams =
+            "client_capabilities=" + encode(LIVE_CAPABILITIES) +
+                "&drm_parameters=" + encode(LIVE_DRM) +
+                "&request_features=consent_supported&lang=eng"
+        val url = "$SEARCH_API?search_query=$q&slug=in&slug=explore&$queryParams"
+        val result = rawCall(url, webHeaders(token, q)) ?: return emptyList()
+        val raw = result.text
+        if (raw.isBlank() || raw.trimStart().startsWith("<")) return emptyList()
+
+        val events = LinkedHashMap<String, LiveEvent>()
+        // Structured cards first, but never let one bad card abort the raw scan below.
+        runCatching {
+            val spaces = extractSpaces(JSONObject(raw)) ?: return@runCatching
+            for (event in collectEvents(spaces)) {
+                if (!isTrueLiveSlug(event.url)) continue
+                val key = event.url.substringBefore("?").trim()
+                if ("/cricket/" in key.lowercase()) events[key] = event.copy(url = key)
+            }
+        }.onFailure {
+            Log.i(TAG, "cricket card parse failed: ${it.javaClass.simpleName}")
+        }
+
+        for (match in PAGE_SLUG_REGEX.findAll(raw)) {
+            val slug = match.groupValues[1].substringBefore("?")
+            if (!isTrueLiveSlug(slug) || "/cricket/" !in slug.lowercase()) continue
+            val liveUrl = "$MAIN$slug"
+            if (events.containsKey(liveUrl)) continue
+            val start = maxOf(0, match.range.first - 3000)
+            val chunk = raw.substring(start, match.range.first)
+            val title = TITLE_REGEX.findAll(chunk).lastOrNull()?.groupValues?.get(1)
+                ?: slug.trim('/').split('/').let { parts ->
+                    parts.getOrNull(parts.lastIndex - 1)?.replace('-', ' ') ?: "Live Cricket"
+                }
+            val poster = IMAGE_SRC_REGEX.findAll(chunk).lastOrNull()
+                ?.groupValues?.get(1)
+                ?.let(::posterFromSrc)
+                .orEmpty()
+            events[liveUrl] = LiveEvent("LIVE CRICKET", title, liveUrl, poster)
+        }
+        return events.values.toList()
     }
 
     /** Optional display-only cards. Empty results simply omit the row. */
@@ -2434,43 +2628,47 @@ object CustomLiveStreamApi {
             else -> liveUrl to watchHeaders(token, slug)
         }
         val payload = fetchJson(url, headers, "watch[$code] $label")
-        if (payload != null && "Login to watch" in payload.raw) {
-            Log.i(TAG, "watch[$code] $label login-wall: account cookies required")
-            IdentityAttempt(label, null, false, true)
-        } else {
-            val config = payload?.json?.let(::findPlayerConfig)
-            val fields = config?.length() ?: 0
-            Log.i(TAG, "watch[$code] $label configFields=$fields")
-            var asset =
-                config?.takeIf { it.length() > 0 }?.let { extractBestStream(it, streamType) }
-            if (asset == null && payload != null) {
-                findContentUrlAnywhere(payload.json)?.let { contentUrl ->
-                    asset = StreamAsset(contentUrl)
-                    Log.i(TAG, "watch[$code] $label stream via recursive fallback")
-                }
+        // A guest watch response can contain both a "Login to watch" upsell widget and a
+        // playable 10-minute preview stream. Parse the stream first; the upsell text alone
+        // must never discard a preview that the player can actually use.
+        val loginWall = payload != null && "Login to watch" in payload.raw
+        val config = payload?.json?.let(::findPlayerConfig)
+        val fields = config?.length() ?: 0
+        Log.i(TAG, "watch[$code] $label configFields=$fields")
+        var asset =
+            config?.takeIf { it.length() > 0 }?.let { extractBestStream(it, streamType) }
+        if (asset == null && payload != null) {
+            findContentUrlAnywhere(payload.json)?.let { contentUrl ->
+                asset = StreamAsset(contentUrl)
+                Log.i(TAG, "watch[$code] $label stream via recursive fallback")
             }
-            val drm = asset?.drm
-                ?: config?.let(::extractDrm)
-                ?: payload?.json?.let(::extractDrm)
-            val stream = asset?.url
-            val preview = stream?.substringBefore("?")?.take(180).orEmpty()
-            Log.i(TAG, "watch[$code] $label stream=${preview.ifBlank { "none" }}")
-            if (stream == null) {
-                IdentityAttempt(label, null, false, false)
+        }
+        val drm = asset?.drm
+            ?: config?.let(::extractDrm)
+            ?: payload?.json?.let(::extractDrm)
+        val stream = asset?.url
+        val preview = stream?.substringBefore("?")?.take(180).orEmpty()
+        Log.i(TAG, "watch[$code] $label stream=${preview.ifBlank { "none" }}")
+        if (stream == null) {
+            if (loginWall) {
+                Log.i(TAG, "watch[$code] $label login-wall: account cookies required")
+                IdentityAttempt(label, null, false, true)
             } else {
-                val lang = langFromStreamUrl(stream, config ?: JSONObject(), fallbackLang)
-                val signed = hasSignedQuery(stream)
-                Log.i(TAG, "watch[$code] $label lang=$lang signed=$signed")
-                if (!signed) {
-                    Log.i(TAG, "watch[$code] $label unsigned stream, keeping as fallback")
-                }
-                IdentityAttempt(
-                    label,
-                    StreamResult(lang, stream, signed, drm),
-                    signed,
-                    false,
-                )
+                IdentityAttempt(label, null, false, false)
             }
+        } else {
+            val lang = langFromStreamUrl(stream, config ?: JSONObject(), fallbackLang)
+            val signed = hasSignedQuery(stream)
+            Log.i(TAG, "watch[$code] $label lang=$lang signed=$signed preview=$loginWall")
+            if (!signed) {
+                Log.i(TAG, "watch[$code] $label unsigned stream, keeping as fallback")
+            }
+            IdentityAttempt(
+                label,
+                StreamResult(lang, stream, signed, drm),
+                signed,
+                false,
+            )
         }
     }.getOrElse { IdentityAttempt(label, null, false, false) }
 

@@ -25,10 +25,8 @@ import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -100,19 +98,7 @@ class CustomLiveStreamProvider : MainAPI() {
             return true
         }
 
-        /** Setup starts on first Home load, not when the visibility switch is flipped. */
-        private val setupPending = AtomicBoolean(false)
-
-        fun markSetupPending() {
-            val needsSetup = runCatching {
-                CustomLiveStreamSession.renewalUrls()
-                    .isEmpty() && !CustomLiveStreamSession.hasSavedCookies()
-            }.getOrDefault(false)
-            if (needsSetup) setupPending.set(true)
-        }
-
-        internal fun consumeSetupPending(): Boolean = setupPending.getAndSet(false)
-
+        /** One cache-bypassing session read on the first play after a manual click. */
         private fun consumeInitialSessionRefresh(): Boolean =
             initialSessionRefresh.getAndSet(false)
 
@@ -133,6 +119,7 @@ class CustomLiveStreamProvider : MainAPI() {
             cachedChannels = emptyList()
             cachedChannelsAt = 0L
             initialSessionRefresh.set(true)
+            CustomLiveStreamApi.invalidateGuestSession()
             CustomLiveStreamApi.clearUpcoming()
             CustomLiveStreamApi.requestFreshResolution()
         }
@@ -192,7 +179,8 @@ class CustomLiveStreamProvider : MainAPI() {
     /**
      * The inbuilt browser session is the primary cookie source: whatever the user logged in
      * with is extracted on every session read. The saved cookie URL is only a fallback when
-     * the browser has no usable session. The guest token lives in memory only.
+     * the browser has no usable session. The guest token is persisted privately and renewed
+     * automatically, so a guest never has to visit the site manually.
      */
     private suspend fun sessionToken(
         retry: Boolean = false,
@@ -308,6 +296,47 @@ class CustomLiveStreamProvider : MainAPI() {
         return CustomLiveStreamApi.guestToken()
     }
 
+    /**
+     * Guest mode for the catalog. An account session is tried first, but if it returns nothing
+     * (expired, restricted, or not entitled) the same rows are fetched again with a guest token.
+     * The cookie-free public feed is merged separately, so at least those cards still appear if
+     * the guest endpoint is unavailable too. No login is required to browse.
+     */
+    private suspend fun mediaCatalogWithGuestFallback(): List<CustomLiveStreamApi.MediaItem> {
+        val token = mediaToken()
+        val first = runCatching { CustomLiveStreamApi.fetchMediaCatalog(token) }
+            .onFailure { Log.i(TAG, "media catalog failed: ${it.javaClass.simpleName}") }
+            .getOrDefault(emptyList())
+        if (first.isNotEmpty() || CustomLiveStreamApi.isGuestToken(token)) return first
+        val guest = CustomLiveStreamApi.guestToken()
+        if (guest.isBlank()) return first
+        return runCatching { CustomLiveStreamApi.fetchMediaCatalog(guest, force = true) }
+            .onFailure { Log.i(TAG, "guest media catalog failed: ${it.javaClass.simpleName}") }
+            .getOrDefault(first)
+    }
+
+    /** Search must also work as a guest; premium cards are shown but not pre-verified. */
+    private suspend fun exploreSearchWithGuestFallback(
+        query: String,
+        verifyLinks: Boolean,
+    ): List<CustomLiveStreamApi.MediaItem> {
+        val token = mediaToken()
+        val first = runCatching {
+            CustomLiveStreamApi.fetchExploreSearch(query, token, verifyLinks)
+        }.onFailure {
+            Log.i(TAG, "explore search failed: ${it.javaClass.simpleName}")
+        }.getOrDefault(emptyList())
+        if (first.isNotEmpty() || CustomLiveStreamApi.isGuestToken(token)) return first
+        val guest = CustomLiveStreamApi.guestToken()
+        if (guest.isBlank()) return first
+        return runCatching {
+            // Guest probes always hit the premium login wall, so never verify guest cards.
+            CustomLiveStreamApi.fetchExploreSearch(query, guest, verifyLinks = false)
+        }.onFailure {
+            Log.i(TAG, "guest explore search failed: ${it.javaClass.simpleName}")
+        }.getOrDefault(first)
+    }
+
     private suspend fun channels(): List<CustomLiveStreamApi.LiveEvent> = coroutineScope {
         val now = System.currentTimeMillis()
         if (cachedChannels.isNotEmpty() && now - cachedChannelsAt < CHANNEL_TTL_MS) {
@@ -343,21 +372,36 @@ class CustomLiveStreamProvider : MainAPI() {
         request: MainPageRequest,
     ): HomePageResponse? {
         if (request.data != "live") return null
-        if (CommonActivity.activity != null && consumeSetupPending()) {
-            withContext(Dispatchers.Main) { providerSetupAction?.invoke() }
-        }
+        // Guest-first: browsing never waits for or asks for a login. The cookie URL dialog stays
+        // available from provider setup for users who want an account session.
         return coroutineScope {
-            val mediaCall = async {
-                runCatching { CustomLiveStreamApi.fetchMediaCatalog(mediaToken()) }
-                    .onFailure { Log.i(TAG, "media catalog failed: ${it.javaClass.simpleName}") }
-                    .getOrDefault(emptyList())
+            val mediaCall = async { mediaCatalogWithGuestFallback() }
+            // Guest cricket is fetched here, not only through the account channel path. This
+            // keeps the live match cards visible even when an account token returns no cricket
+            // cards or the channel list is cached.
+            val cricketCall = async {
+                runCatching {
+                    val guest = CustomLiveStreamApi.guestToken()
+                    if (guest.isBlank()) {
+                        emptyList()
+                    } else {
+                        CustomLiveStreamApi.fetchCricketLive(guest)
+                    }
+                }.onFailure {
+                    Log.i(TAG, "guest cricket discovery failed: ${it.javaClass.simpleName}")
+                }.getOrDefault(emptyList())
             }
-            val all = channels()
+            val all = runCatching { channels() }
+                .onFailure { Log.i(TAG, "channel discovery failed: ${it.javaClass.simpleName}") }
+                .getOrDefault(emptyList())
             val media = mediaCall.await()
+            val cricket = cricketCall.await()
+            val combined = (all + cricket).distinctBy { it.url.substringBefore("?").trim() }
+            Log.i(TAG, "live cricket cards=${combined.count { it.row() == "cricket" }}")
             // First-source cards keep their category rows; public feed cards stay in their own row.
             // All rows are horizontal. Live row order is unchanged.
-            val first = all.filterNot { CustomExtraLiveApi.isExtra(it.url) }
-            val public = all.filter { CustomExtraLiveApi.isExtra(it.url) }
+            val first = combined.filterNot { CustomExtraLiveApi.isExtra(it.url) }
+            val public = combined.filter { CustomExtraLiveApi.isExtra(it.url) }
             val rows = buildList {
                 fun addRow(
                     name: String,
@@ -411,16 +455,13 @@ class CustomLiveStreamProvider : MainAPI() {
     /** Typed search always mirrors Hotstar's explore page, without live-event fallback. */
     override suspend fun search(query: String): List<SearchResponse>? {
         val trimmed = query.trim()
-        val token = mediaToken()
-        val media = runCatching {
-            if (trimmed.isBlank()) {
-                CustomLiveStreamApi.fetchMediaCatalog(token)
-            } else {
-                CustomLiveStreamApi.fetchExploreSearch(trimmed, token, verifyLinks = true)
-            }
+        // An empty query lists the catalog; both paths retry as a guest when the account
+        // session returns nothing, so search keeps working without a login.
+        val media = if (trimmed.isBlank()) {
+            mediaCatalogWithGuestFallback()
+        } else {
+            exploreSearchWithGuestFallback(trimmed, verifyLinks = true)
         }
-            .onFailure { Log.i(TAG, "explore search failed: ${it.javaClass.simpleName}") }
-            .getOrDefault(emptyList())
         Log.i(TAG, "explore search query=$trimmed cards=${media.size}")
         return media.map { it.toSearchResponse() }
     }
@@ -429,11 +470,7 @@ class CustomLiveStreamProvider : MainAPI() {
     override suspend fun quickSearch(query: String): List<SearchResponse>? {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return emptyList()
-        return runCatching {
-            CustomLiveStreamApi.fetchExploreSearch(trimmed, mediaToken())
-        }
-            .onFailure { Log.i(TAG, "quick explore search failed: ${it.javaClass.simpleName}") }
-            .getOrDefault(emptyList())
+        return exploreSearchWithGuestFallback(trimmed, verifyLinks = false)
             .map { it.toSearchResponse() }
     }
 
