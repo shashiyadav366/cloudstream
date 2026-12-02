@@ -127,6 +127,11 @@ object BackupUtils {
         "biometric_key", // can lock down users if backup is shared on a incompatible device
         "nginx_user", // Nginx user key
 
+        // The device identity belongs to one physical install. Restoring it on another device
+        // would make two devices present the same id to the same account, which is a fraud
+        // signal rather than a portability feature.
+        "customlivestream_device_id",
+
         // No access rights after restore data from backup
         "download_path_key",
         "download_path_key_visual",
