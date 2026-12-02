@@ -405,7 +405,9 @@ object CustomLiveStreamApi {
         put("x-hs-app", "260510002")
         put("X-Request-Id", UUID.randomUUID().toString())
         put("x-hs-request-id", UUID.randomUUID().toString())
-        put("x-hs-device-id", UUID.randomUUID().toString())
+        // One stable device id for the whole install. A new random id per request makes a single
+        // user look like many devices to the account's anti-abuse system.
+        put("x-hs-device-id", CustomLiveStreamSession.deviceId)
         if (token.isNotBlank()) put("x-hs-usertoken", token)
         put("Pragma", "no-cache")
         put("Cache-Control", "no-cache")
@@ -425,6 +427,9 @@ object CustomLiveStreamApi {
         put("X-Country-Code", "in")
         put("X-HS-Accept-language", "eng")
         put("X-HS-Client", WEB_CLIENT)
+        // Same install-wide id as the app identities, so the account is never seen as a new
+        // web device on every watch request.
+        put("x-hs-device-id", CustomLiveStreamSession.deviceId)
         put("Referer", "$MAIN/in/explore?search_query=$encodedQuery")
         put("Origin", MAIN)
         put("Pragma", "no-cache")
@@ -465,7 +470,7 @@ object CustomLiveStreamApi {
         if (!force && guestTokenCache.isNotBlank() && now < guestTokenExpiresAt) {
             return guestTokenCache
         }
-        val deviceId = UUID.randomUUID().toString()
+        val deviceId = CustomLiveStreamSession.deviceId
         val body = JSONObject()
             .put("deeplink_url", "$MAIN/in")
             .put("app_launch_count", 1)
@@ -519,7 +524,7 @@ object CustomLiveStreamApi {
         put("X-HS-Client", if (tablet) GUEST_TABLET_CLIENT else GUEST_PHONE_CLIENT)
         put("X-Country-Code", "in")
         put("X-HS-Accept-language", "eng")
-        put("x-hs-device-id", UUID.randomUUID().toString())
+        put("x-hs-device-id", CustomLiveStreamSession.deviceId)
         put("x-hs-usertoken", token)
         put("Referer", referer)
         put("Origin", MAIN)
@@ -2044,6 +2049,22 @@ object CustomLiveStreamApi {
         token: String,
     ): List<StreamResult> = coroutineScope {
         val identities = listOf("web", "api")
+        // Every watch call can register as a playback session. An account must never have two
+        // of them open at the same moment, so its languages are tried one after another. Only a
+        // signed answer ends the search; an unsigned one falls through to the next language.
+        if (!isGuestToken(token)) {
+            val results = ArrayList<StreamResult>(2)
+            for ((code, fallbackLang) in LANGUAGES.take(2)) {
+                val result = runCatching {
+                    fetchLangStream(slug, code, fallbackLang, streamType, token, identities)
+                }.getOrNull() ?: continue
+                if (!result.signed) continue
+                if (results.none { it.lang == result.lang }) results.add(result)
+                break
+            }
+            return@coroutineScope results
+        }
+
         val attempts = Channel<StreamResult>(Channel.UNLIMITED)
         val jobs = LANGUAGES.take(2).map { (code, fallbackLang) ->
             launch {
@@ -2390,6 +2411,69 @@ object CustomLiveStreamApi {
         val loginWall: Boolean,
     )
 
+    /**
+     * One watch request under one client identity. Kept separate so the signed-in path can run
+     * identities strictly one after another while the guest path still races them.
+     */
+    private suspend fun attemptIdentity(
+        label: String,
+        slug: String,
+        code: String,
+        fallbackLang: String,
+        streamType: String,
+        token: String,
+        liveUrl: String,
+        broadUrl: String,
+        referer: String,
+    ): IdentityAttempt = runCatching {
+        val (url, headers) = when (label) {
+            "web" -> liveUrl to watchHeaders(token, slug, web = true)
+            "phone" -> liveUrl to guestHeaders(token, tablet = false, referer = referer)
+            "tablet" -> liveUrl to guestHeaders(token, tablet = true, referer = referer)
+            "broad" -> broadUrl to watchHeaders(token, slug)
+            else -> liveUrl to watchHeaders(token, slug)
+        }
+        val payload = fetchJson(url, headers, "watch[$code] $label")
+        if (payload != null && "Login to watch" in payload.raw) {
+            Log.i(TAG, "watch[$code] $label login-wall: account cookies required")
+            IdentityAttempt(label, null, false, true)
+        } else {
+            val config = payload?.json?.let(::findPlayerConfig)
+            val fields = config?.length() ?: 0
+            Log.i(TAG, "watch[$code] $label configFields=$fields")
+            var asset =
+                config?.takeIf { it.length() > 0 }?.let { extractBestStream(it, streamType) }
+            if (asset == null && payload != null) {
+                findContentUrlAnywhere(payload.json)?.let { contentUrl ->
+                    asset = StreamAsset(contentUrl)
+                    Log.i(TAG, "watch[$code] $label stream via recursive fallback")
+                }
+            }
+            val drm = asset?.drm
+                ?: config?.let(::extractDrm)
+                ?: payload?.json?.let(::extractDrm)
+            val stream = asset?.url
+            val preview = stream?.substringBefore("?")?.take(180).orEmpty()
+            Log.i(TAG, "watch[$code] $label stream=${preview.ifBlank { "none" }}")
+            if (stream == null) {
+                IdentityAttempt(label, null, false, false)
+            } else {
+                val lang = langFromStreamUrl(stream, config ?: JSONObject(), fallbackLang)
+                val signed = hasSignedQuery(stream)
+                Log.i(TAG, "watch[$code] $label lang=$lang signed=$signed")
+                if (!signed) {
+                    Log.i(TAG, "watch[$code] $label unsigned stream, keeping as fallback")
+                }
+                IdentityAttempt(
+                    label,
+                    StreamResult(lang, stream, signed, drm),
+                    signed,
+                    false,
+                )
+            }
+        }
+    }.getOrElse { IdentityAttempt(label, null, false, false) }
+
     private suspend fun fetchLangStream(
         slug: String,
         code: String,
@@ -2402,65 +2486,44 @@ object CustomLiveStreamApi {
         val liveUrl = buildApiUrl(slug, code)
         val broadUrl = buildApiUrl(slug, code, CAPABILITIES, DRM)
         val referer = "$MAIN/$slug"
-        // Prefer the most reliable identities first, but run them together so one slow
-        // response cannot hold up the first playable link.
-        val ordered = identities ?: if (isGuestToken(token)) {
+        val guest = isGuestToken(token)
+        // Prefer the most reliable identity first. Guests have no account to protect, so they
+        // can still run the list together; an account session must not.
+        val ordered = identities ?: if (guest) {
             listOf("web", "phone", "tablet", "api", "broad")
         } else {
             listOf("web", "api", "broad", "phone", "tablet")
         }
 
+        // A signed-in account must look like one normal client. Firing web + TV + phone + tablet
+        // at the same instant reads as account sharing to the anti-abuse system. Use the browser
+        // identity first (the login itself comes from the inbuilt browser) and fall through one
+        // identity at a time only when it produces nothing playable.
+        if (!guest) {
+            var unsignedFallback: StreamResult? = null
+            var loginWall = false
+            for (label in ordered) {
+                val attempt = attemptIdentity(
+                    label, slug, code, fallbackLang, streamType, token,
+                    liveUrl, broadUrl, referer,
+                )
+                if (attempt.loginWall) {
+                    loginWall = true
+                    continue
+                }
+                if (attempt.signed) return@coroutineScope attempt.result
+                if (unsignedFallback == null) unsignedFallback = attempt.result
+            }
+            return@coroutineScope if (unsignedFallback == null && loginWall) null else unsignedFallback
+        }
+
         val attempts = Channel<IdentityAttempt>(Channel.UNLIMITED)
         val jobs = ordered.map { label ->
             launch {
-                val attempt = runCatching {
-                    val (url, headers) = when (label) {
-                        "web" -> liveUrl to watchHeaders(token, slug, web = true)
-                        "phone" -> liveUrl to guestHeaders(token, tablet = false, referer = referer)
-                        "tablet" -> liveUrl to guestHeaders(token, tablet = true, referer = referer)
-                        "broad" -> broadUrl to watchHeaders(token, slug)
-                        else -> liveUrl to watchHeaders(token, slug)
-                    }
-                    val payload = fetchJson(url, headers, "watch[$code] $label")
-                    if (payload != null && "Login to watch" in payload.raw) {
-                        Log.i(TAG, "watch[$code] $label login-wall: account cookies required")
-                        IdentityAttempt(label, null, false, true)
-                    } else {
-                        val config = payload?.json?.let(::findPlayerConfig)
-                        val fields = config?.length() ?: 0
-                        Log.i(TAG, "watch[$code] $label configFields=$fields")
-                        var asset =
-                            config?.takeIf { it.length() > 0 }?.let { extractBestStream(it, streamType) }
-                        if (asset == null && payload != null) {
-                            findContentUrlAnywhere(payload.json)?.let { url ->
-                                asset = StreamAsset(url)
-                                Log.i(TAG, "watch[$code] $label stream via recursive fallback")
-                            }
-                        }
-                        val drm = asset?.drm
-                            ?: config?.let(::extractDrm)
-                            ?: payload?.json?.let(::extractDrm)
-                        val stream = asset?.url
-                        val preview = stream?.substringBefore("?")?.take(180).orEmpty()
-                        Log.i(TAG, "watch[$code] $label stream=${preview.ifBlank { "none" }}")
-                        if (stream == null) {
-                            IdentityAttempt(label, null, false, false)
-                        } else {
-                            val lang = langFromStreamUrl(stream, config ?: JSONObject(), fallbackLang)
-                            val signed = hasSignedQuery(stream)
-                            Log.i(TAG, "watch[$code] $label lang=$lang signed=$signed")
-                            if (!signed) {
-                                Log.i(TAG, "watch[$code] $label unsigned stream, keeping as fallback")
-                            }
-                            IdentityAttempt(
-                                label,
-                                StreamResult(lang, stream, signed, drm),
-                                signed,
-                                false,
-                            )
-                        }
-                    }
-                }.getOrElse { IdentityAttempt(label, null, false, false) }
+                val attempt = attemptIdentity(
+                    label, slug, code, fallbackLang, streamType, token,
+                    liveUrl, broadUrl, referer,
+                )
                 runCatching {
                     if (!attempts.isClosedForSend) attempts.send(attempt)
                 }

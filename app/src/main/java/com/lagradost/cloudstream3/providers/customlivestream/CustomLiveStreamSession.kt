@@ -9,6 +9,7 @@ import java.net.URI
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
 import java.text.SimpleDateFormat
 
 /**
@@ -25,6 +26,7 @@ object CustomLiveStreamSession {
     private const val COOKIE_HEADER_KEY = "customlivestream_cookie_header"
     private const val LAST_REFRESH_KEY = "customlivestream_last_refresh_at"
     private const val SESSION_EXPIRY_KEY = "customlivestream_session_expiry"
+    private const val DEVICE_ID_KEY = "customlivestream_device_id"
     private const val MAIN = "https://www.hotstar.com"
     private const val DOMAIN = ".hotstar.com"
     private const val HOST = "hotstar.com"
@@ -59,6 +61,30 @@ object CustomLiveStreamSession {
     var sessionExpiresAt: Long
         get() = getKey(SESSION_EXPIRY_KEY, 0L) ?: 0L
         set(value) = setKeySync(SESSION_EXPIRY_KEY, value)
+
+    @Volatile
+    private var cachedDeviceId: String? = null
+
+    /**
+     * Stable per-install device identifier. The site treats a changing `x-hs-device-id` as a new
+     * device on every request, which looks like account sharing. One id is generated on first use
+     * and reused for the life of the install.
+     *
+     * The in-memory cache keeps the id stable even if the preference store is not reachable yet.
+     */
+    @Synchronized
+    private fun loadOrCreateDeviceId(): String {
+        cachedDeviceId?.let { return it }
+        val stored = getKey<String>(DEVICE_ID_KEY, defVal = "") ?: ""
+        val id = stored.ifBlank {
+            UUID.randomUUID().toString().also { setKeySync(DEVICE_ID_KEY, it) }
+        }
+        cachedDeviceId = id
+        return id
+    }
+
+    internal val deviceId: String
+        get() = loadOrCreateDeviceId()
 
     private fun jwtPayload(value: String): JSONObject? {
         val parts = value.split(".")
