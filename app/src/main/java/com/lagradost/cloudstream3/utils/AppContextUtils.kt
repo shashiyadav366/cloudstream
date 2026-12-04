@@ -462,7 +462,10 @@ object AppContextUtils {
         )
     }
 
-    fun Context.filterProviderByPreferredMedia(hasHomePageIsRequired: Boolean = true): List<MainAPI> {
+    fun Context.filterProviderByPreferredMedia(
+        hasHomePageIsRequired: Boolean = true,
+        includeNsfw: Boolean = false,
+    ): List<MainAPI> {
         // We are getting the weirdest crash ever done:
         // java.lang.ClassCastException: com.lagradost.cloudstream3.TvType cannot be cast to com.lagradost.cloudstream3.TvType
         // Trying fixing using classloader fuckery
@@ -490,16 +493,25 @@ object AppContextUtils {
             apis.filter { api -> (hasUniversal || langs.contains(api.lang)) && (api.hasMainPage || !hasHomePageIsRequired) }
         val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
         return if (currentPrefMedia.isEmpty()) {
-            // Never leak 18+ providers into global search lists. A manual "not 18+" mark
-            // makes a provider normal here even if its extension still declares NSFW.
-            allApis.filterNot { it.isNsfw(nsfwOverrides) }
+            // Never leak 18+ providers into global search lists. NSFW is a separate
+            // search mode and gets its provider list from NsfwPluginManager instead.
+            // The home provider picker opts in so its NSFW chip and providers are
+            // reachable after 18+ extensions are enabled.
+            if (includeNsfw) {
+                allApis
+            } else {
+                allApis.filterNot { it.isNsfw(nsfwOverrides) }
+            }
         } else {
-            // Filter API depending on the effective, manually corrected media types.
-            // 18+ providers are only searched in NSFW mode.
+            // Filter API depending on preferred media type. Unless the caller opts in,
+            // 18+ providers are deliberately excluded here: they are only searched in
+            // NSFW mode.
             allApis.filter { api ->
                 val types = NsfwPluginStore.effectiveTypes(api, nsfwOverrides)
-                !types.contains(TvType.NSFW) &&
-                        types.any { currentPrefMedia.contains(it.ordinal) }
+                val isNsfw = types.contains(TvType.NSFW)
+                (includeNsfw || !isNsfw) &&
+                        (types.any { currentPrefMedia.contains(it.ordinal) } ||
+                                (includeNsfw && isNsfw))
             }
         }
     }

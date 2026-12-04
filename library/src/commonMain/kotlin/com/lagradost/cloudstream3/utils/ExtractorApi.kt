@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.extractors.Acefile
 import com.lagradost.cloudstream3.extractors.Ahvsh
 import com.lagradost.cloudstream3.extractors.Aico
+import com.lagradost.cloudstream3.extractors.All3do
 import com.lagradost.cloudstream3.extractors.Antarcticadocs
 import com.lagradost.cloudstream3.extractors.Asnwish
 import com.lagradost.cloudstream3.extractors.Auvexiug
@@ -32,6 +33,7 @@ import com.lagradost.cloudstream3.extractors.ContentX
 import com.lagradost.cloudstream3.extractors.CsstOnline
 import com.lagradost.cloudstream3.extractors.D0000d
 import com.lagradost.cloudstream3.extractors.D000dCom
+import com.lagradost.cloudstream3.extractors.D0o0dCom
 import com.lagradost.cloudstream3.extractors.DBfilm
 import com.lagradost.cloudstream3.extractors.Dailymotion
 import com.lagradost.cloudstream3.extractors.DatabaseGdrive
@@ -42,25 +44,36 @@ import com.lagradost.cloudstream3.extractors.DesuOdchan
 import com.lagradost.cloudstream3.extractors.DesuOdvip
 import com.lagradost.cloudstream3.extractors.Dhcplay
 import com.lagradost.cloudstream3.extractors.Dhtpre
+import com.lagradost.cloudstream3.extractors.D00dsSite
+import com.lagradost.cloudstream3.extractors.Do0odCom
+import com.lagradost.cloudstream3.extractors.Do7go
 import com.lagradost.cloudstream3.extractors.Dokicloud
+import com.lagradost.cloudstream3.extractors.DoodCdn
 import com.lagradost.cloudstream3.extractors.DoodCxExtractor
 import com.lagradost.cloudstream3.extractors.DoodLaExtractor
 import com.lagradost.cloudstream3.extractors.DoodLiExtractor
 import com.lagradost.cloudstream3.extractors.DoodPmExtractor
+import com.lagradost.cloudstream3.extractors.DoodReExtractor
 import com.lagradost.cloudstream3.extractors.DoodShExtractor
 import com.lagradost.cloudstream3.extractors.DoodSoExtractor
+import com.lagradost.cloudstream3.extractors.DoodStreamCo
 import com.lagradost.cloudstream3.extractors.DoodToExtractor
 import com.lagradost.cloudstream3.extractors.DoodWatchExtractor
 import com.lagradost.cloudstream3.extractors.DoodWfExtractor
+import com.lagradost.cloudstream3.extractors.DoodWork
 import com.lagradost.cloudstream3.extractors.DoodWsExtractor
 import com.lagradost.cloudstream3.extractors.DoodYtExtractor
+import com.lagradost.cloudstream3.extractors.Doodle
 import com.lagradost.cloudstream3.extractors.Doodspro
 import com.lagradost.cloudstream3.extractors.Dsvplay
 import com.lagradost.cloudstream3.extractors.Doodporn
 import com.lagradost.cloudstream3.extractors.DoodstreamCom
 import com.lagradost.cloudstream3.extractors.Dooood
+import com.lagradost.cloudstream3.extractors.Dooodster
+import com.lagradost.cloudstream3.extractors.Doply
 import com.lagradost.cloudstream3.extractors.Ds2play
 import com.lagradost.cloudstream3.extractors.Ds2video
+import com.lagradost.cloudstream3.extractors.DsIo
 import com.lagradost.cloudstream3.extractors.DsstOnline
 import com.lagradost.cloudstream3.extractors.Dumbalag
 import com.lagradost.cloudstream3.extractors.Dwish
@@ -134,10 +147,16 @@ import com.lagradost.cloudstream3.extractors.Krakenfiles
 import com.lagradost.cloudstream3.extractors.Kswplayer
 import com.lagradost.cloudstream3.extractors.LayarKaca
 import com.lagradost.cloudstream3.extractors.Linkbox
+import com.lagradost.cloudstream3.extractors.Lplaygo
 import com.lagradost.cloudstream3.extractors.LuluStream
+import com.lagradost.cloudstream3.extractors.Lulust
+import com.lagradost.cloudstream3.extractors.LulustCom
 import com.lagradost.cloudstream3.extractors.Lulustream1
 import com.lagradost.cloudstream3.extractors.Lulustream2
 import com.lagradost.cloudstream3.extractors.Luluvdoo
+import com.lagradost.cloudstream3.extractors.Luluvid
+import com.lagradost.cloudstream3.extractors.Luluvido
+import com.lagradost.cloudstream3.extractors.Luluvids
 import com.lagradost.cloudstream3.extractors.Luxubu
 import com.lagradost.cloudstream3.extractors.Lvturbo
 import com.lagradost.cloudstream3.extractors.MailRu
@@ -211,6 +230,7 @@ import com.lagradost.cloudstream3.extractors.ShaveTape
 import com.lagradost.cloudstream3.extractors.SibNet
 import com.lagradost.cloudstream3.extractors.Simpulumlamerop
 import com.lagradost.cloudstream3.extractors.Smoothpre
+import com.lagradost.cloudstream3.extractors.Streamhihi
 import com.lagradost.cloudstream3.extractors.Sobreatsesuyp
 import com.lagradost.cloudstream3.extractors.Ssbstream
 import com.lagradost.cloudstream3.extractors.StreamEmbed
@@ -294,6 +314,7 @@ import com.lagradost.cloudstream3.extractors.Vidmoly
 import com.lagradost.cloudstream3.extractors.Vidmolyme
 import com.lagradost.cloudstream3.extractors.Vidmolyto
 import com.lagradost.cloudstream3.extractors.Vidmolybiz
+import com.lagradost.cloudstream3.extractors.Vidply
 import com.lagradost.cloudstream3.extractors.Vido
 import com.lagradost.cloudstream3.extractors.Vidoza
 import com.lagradost.cloudstream3.extractors.VinovoSi
@@ -318,6 +339,7 @@ import com.lagradost.cloudstream3.extractors.Voe
 import com.lagradost.cloudstream3.extractors.Voe1
 import com.lagradost.cloudstream3.extractors.Voe2
 import com.lagradost.cloudstream3.extractors.Vtbe
+import com.lagradost.cloudstream3.extractors.Vvide0
 import com.lagradost.cloudstream3.extractors.Wibufile
 import com.lagradost.cloudstream3.extractors.WishembedPro
 import com.lagradost.cloudstream3.extractors.Wishfast
@@ -1189,10 +1211,18 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     DoodSoExtractor(),
     DoodLaExtractor(),
     DoodLiExtractor(),
+    DoodReExtractor(),
     Dooood(),
+    Dooodster(),
+    Doodle(),
+    DoodWork(),
+    DoodCdn(),
+    D0o0dCom(),
+    Do0odCom(),
     D0000d(),
     D000dCom(),
     DoodstreamCom(),
+    DoodStreamCo(),
     DoodWsExtractor(),
     DoodShExtractor(),
     DoodWatchExtractor(),
@@ -1200,6 +1230,12 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     DoodYtExtractor(),
     Doodspro(),
     Dsvplay(),
+    DsIo(),
+    Vvide0(),
+    Vidply(),
+    All3do(),
+    Do7go(),
+    Doply(),
 
     // GenericM3U8(),
     Zplayer(),
@@ -1363,9 +1399,17 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     Smoothpre(),
     Peytonepre(),
     LuluStream(),
+    Lulust(),
+    LulustCom(),
     Lulustream1(),
     Lulustream2(),
     Luluvdoo(),
+    Luluvid(),
+    Luluvido(),
+    Luluvids(),
+    Lplaygo(),
+    Streamhihi(),
+    D00dsSite(),
     StreamWishExtractor(),
     StreamHLS(),
     BigwarpIO(),

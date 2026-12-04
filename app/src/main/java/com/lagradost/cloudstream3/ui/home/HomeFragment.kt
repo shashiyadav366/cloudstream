@@ -498,7 +498,9 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         .mapNotNull { CustomHomeSourceApi.create(it, this@selectHomepage) }
                 )
                 addAll(
-                    filterProviderByPreferredMedia()
+                    filterProviderByPreferredMedia(
+                        includeNsfw = MainAPI.settingsForProvider.enableAdult
+                    )
                         .filterNot {
                             HomeCategorySettings.isProviderFullyHidden(this@selectHomepage, it) ||
                                 CustomHomeSources.isBlockedProvider(it)
@@ -655,17 +657,21 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                             val isPinned = DataStoreHelper.isProviderPinned(
                                 pinnedphashset, it.name, it.sourcePlugin
                             )
+                            val types = NsfwPluginStore.effectiveTypes(it, nsfwOverrides)
+                            val nsfwSelected = preSelectedTypes.contains(TvType.NSFW)
+                            val isNsfw = types.contains(TvType.NSFW)
 
-                            // Hide pinned NSFW when NSFW not selected. A manual "not 18+"
-                            // mark removes the NSFW type, so such a provider stays visible.
-                            if (isPinned && !preSelectedTypes.contains(TvType.NSFW)) {
-                                val types = NsfwPluginStore.effectiveTypes(it, nsfwOverrides)
-                                if (types.isNotEmpty() && types.all { type -> type == TvType.NSFW }) {
+                            // 18+ providers belong to the NSFW chip only. A manual
+                            // "not 18+" mark removes the NSFW type, so such a provider
+                            // is treated as normal. Pinned mixed providers stay visible,
+                            // but pinned NSFW-only ones are hidden until NSFW is selected.
+                            if (isNsfw && !nsfwSelected) {
+                                if (!isPinned || types.all { type -> type == TvType.NSFW }) {
                                     return@filter false
                                 }
                             }
 
-                            it.hasMainPage && (isPinned || it.supportedTypes.any(
+                            it.hasMainPage && (isPinned || types.any(
                                 preSelectedTypes::contains
                             ))
                         }

@@ -688,9 +688,27 @@ class HomeViewModel : ViewModel() {
     )
 
     private val expandable: MutableMap<String, ExpandableHomepageList> = mutableMapOf()
+
+    /**
+     * Guards [expandable]. Loads and expansions run on background threads while the
+     * UI may still read the published page, so the map must never be handed out live.
+     */
+    private val expandableLock = Any()
+
     private val _page =
         MutableLiveData<Resource<Map<String, ExpandableHomepageList>>>(Resource.Loading())
     val page: LiveData<Resource<Map<String, ExpandableHomepageList>>> = _page
+
+    /**
+     * Publishes an immutable snapshot of [expandable]. The UI iterates the page on
+     * the main thread while a load/expand can still be filling in the live map on a
+     * background thread; sharing the mutable instance caused a
+     * ConcurrentModificationException in HomeFragment.submitHomePage.
+     */
+    private fun publishPageSnapshot() {
+        val snapshot = synchronized(expandableLock) { expandable.toMap() }
+        _page.postValue(Resource.Success(snapshot))
+    }
 
     /**
      * Bumped whenever a real provider response (not a cache fallback) with cards is
@@ -709,42 +727,45 @@ class HomeViewModel : ViewModel() {
         repo?.apply {
             waitForHomeDelay()
 
-            expandable[name]?.let { current ->
-                debugAssert({ !current.hasNext }) {
+            val current = synchronized(expandableLock) { expandable[name] }
+            current?.let {
+                debugAssert({ !it.hasNext }) {
                     "Expand called when not needed"
                 }
 
-                val nextPage = current.currentPage + 1
+                val nextPage = it.currentPage + 1
                 val next = getMainPage(nextPage, mainPage.indexOfFirst { it.name == name })
                 if (next is Resource.Success) {
-                    next.value.filterNotNull().forEach { main ->
-                        main.items.forEach { newList ->
-                            val key = newList.name
-                            expandable[key]?.apply {
-                                hasNext = main.hasNext
-                                currentPage = nextPage
+                    synchronized(expandableLock) {
+                        next.value.filterNotNull().forEach { main ->
+                            main.items.forEach { newList ->
+                                val key = newList.name
+                                expandable[key]?.apply {
+                                    hasNext = main.hasNext
+                                    currentPage = nextPage
 
-                                debugWarning({ newList.list.any { outer -> this.list.list.any { it.url == outer.url } } }) {
-                                    "Expanded contained an item that was previously already in the list\n${list.name} = ${this.list.list}\n${newList.name} = ${newList.list}"
+                                    debugWarning({ newList.list.any { outer -> this.list.list.any { it.url == outer.url } } }) {
+                                        "Expanded contained an item that was previously already in the list\n${list.name} = ${this.list.list}\n${newList.name} = ${newList.list}"
+                                    }
+
+                                    this.list.list += newList.list
+                                    this.list.list.distinctBy { it.url } // just to be sure we are not adding the same shit for some reason
+                                } ?: debugWarning {
+                                    "Expanded an item not in main load named $key, current list is ${expandable.keys}"
                                 }
-
-                                this.list.list += newList.list
-                                this.list.list.distinctBy { it.url } // just to be sure we are not adding the same shit for some reason
-                            } ?: debugWarning {
-                                "Expanded an item not in main load named $key, current list is ${expandable.keys}"
                             }
                         }
                     }
                 } else {
-                    current.hasNext = false
+                    it.hasNext = false
                 }
             }
-            _page.postValue(Resource.Success(expandable))
+            publishPageSnapshot()
         }
 
         lock -= name
 
-        return expandable[name]
+        return synchronized(expandableLock) { expandable[name] }
     }
 
     // this is soo over engineered, but idk how I can make it clean without making the main api harder to use :pensive:
@@ -846,7 +867,7 @@ class HomeViewModel : ViewModel() {
                 rememberHomeCards(api, loadedValue)
             }
 
-            expandable.clear()
+            val rendered = LinkedHashMap<String, ExpandableHomepageList>()
             loadedValue.forEach { home ->
                 home?.items?.forEach { list ->
                     val filteredList =
@@ -857,7 +878,7 @@ class HomeViewModel : ViewModel() {
                     if (homeSourcePlugin != null) {
                         filteredList.list.forEach { it.setSourcePlugin(homeSourcePlugin) }
                     }
-                    expandable[list.name] =
+                    rendered[list.name] =
                         ExpandableHomepageList(
                             filteredList.copy(
                                 list = CopyOnWriteArrayList(
@@ -867,11 +888,15 @@ class HomeViewModel : ViewModel() {
                         )
                 }
             }
+            synchronized(expandableLock) {
+                expandable.clear()
+                expandable.putAll(rendered)
+            }
 
             // Publish the rows before the hero previews are loaded. Preview loading
             // makes several provider requests; waiting for them made the whole home
             // screen look empty on a cold start.
-            _page.postValue(Resource.Success(expandable))
+            publishPageSnapshot()
 
             if (fromCache) return
 
@@ -1395,7 +1420,9 @@ class HomeViewModel : ViewModel() {
                 // then use nothing
                 val ctx = context
                 val validAPIs = ctx
-                    ?.filterProviderByPreferredMedia()
+                    ?.filterProviderByPreferredMedia(
+                        includeNsfw = MainAPI.settingsForProvider.enableAdult
+                    )
                     ?.filterNot {
                         HomeCategorySettings.isProviderFullyHidden(ctx, it) ||
                             CustomHomeSources.isBlockedProvider(it)

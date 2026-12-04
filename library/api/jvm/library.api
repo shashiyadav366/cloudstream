@@ -1783,6 +1783,12 @@ public final class com/lagradost/cloudstream3/extractors/Aico : com/lagradost/cl
 	public fun getName ()Ljava/lang/String;
 }
 
+public final class com/lagradost/cloudstream3/extractors/All3do : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public final class com/lagradost/cloudstream3/extractors/Antarcticadocs : com/lagradost/cloudstream3/extractors/Vidara {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
@@ -1993,6 +1999,18 @@ public final class com/lagradost/cloudstream3/extractors/D0000d : com/lagradost/
 }
 
 public final class com/lagradost/cloudstream3/extractors/D000dCom : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/D00dsSite : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
+public final class com/lagradost/cloudstream3/extractors/D0o0dCom : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
@@ -2247,10 +2265,28 @@ public final class com/lagradost/cloudstream3/extractors/Dhtpre : com/lagradost/
 	public fun setName (Ljava/lang/String;)V
 }
 
+public final class com/lagradost/cloudstream3/extractors/Do0odCom : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/Do7go : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public final class com/lagradost/cloudstream3/extractors/Dokicloud : com/lagradost/cloudstream3/extractors/Rabbitstream {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun getName ()Ljava/lang/String;
+}
+
+public final class com/lagradost/cloudstream3/extractors/DoodCdn : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
 }
 
 public final class com/lagradost/cloudstream3/extractors/DoodCxExtractor : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
@@ -2281,6 +2317,12 @@ public final class com/lagradost/cloudstream3/extractors/DoodPmExtractor : com/l
 	public fun setMainUrl (Ljava/lang/String;)V
 }
 
+public final class com/lagradost/cloudstream3/extractors/DoodReExtractor : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public final class com/lagradost/cloudstream3/extractors/DoodShExtractor : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
@@ -2288,6 +2330,12 @@ public final class com/lagradost/cloudstream3/extractors/DoodShExtractor : com/l
 }
 
 public final class com/lagradost/cloudstream3/extractors/DoodSoExtractor : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/DoodStreamCo : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
@@ -2311,6 +2359,12 @@ public final class com/lagradost/cloudstream3/extractors/DoodWfExtractor : com/l
 	public fun setMainUrl (Ljava/lang/String;)V
 }
 
+public final class com/lagradost/cloudstream3/extractors/DoodWork : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public final class com/lagradost/cloudstream3/extractors/DoodWsExtractor : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
@@ -2318,6 +2372,12 @@ public final class com/lagradost/cloudstream3/extractors/DoodWsExtractor : com/l
 }
 
 public final class com/lagradost/cloudstream3/extractors/DoodYtExtractor : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/Doodle : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
@@ -2341,7 +2401,19 @@ public final class com/lagradost/cloudstream3/extractors/DoodstreamCom : com/lag
 	public fun setMainUrl (Ljava/lang/String;)V
 }
 
+public final class com/lagradost/cloudstream3/extractors/Dooodster : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public final class com/lagradost/cloudstream3/extractors/Dooood : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/Doply : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
@@ -2354,6 +2426,12 @@ public final class com/lagradost/cloudstream3/extractors/Ds2play : com/lagradost
 }
 
 public final class com/lagradost/cloudstream3/extractors/Ds2video : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/DsIo : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
@@ -3284,12 +3362,30 @@ public final class com/lagradost/cloudstream3/extractors/Linkbox$Responses$Compa
 	public final fun serializer ()Lkotlinx/serialization/KSerializer;
 }
 
+public final class com/lagradost/cloudstream3/extractors/Lplaygo : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
 public class com/lagradost/cloudstream3/extractors/LuluStream : com/lagradost/cloudstream3/utils/ExtractorApi {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun getName ()Ljava/lang/String;
 	public fun getRequiresReferer ()Z
 	public fun getUrl (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class com/lagradost/cloudstream3/extractors/Lulust : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
+public final class com/lagradost/cloudstream3/extractors/LulustCom : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
 }
 
 public final class com/lagradost/cloudstream3/extractors/Lulustream1 : com/lagradost/cloudstream3/extractors/LuluStream {
@@ -3308,6 +3404,24 @@ public final class com/lagradost/cloudstream3/extractors/Luluvdoo : com/lagrados
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/Luluvid : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
+public final class com/lagradost/cloudstream3/extractors/Luluvido : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
+public final class com/lagradost/cloudstream3/extractors/Luluvids : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
 }
 
 public final class com/lagradost/cloudstream3/extractors/Luxubu : com/lagradost/cloudstream3/extractors/XStreamCdn {
@@ -4746,6 +4860,12 @@ public final class com/lagradost/cloudstream3/extractors/StreamhideTo : com/lagr
 	public fun getName ()Ljava/lang/String;
 }
 
+public final class com/lagradost/cloudstream3/extractors/Streamhihi : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
 public class com/lagradost/cloudstream3/extractors/Streamhub : com/lagradost/cloudstream3/utils/ExtractorApi {
 	public fun <init> ()V
 	public fun getExtractorUrl (Ljava/lang/String;)Ljava/lang/String;
@@ -5526,6 +5646,12 @@ public class com/lagradost/cloudstream3/extractors/Vidoza : com/lagradost/clouds
 	public fun getUrl (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 
+public final class com/lagradost/cloudstream3/extractors/Vidply : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+}
+
 public class com/lagradost/cloudstream3/extractors/Vids : com/lagradost/cloudstream3/utils/ExtractorApi {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
@@ -5598,6 +5724,12 @@ public class com/lagradost/cloudstream3/extractors/Vtbe : com/lagradost/cloudstr
 	public fun getUrl (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun setMainUrl (Ljava/lang/String;)V
 	public fun setName (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/Vvide0 : com/lagradost/cloudstream3/extractors/DoodLaExtractor {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
 }
 
 public class com/lagradost/cloudstream3/extractors/WatchSB : com/lagradost/cloudstream3/utils/ExtractorApi {
