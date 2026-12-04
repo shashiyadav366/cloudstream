@@ -27,6 +27,7 @@ import com.lagradost.cloudstream3.extractors.ByseQekaho
 import com.lagradost.cloudstream3.extractors.Cavanhabg
 import com.lagradost.cloudstream3.extractors.Cda
 import com.lagradost.cloudstream3.extractors.Cdnplayer
+import com.lagradost.cloudstream3.extractors.CdnTelly
 import com.lagradost.cloudstream3.extractors.CdnwishCom
 import com.lagradost.cloudstream3.extractors.CloudMailRu
 import com.lagradost.cloudstream3.extractors.ContentX
@@ -177,6 +178,7 @@ import com.lagradost.cloudstream3.extractors.MxDropTo
 import com.lagradost.cloudstream3.extractors.Movhide
 import com.lagradost.cloudstream3.extractors.Moviehab
 import com.lagradost.cloudstream3.extractors.MoviehabNet
+import com.lagradost.cloudstream3.extractors.Morencius
 import com.lagradost.cloudstream3.extractors.Moviesm4u
 import com.lagradost.cloudstream3.extractors.Mp4Upload
 import com.lagradost.cloudstream3.extractors.Multimovies
@@ -1398,6 +1400,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
 
     Smoothpre(),
     Peytonepre(),
+    Morencius(),
     LuluStream(),
     Lulust(),
     LulustCom(),
@@ -1410,6 +1413,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     Lplaygo(),
     Streamhihi(),
     D00dsSite(),
+    CdnTelly(),
     StreamWishExtractor(),
     StreamHLS(),
     BigwarpIO(),

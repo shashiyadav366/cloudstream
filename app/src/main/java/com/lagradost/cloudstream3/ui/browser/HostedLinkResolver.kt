@@ -21,7 +21,7 @@ object HostedLinkResolver {
         "movielinkbd", "movielink.tv", "freshlink", "streamtape", "vcloud", "v-drive",
         "vegadrive", "filepress", "filebee", "lulustream", "luluvdo", "luluvdoo",
         "luluvid", "luluvido", "luluvids", "lulu.st", "lulust.com", "lplaygo", "streamhihi",
-        "d00ds.site", "dood", "doodcdn", "dooodster", "d0o0d", "do0od",
+        "d00ds.site", "cdntelly", "morencius", "dood", "doodcdn", "dooodster", "d0o0d", "do0od",
         "ds2play", "ds2video", "dsvplay", "d-s.io", "myvidplay", "vidply",
         "playmogo", "all3do", "do7go", "doply"
     )

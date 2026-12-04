@@ -160,7 +160,7 @@ open class UniversalFileHostExtractor(
         return listOf(
             "mixdrop", "gofile", "pixeldrain", "hubcloud", "streamtape", "doodstream",
             "dood.", "doodcdn", "dooodster", "lulu", "lplaygo", "streamhihi", "d00ds",
-            "d0o0d", "do0od", "d-s.io", "ds2play", "ds2video", "dsvplay", "myvidplay",
+            "d0o0d", "do0od", "cdntelly", "morencius", "d-s.io", "ds2play", "ds2video", "dsvplay", "myvidplay",
             "vidply", "playmogo", "all3do", "do7go", "doply", "vide0.net",
             "fembed", "vcdn", "m3u8", ".mpd", "youtube", "youtu.be", "fsl",
             "movielinkbd", "freshlink", "hubdrive", "hubcdn", "gdirect", "drive.google",

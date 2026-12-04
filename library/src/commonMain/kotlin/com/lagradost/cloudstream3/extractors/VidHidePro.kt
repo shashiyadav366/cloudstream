@@ -56,6 +56,11 @@ class Peytonepre : VidHidePro() {
     override var mainUrl = "https://peytonepre.com"
 }
 
+class Morencius : VidHidePro() {
+    override var name = "EarnVids"
+    override var mainUrl = "https://morencius.com"
+}
+
 open class VidHidePro : ExtractorApi() {
     override val name = "VidHidePro"
     override val mainUrl = "https://vidhidepro.com"

@@ -8,6 +8,8 @@ import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.INFER_TYPE
+import com.lagradost.cloudstream3.utils.getAndUnpack
+import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import io.ktor.http.Url
 
@@ -65,6 +67,11 @@ class D00dsSite : LuluStream() {
     override val mainUrl = "https://d00ds.site"
 }
 
+class CdnTelly : LuluStream() {
+    override val name = "Lulustream"
+    override val mainUrl = "https://cdntelly.sbs"
+}
+
 open class LuluStream : ExtractorApi() {
     override val name = "LuluStream"
     override val mainUrl = "https://luluvdo.com"
@@ -117,9 +124,14 @@ open class LuluStream : ExtractorApi() {
                 Ksoup.parse(html).select("script").mapNotNull { it.data() }
             }.getOrDefault(emptyList())
 
-            for (script in scripts + html) {
-                if (script.isBlank()) continue
+            // P.A.C.K.E.R.-packed JW Player pages need unpacking before
+            // `sources` / `file` / `m3u8` can be seen.
+            val variants = (scripts + html)
+                .filter { it.isNotBlank() }
+                .flatMap { listOf(it, getAndUnpack(it)) }
+                .distinct()
 
+            for (script in variants) {
                 // Classic JW Player array form.
                 var emittedByHelper = false
                 JwPlayerHelper.extractStreamLinks(
@@ -143,6 +155,25 @@ open class LuluStream : ExtractorApi() {
                 }
 
                 if (emitted.isNotEmpty()) return
+            }
+
+            // Wrapper pages (e.g. cdntelly.sbs) embed an official LuluStream
+            // player in an iframe. Hand that inner embed to the extractor.
+            if (emitted.isEmpty()) {
+                val frames = runCatching {
+                    Ksoup.parse(html).select("iframe[src],frame[src]").map { it.attr("src") }
+                }.getOrDefault(emptyList())
+                for (raw in frames) {
+                    val inner = resolveUrl(raw, pageUrl) ?: continue
+                    if (inner == url) continue
+                    if (inner.contains("lulu", true) || inner.contains("lplaygo", true) ||
+                        inner.contains("dood", true) || inner.contains("morencius", true)
+                    ) {
+                        runCatching {
+                            loadExtractor(inner, pageUrl, subtitleCallback, callback)
+                        }
+                    }
+                }
             }
         }
     }

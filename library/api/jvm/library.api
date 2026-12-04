@@ -1957,6 +1957,12 @@ public final class com/lagradost/cloudstream3/extractors/Cdnplayer : com/lagrado
 	public fun getName ()Ljava/lang/String;
 }
 
+public final class com/lagradost/cloudstream3/extractors/CdnTelly : com/lagradost/cloudstream3/extractors/LuluStream {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+}
+
 public final class com/lagradost/cloudstream3/extractors/CdnwishCom : com/lagradost/cloudstream3/extractors/StreamWishExtractor {
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
@@ -3622,6 +3628,14 @@ public final class com/lagradost/cloudstream3/extractors/MoviehabNet : com/lagra
 	public fun <init> ()V
 	public fun getMainUrl ()Ljava/lang/String;
 	public fun setMainUrl (Ljava/lang/String;)V
+}
+
+public final class com/lagradost/cloudstream3/extractors/Morencius : com/lagradost/cloudstream3/extractors/VidHidePro {
+	public fun <init> ()V
+	public fun getMainUrl ()Ljava/lang/String;
+	public fun getName ()Ljava/lang/String;
+	public fun setMainUrl (Ljava/lang/String;)V
+	public fun setName (Ljava/lang/String;)V
 }
 
 public final class com/lagradost/cloudstream3/extractors/Moviesm4u : com/lagradost/cloudstream3/extractors/Filesim {
