@@ -113,11 +113,35 @@ object AppContextUtils {
     }
 
     fun BottomSheetDialog?.ownShow() {
+        val dialog = this ?: return
+
+        try {
+            // Disabling window animations calls WindowManager.updateViewLayout.
+            // Only do it while this dialog's DecorView is actually attached;
+            // on back-stack recreation the view has just been detached by hide().
+            if (dialog.window?.decorView?.isAttachedToWindow == true) {
+                dialog.window?.setWindowAnimations(-1)
+            }
+            dialog.show()
+        } catch (e: IllegalArgumentException) {
+            logError(e)
+            return
+        } catch (e: IllegalStateException) {
+            logError(e)
+            return
+        }
+
         // the reason for this is because show has a shitty animation we don't want
-        this?.window?.setWindowAnimations(-1)
-        this?.show()
         Handler(Looper.getMainLooper()).postDelayed({
-            this?.window?.setWindowAnimations(com.google.android.material.R.style.Animation_Design_BottomSheetDialog)
+            try {
+                if (dialog.window?.decorView?.isAttachedToWindow == true) {
+                    dialog.window?.setWindowAnimations(com.google.android.material.R.style.Animation_Design_BottomSheetDialog)
+                }
+            } catch (e: IllegalArgumentException) {
+                logError(e)
+            } catch (e: IllegalStateException) {
+                logError(e)
+            }
         }, 200)
     }
 
