@@ -596,7 +596,6 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                         }.distinct() + TvType.NSFW).distinct()
                     ) { list ->
                         val nsfwWasEnabled = selectedSearchTypes.contains(TvType.NSFW)
-                        val nsfwNamesBefore = nsfwProviderNames()
                         updateList(list)
 
                         // refresh selected chips in main chips
@@ -608,6 +607,13 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                                 selectedSearchTypes
                             )
 
+                            // Auto-tick all plugins that belong to the selected categories.
+                            currentSelectedApis.clear()
+                            currentSelectedApis.addAll(currentValidApis.map { it.name })
+                            for ((index, api) in currentValidApis.map { it.name }.withIndex()) {
+                                listView?.setItemChecked(index, true)
+                            }
+
                             val nsfwIsEnabled = list.contains(TvType.NSFW)
                             if (nsfwWasEnabled != nsfwIsEnabled) {
                                 handleNsfwModeChanged(nsfwIsEnabled) {
@@ -617,19 +623,13 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
                                         ).filterNot { api ->
                                             HomeCategorySettings.isProviderFullyHidden(ctx, api)
                                         }
-                                        // Keep the checkbox state in sync with the NSFW
-                                        // selection without discarding manual changes.
-                                        val nsfwNames = if (nsfwIsEnabled) {
-                                            nsfwProviderNames()
-                                        } else {
-                                            nsfwNamesBefore
-                                        }
-                                        if (nsfwIsEnabled) {
-                                            currentSelectedApis.addAll(nsfwNames)
-                                        } else {
-                                            currentSelectedApis.removeAll(nsfwNames.toSet())
-                                        }
                                         updateList(selectedSearchTypes.toList())
+                                        // Keep all visible plugins selected after NSFW mode switch.
+                                        currentSelectedApis.clear()
+                                        currentSelectedApis.addAll(currentValidApis.map { it.name })
+                                        for ((index, api) in currentValidApis.map { it.name }.withIndex()) {
+                                            listView?.setItemChecked(index, true)
+                                        }
                                     }
                                 }
                             }
