@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.network.DeviceIdentity
+import com.lagradost.cloudstream3.utils.videoskip.SkipType
 import com.mihon.common.preference.PreferenceStore
 import com.mihon.common.preference.getEnum
 import com.mihon.common.preference.getEnumSet
@@ -154,6 +155,10 @@ class ProviderPreferences(preferences: PreferenceStore) {
         "prefer_media_type_key_2", defaultPreferredMedia
     )
 
+    val enableNsfwOnProviders = preferences.getBoolean(
+        "enable_nsfw_on_providers_key", false
+    )
+
     val extensionLanguages = preferences.getStringSet(
         "provider_lang_key", setOf(AllLanguagesName)
     )
@@ -203,6 +208,9 @@ class PlayerPreferences(
     val autoPlayEnabled = preferences.getBoolean("autoplay_next_key", true)
     val startPaused = preferences.getBoolean("start_paused_key", false)
     val skipOpEnabled = preferences.getBoolean("enable_skip_op_from_database", true)
+    val autoSkipEnabled = preferences.getBoolean("auto_skip_popup_key", false)
+    val autoSkipCountdown = preferences.getInt("auto_skip_countdown_key", 5)
+    val autoSkipTypes = preferences.getEnumSet("auto_skip_types_key", SkipType.entries.toSet())
     val autoRotateEnabled = preferences.getBoolean("auto_rotate_video_key", true)
     val rotateButtonEnabled = preferences.getBoolean("rotate_video_key", false)
     val previewBarEnabled = preferences.getBoolean("preview_seekbar_key", true)
