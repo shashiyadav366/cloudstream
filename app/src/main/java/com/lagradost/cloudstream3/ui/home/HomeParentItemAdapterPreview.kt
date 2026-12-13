@@ -144,6 +144,7 @@ class HomeParentItemAdapterPreview(
 
         private var latestPreview: Resource<Pair<Boolean, List<LoadResponse>>>? = null
         private var livePreviewItems: List<LoadResponse> = emptyList()
+        private var customLivePreviewItems: List<LoadResponse> = emptyList()
         private var showingLivePreview = false
 
         private fun moveSlider(offset: Int) {
@@ -611,8 +612,10 @@ private val homeNonePadding: View =
         }
 
         private fun renderSlider() {
-            if (livePreviewItems.isNotEmpty()) {
-                showSlider(Resource.Success(false to livePreviewItems), isLive = true)
+            val liveItems = (livePreviewItems + customLivePreviewItems)
+                .distinctBy { it.url }
+            if (liveItems.isNotEmpty()) {
+                showSlider(Resource.Success(false to liveItems), isLive = true)
             } else {
                 latestPreview?.let { showSlider(it, isLive = false) }
             }
@@ -741,6 +744,16 @@ private val homeNonePadding: View =
             }
         }
 
+        /**
+         * Custom Live Stream cards are already live-only, so they join the slider
+         * without the PlayFy/Cricify live schedule check. The Cricket Live row stays
+         * unchanged; this only feeds the hero preview.
+         */
+        private fun updateCustomCricketLive(matches: List<SearchResponse>) {
+            customLivePreviewItems = matches.map { it.toSliderResponse() }
+            renderSlider()
+        }
+
         private fun updateResume(resumeWatching: List<SearchResponse>) {
             resumeHolder.isVisible = resumeWatching.isNotEmpty()
             resumeAdapter.submitList(resumeWatching)
@@ -789,6 +802,9 @@ private val homeNonePadding: View =
                 }
                 observe(viewModel.cricketLive) {
                     updateCricketLive(it)
+                }
+                observe(viewModel.customCricketLive) {
+                    updateCustomCricketLive(it)
                 }
             }
         }

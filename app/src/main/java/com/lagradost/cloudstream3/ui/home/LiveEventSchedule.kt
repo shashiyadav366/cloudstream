@@ -4,12 +4,13 @@ import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
 import com.lagradost.cloudstream3.setSourcePlugin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Shared PlayFy/Cricify schedule access for Home and background notifications. */
+/** Shared live cricket card access for the Home row/slider and background notifications. */
 object LiveEventSchedule {
     /**
      * PlayFy is preferred; Cricify is the fallback.
@@ -29,6 +30,15 @@ object LiveEventSchedule {
     }
 
     /**
+     * The in-app Custom Live Stream provider. It is not a downloaded live-event plugin,
+     * so it is not part of [findApis], but its live cricket rows can still feed the
+     * Home header slider.
+     */
+    fun findCustomApi(): MainAPI? = apis.withLock {
+        apis.firstOrNull { it is CustomLiveStreamProvider }
+    }
+
+    /**
      * Returns all cricket cards from a plugin's 2-3 day schedule. The Home row
      * filters this down to live/today, while notifications use upcoming cards too.
      */
@@ -43,6 +53,21 @@ object LiveEventSchedule {
             .filter { it.name.contains("cricket", ignoreCase = true) }
             .flatMap { it.list }
             .distinctBy { it.url }
+
+        cards.forEach { it.setSourcePlugin(api.sourcePlugin) }
+        return cards
+    }
+
+    /**
+     * Live cricket cards from the in-app Custom Live Stream provider. Its live rows
+     * already exclude ended events, so [fetchCards]-style schedule filtering is not
+     * needed here.
+     */
+    suspend fun fetchCustomCards(api: MainAPI): List<SearchResponse>? {
+        val provider = api as? CustomLiveStreamProvider ?: return null
+        val cards = withContext(Dispatchers.IO) {
+            runCatching { provider.getLiveCricketCards() }.getOrNull()
+        } ?: return null
 
         cards.forEach { it.setSourcePlugin(api.sourcePlugin) }
         return cards

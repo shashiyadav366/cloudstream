@@ -205,8 +205,16 @@ class HomeViewModel : ViewModel() {
     val cricketLive: LiveData<List<SearchResponse>> = _cricketLive
     private var cricketLiveJob: Job? = null
 
+    /** Live cricket cards from the in-app Custom Live Stream provider, slider-only. */
+    private val _customCricketLive = MutableLiveData<List<SearchResponse>>(emptyList())
+    val customCricketLive: LiveData<List<SearchResponse>> = _customCricketLive
+    private var customCricketJob: Job? = null
+
     @Volatile
     private var cricketLiveCachedAt = 0L
+
+    @Volatile
+    private var customCricketCachedAt = 0L
 
     /** The row is opt-in, so no live-event requests are made while it is off. */
     private fun isCricketLiveEnabled(): Boolean {
@@ -216,13 +224,18 @@ class HomeViewModel : ViewModel() {
 
     private fun clearCricketLive() {
         cricketLiveJob?.cancel()
+        customCricketJob?.cancel()
         cricketLiveCachedAt = 0L
+        customCricketCachedAt = 0L
         context?.let {
             LiveEventNotifier.cancelScheduledEvents(it)
             LiveEventScheduleWorker.cancelPeriodicWork(it)
         }
         if (_cricketLive.value?.isNotEmpty() == true) {
             _cricketLive.postValue(emptyList())
+        }
+        if (_customCricketLive.value?.isNotEmpty() == true) {
+            _customCricketLive.postValue(emptyList())
         }
     }
 
@@ -254,6 +267,10 @@ class HomeViewModel : ViewModel() {
             clearCricketLive()
             return
         }
+
+        // The custom provider contributes to the hero slider only, so load it on its
+        // own schedule instead of making it depend on PlayFy/Cricify succeeding.
+        loadCustomCricketLive(force)
 
         if (!force) {
             if (System.currentTimeMillis() - cricketLiveCachedAt < CRICKET_LIVE_CACHE_MS) return
@@ -303,6 +320,34 @@ class HomeViewModel : ViewModel() {
                 }
                 return@launchSafe
             }
+        }
+    }
+
+    /**
+     * Loads the in-app Custom Live Stream provider's live cricket cards for the hero
+     * slider. The Cricket Live row itself stays PlayFy/Cricify; these cards are merged
+     * only into the slider so both sources can be shown together.
+     */
+    private fun loadCustomCricketLive(force: Boolean = false) {
+        if (!isCricketLiveEnabled()) return
+
+        if (!force) {
+            if (System.currentTimeMillis() - customCricketCachedAt < CRICKET_LIVE_CACHE_MS) return
+            if (customCricketJob?.isActive == true) return
+        } else {
+            customCricketJob?.cancel()
+        }
+
+        customCricketJob = viewModelScope.launchSafe {
+            val api = LiveEventSchedule.findCustomApi() ?: return@launchSafe
+            val cards = LiveEventSchedule.fetchCustomCards(api) ?: return@launchSafe
+
+            if (!isCricketLiveEnabled()) return@launchSafe
+
+            customCricketCachedAt = System.currentTimeMillis()
+            _customCricketLive.postValue(cards)
+            rememberCards(api, cards)
+            cleanupLiveCards(listOf(api to cards))
         }
     }
 

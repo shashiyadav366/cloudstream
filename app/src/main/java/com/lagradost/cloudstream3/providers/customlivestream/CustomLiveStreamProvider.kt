@@ -367,6 +367,56 @@ class CustomLiveStreamProvider : MainAPI() {
         events
     }
 
+    private data class LiveRows(
+        val first: List<CustomLiveStreamApi.LiveEvent>,
+        val public: List<CustomLiveStreamApi.LiveEvent>,
+    )
+
+    /**
+     * Fetches the live-event lists without the media catalog. The Home header only
+     * needs the live cricket cards, so skipping the catalog keeps its refresh light.
+     */
+    private suspend fun loadLiveRows(): LiveRows = coroutineScope {
+        // Guest cricket is fetched here, not only through the account channel path. This
+        // keeps the live match cards visible even when an account token returns no cricket
+        // cards or the channel list is cached.
+        val cricketCall = async {
+            runCatching {
+                val guest = CustomLiveStreamApi.guestToken()
+                if (guest.isBlank()) {
+                    emptyList()
+                } else {
+                    CustomLiveStreamApi.fetchCricketLive(guest)
+                }
+            }.onFailure {
+                Log.i(TAG, "guest cricket discovery failed: ${it.javaClass.simpleName}")
+            }.getOrDefault(emptyList())
+        }
+        val all = runCatching { channels() }
+            .onFailure { Log.i(TAG, "channel discovery failed: ${it.javaClass.simpleName}") }
+            .getOrDefault(emptyList())
+        val cricket = cricketCall.await()
+        val combined = (all + cricket).distinctBy { it.url.substringBefore("?").trim() }
+        Log.i(TAG, "live cricket cards=${combined.count { it.row() == "cricket" }}")
+        // First-source cards keep their category rows; public feed cards stay in their own row.
+        val first = combined.filterNot { CustomExtraLiveApi.isExtra(it.url) }
+        val public = combined.filter { CustomExtraLiveApi.isExtra(it.url) }
+        LiveRows(first, public)
+    }
+
+    /**
+     * Hotstar's own live cricket cards for the Home hero slider. Only the provider's
+     * live cricket row is included; the separate public feed is intentionally excluded.
+     * The row already contains only currently live events, so no schedule filtering is
+     * needed here.
+     */
+    suspend fun getLiveCricketCards(): List<SearchResponse> {
+        val (first, _) = loadLiveRows()
+        return first.filter { it.row() == "cricket" }
+            .distinctBy { it.url.substringBefore("?").trim() }
+            .map { it.toSearchResponse() }
+    }
+
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest,
@@ -376,32 +426,8 @@ class CustomLiveStreamProvider : MainAPI() {
         // available from provider setup for users who want an account session.
         return coroutineScope {
             val mediaCall = async { mediaCatalogWithGuestFallback() }
-            // Guest cricket is fetched here, not only through the account channel path. This
-            // keeps the live match cards visible even when an account token returns no cricket
-            // cards or the channel list is cached.
-            val cricketCall = async {
-                runCatching {
-                    val guest = CustomLiveStreamApi.guestToken()
-                    if (guest.isBlank()) {
-                        emptyList()
-                    } else {
-                        CustomLiveStreamApi.fetchCricketLive(guest)
-                    }
-                }.onFailure {
-                    Log.i(TAG, "guest cricket discovery failed: ${it.javaClass.simpleName}")
-                }.getOrDefault(emptyList())
-            }
-            val all = runCatching { channels() }
-                .onFailure { Log.i(TAG, "channel discovery failed: ${it.javaClass.simpleName}") }
-                .getOrDefault(emptyList())
+            val (first, public) = loadLiveRows()
             val media = mediaCall.await()
-            val cricket = cricketCall.await()
-            val combined = (all + cricket).distinctBy { it.url.substringBefore("?").trim() }
-            Log.i(TAG, "live cricket cards=${combined.count { it.row() == "cricket" }}")
-            // First-source cards keep their category rows; public feed cards stay in their own row.
-            // All rows are horizontal. Live row order is unchanged.
-            val first = combined.filterNot { CustomExtraLiveApi.isExtra(it.url) }
-            val public = combined.filter { CustomExtraLiveApi.isExtra(it.url) }
             val rows = buildList {
                 fun addRow(
                     name: String,
