@@ -6,7 +6,6 @@ import android.net.http.SslError
 import android.webkit.*
 import com.lagradost.api.Log
 import com.lagradost.api.getContext
-import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.debugException
 import com.lagradost.cloudstream3.mvvm.logError
@@ -52,10 +51,6 @@ actual class WebViewResolver actual constructor(
 
         @JvmName("getWebViewUserAgent1")
         fun getWebViewUserAgent(): String? {
-            // Callers (e.g. CloudflareKiller) reuse this value as the identity for follow-up
-            // requests. While the setting is on it must be the phone identity, not a cached
-            // native WebView UA that may identify a tablet.
-            if (DeviceIdentity.forcePhoneIdentity) return DeviceIdentity.MOBILE_USER_AGENT
             return webViewUserAgent ?: (getContext() as? Context)?.let { ctx ->
                 runBlocking {
                     mainWork {
@@ -138,14 +133,7 @@ actual class WebViewResolver actual constructor(
                     settings.domStorageEnabled = true
 
                     webViewUserAgent = settings.userAgentString
-                    // Don't set user agent when the caller explicitly asks for the native one
-                    // (Cloudflare relies on it). The shared default is CloudStream's own UA, so
-                    // that case can safely be switched to the forced phone identity.
-                    when {
-                        userAgent == USER_AGENT && DeviceIdentity.forcePhoneIdentity ->
-                            settings.userAgentString = DeviceIdentity.MOBILE_USER_AGENT
-                        userAgent != null -> settings.userAgentString = userAgent
-                    }
+                    if (userAgent != null) settings.userAgentString = userAgent
                     // Blocks unnecessary images, remove if captcha fucks.
 //                    settings.blockNetworkImage = true
                 }
@@ -295,25 +283,11 @@ fun WebResourceRequest.toRequest(): Request? {
     // java.lang.IllegalArgumentException: Expected URL scheme 'http' or 'https' but was 'data'
     // At Request.Builder().url(addParamsToUrl(url, params))
     return safe {
-        val captured = requestCreator(
+        requestCreator(
             this.method,
             webViewUrl,
             this.requestHeaders,
         )
-        if (!DeviceIdentity.forcePhoneIdentity ||
-            !DeviceIdentity.isManagedUserAgent(captured.header("User-Agent"))
-        ) {
-            captured
-        } else {
-            // A WebView on a tablet emits an Android UA without the "Mobile" token. Requests
-            // relayed to OkHttp must not leak that form factor. Explicit provider UAs are kept.
-            captured.newBuilder()
-                .header("User-Agent", DeviceIdentity.MOBILE_USER_AGENT)
-                .header("Sec-CH-UA-Mobile", DeviceIdentity.SEC_CH_UA_MOBILE)
-                .header("Sec-CH-UA-Platform", DeviceIdentity.SEC_CH_UA_PLATFORM)
-                .header("Sec-CH-UA", DeviceIdentity.SEC_CH_UA)
-                .build()
-        }
     }
 }
 

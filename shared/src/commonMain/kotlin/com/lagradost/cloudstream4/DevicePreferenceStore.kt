@@ -5,7 +5,6 @@ import com.lagradost.cloudstream3.AllLanguagesName
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.network.DeviceIdentity
 import com.lagradost.cloudstream3.utils.videoskip.SkipType
 import com.mihon.common.preference.PreferenceStore
 import com.mihon.common.preference.getEnum
@@ -155,10 +154,6 @@ class ProviderPreferences(preferences: PreferenceStore) {
         "prefer_media_type_key_2", defaultPreferredMedia
     )
 
-    val enableNsfwOnProviders = preferences.getBoolean(
-        "enable_nsfw_on_providers_key", false
-    )
-
     val extensionLanguages = preferences.getStringSet(
         "provider_lang_key", setOf(AllLanguagesName)
     )
@@ -244,12 +239,6 @@ class GeneralPreferences(preferences: PreferenceStore) {
 
     /** Very weird setKey based usage, just having this setting might not do it */
     val jsdelivrProxy = preferences.getBoolean("jsdelivr_proxy_key", false)
-
-    /** Enabled by default: present an Android phone identity to third-party sites. */
-    val forcePhoneIdentity = preferences.getBoolean(
-        DeviceIdentity.FORCE_PHONE_IDENTITY_KEY,
-        DeviceIdentity.DEFAULT_FORCE_PHONE_IDENTITY,
-    )
 
     /** Show live cricket cards on the home screen. Off by default. */
     val liveCricketEvents = preferences.getBoolean("live_cricket_events_key", false)

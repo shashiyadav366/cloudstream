@@ -22,7 +22,6 @@ import com.lagradost.api.setContext
 import com.lagradost.cloudstream3.BuildConfig
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeAsync
-import com.lagradost.cloudstream3.network.PhoneIdentitySettings
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
@@ -119,9 +118,6 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        // Publish the persisted device identity before any client, WebView or extension can
-        // read it. The shared networking interceptors read this snapshot on every request.
-        PhoneIdentitySettings.apply(this)
         // Put the last inbuilt-browser session back before any WebView is created. Cookies
         // captured on exit are otherwise lost when Android kills the app between visits.
         runCatching { BrowserSessionBackup.restore(this) }

@@ -37,6 +37,7 @@ import androidx.core.widget.doOnTextChanged
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -745,7 +746,26 @@ class PlayerView @JvmOverloads constructor(
 
         when (exception) {
             is PlaybackException -> {
-                val msg = exception.message ?: ""
+                // Surface the failing HTTP request (status, host/path without the signed query,
+                // and a short body snippet) so CDN rejections such as 403 MissingKey vs
+                // 403 AccessDenied vs 404 can be told apart from the toast alone.
+                val httpDetail = generateSequence(exception as Throwable) { it.cause }
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()
+                    ?.let { httpError ->
+                        val uri = httpError.dataSpec.uri
+                        val where = "${uri.host.orEmpty()}${uri.path.orEmpty()}"
+                        val body = httpError.responseBody
+                            .decodeToString()
+                            .map { if (it.code in 32..126) it else ' ' }
+                            .joinToString("")
+                            .trim()
+                            .take(120)
+                        "HTTP ${httpError.responseCode} $where $body".trim()
+                    }
+                val msg = listOf(exception.message ?: "", httpDetail.orEmpty())
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
                 val errorName = exception.errorCodeName
                 when (val code = exception.errorCode) {
                     PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,

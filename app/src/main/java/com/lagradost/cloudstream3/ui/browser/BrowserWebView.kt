@@ -31,7 +31,6 @@ import androidx.annotation.RequiresApi
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.USER_AGENT
-import com.lagradost.cloudstream3.network.DeviceIdentity
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_PLAYER
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.APP_STRING_REPO
@@ -90,7 +89,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
     var listener: Listener? = null
 
     /** Read on the main thread only: shouldInterceptRequest runs on a WebView worker. */
-    private var cachedUserAgent: String = DeviceIdentity.userAgent
+    private var cachedUserAgent: String = USER_AGENT
 
     private var adBlockEnabled = true
     private var siteAllowed = false
@@ -267,7 +266,7 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
-            userAgentString = DeviceIdentity.userAgent
+            userAgentString = USER_AGENT
             // Mobile Chrome uses a wide viewport with overview mode and no forced zoom. These
             // are already set below; keep them stable on large screens to avoid the repaint
             // regressions the tablet layout depends on.
@@ -395,15 +394,9 @@ class BrowserWebView(context: Context) : WebView(context.applicationContext) {
     ) {
         this.adBlockEnabled = adBlockEnabled
         this.siteAllowed = siteAllowed
-        // "Always identify as Phone" takes precedence over the browser's desktop-site toggle.
-        // With the setting off, keep the previous behaviour exactly.
-        val agent = when {
-            DeviceIdentity.forcePhoneIdentity -> DeviceIdentity.MOBILE_USER_AGENT
-            desktopUserAgent -> USER_AGENT
-            else -> MOBILE_USER_AGENT
-        }
+        val agent = if (desktopUserAgent) USER_AGENT else MOBILE_USER_AGENT
         if (settings.userAgentString != agent) settings.userAgentString = agent
-        cachedUserAgent = settings.userAgentString.orEmpty().ifBlank { DeviceIdentity.userAgent }
+        cachedUserAgent = settings.userAgentString.orEmpty().ifBlank { USER_AGENT }
         // On a tablet the narrow phone viewport makes some sites render at half width and reflow
         // after the first scroll. Keep the wide viewport stable; reapplying it (or the scale) on
         // every recomposition resets the WebView mid-scroll and leaves half the page unpainted.

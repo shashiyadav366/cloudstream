@@ -41,11 +41,6 @@ fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClie
     val baseClient = OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
-        // Shared identity for app, extensions, HLS/DASH, downloads, images and subtitles.
-        // The interceptor reads DeviceIdentity dynamically, so toggling the setting does not
-        // require rebuilding clients. It is an application interceptor and only ever changes
-        // identity headers on requests using a CloudStream-owned User-Agent.
-        .addInterceptor(PhoneIdentityInterceptor())
         .apply {
             if (ignoreSSL) {
                 ignoreAllSSLErrors()
