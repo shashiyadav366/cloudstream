@@ -176,8 +176,8 @@ object CustomLiveStreamApi {
 
     private const val MAIN = "https://www.hotstar.com"
     private const val IMAGE_BASE = "https://img10.hotstar.com/image/upload/f_auto,q_auto,w_640"
-    private const val LIVE_SLUGS_API =
-        "$MAIN/api/internal/bff/v2/slugs/in/browse/editorial/live-now/1271392364"
+    private const val SPORTS_PAGE_API =
+        "$MAIN/api/internal/bff/v2/slugs/in/sports"
     private const val SPORTS_SLUGS_API =
         "$MAIN/api/internal/bff/v2/slugs/in/browse/editorial/best-in-sports/6517"
     private const val SEARCH_API = "$MAIN/api/internal/bff/v2/pages/search"
@@ -766,15 +766,21 @@ object CustomLiveStreamApi {
             }
         }
 
-        val editorial = fetchEditorialEvents(token)
-        merge(editorial)
-        Log.i(TAG, "discovery editorial=${editorial.size} merged=${merged.size}")
+        // The current Sports landing page is also what the website shows. Live fixtures only
+        // appear there while they are running; the old editorial "live-now" tray kept stale
+        // matches forever and made ended games look live.
+        val sportsPageCall = async {
+            runCatching { fetchSportsPageLive(token) }.getOrDefault(emptyList())
+        }
 
         // Sports cards can be live while the general feed is empty, and the general queries
         // do not surface every fixture. Run this lookup alongside search instead of gating it.
         val sportsCall = async {
             runCatching { fetchSportsLive(token) }.getOrDefault(emptyList())
         }
+        val sportsPage = sportsPageCall.await()
+        merge(sportsPage)
+        Log.i(TAG, "discovery sports page=${sportsPage.size} merged=${merged.size}")
         val categoryCalls = CATEGORY_SEARCH_QUERIES.map { query ->
             query to async {
                 runCatching { fetchLiveFromSearch(query, token) }.getOrDefault(emptyList())
@@ -874,20 +880,25 @@ object CustomLiveStreamApi {
         return found
     }
 
-    private suspend fun fetchEditorialEvents(token: String): List<LiveEvent> {
-        val url = LIVE_SLUGS_API +
+    /**
+     * Live items from the current Sports landing page. Unlike the removed "live-now" editorial
+     * tray, this page is refreshed by Hotstar and stops featuring a match once it ends.
+     */
+    private suspend fun fetchSportsPageLive(token: String): List<LiveEvent> {
+        val url = SPORTS_PAGE_API +
             "?client_capabilities=" + encode(LIVE_CAPABILITIES) +
             "&drm_parameters=" + encode(LIVE_DRM) +
             "&request_features=consent_supported" +
             "&lang=eng"
-        val referer = "$MAIN/in/browse/editorial/live-now/1271392364"
+        val referer = "$MAIN/in/sports"
         val headers = if (isGuestToken(token)) {
             guestHeaders(token, tablet = false, referer = referer)
         } else {
             apiHeaders(token) + mapOf("Referer" to referer, "Origin" to MAIN)
         }
-        val payload = fetchJson(url, headers) ?: return emptyList()
-        return collectEvents(extractSpaces(payload.json) ?: return emptyList())
+        val payload = fetchJson(url, headers, label = "sports page") ?: return emptyList()
+        val spaces = extractSpaces(payload.json) ?: return emptyList()
+        return collectEvents(spaces, liveOnly = true)
     }
 
     private suspend fun fetchJson(
