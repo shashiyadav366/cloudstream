@@ -207,6 +207,8 @@ class CS3IPlayer : IPlayer {
     private var inPlaceRenewalPending = false
     /** Rendition captured before a renewal reload, re-applied when the new clip's tracks arrive. */
     private var pendingVideoQuality: Pair<Int, Int>? = null
+    /** Loads the previews of the current link, once it plays */
+    private var pendingPreview: (() -> Unit)? = null
 
     private var currentWindow: Int = 0
     private var playbackPosition: Long = 0
@@ -402,12 +404,18 @@ class CS3IPlayer : IPlayer {
             resetAudioOnlySpeed()
         }
 
+        pendingPreview = null
         if (link != null) {
             manifestFallbackTriedFor = null
             // only video support atm
             (imageGenerator as? PreviewGenerator)?.let { gen ->
                 if (preview) {
-                    gen.load(link, sameEpisode)
+                    // Load the previews once the link plays. On a host that doesn't answer, the
+                    // preview's MediaMetadataRetriever waits in setDataSource, holding a binder
+                    // thread of the media server and one of the app until they run out.
+                    // Another episode's previews go now, this episode's stay until then.
+                    if (!sameEpisode) gen.clear(false)
+                    pendingPreview = { gen.load(link, sameEpisode) }
                 } else {
                     gen.clear(sameEpisode)
                 }
@@ -809,6 +817,7 @@ class CS3IPlayer : IPlayer {
     }
 
     override fun release() {
+        pendingPreview = null
         imageGenerator.release()
         releasePlayer()
     }
@@ -2196,6 +2205,8 @@ class CS3IPlayer : IPlayer {
         }
         Log.i(TAG, "Rendered first frame")
         hasUsedFirstRender = true
+        pendingPreview?.invoke()
+        pendingPreview = null
 
         setPreferredSubtitles(currentSubtitles)
         val format = exoPlayer?.videoFormat

@@ -302,6 +302,7 @@ import com.lagradost.cloudstream3.extractors.VidHidePro5
 import com.lagradost.cloudstream3.extractors.VidHidePro6
 import com.lagradost.cloudstream3.extractors.VidHideHub
 import com.lagradost.cloudstream3.extractors.Ryderjet
+import com.lagradost.cloudstream3.extractors.SeenSt
 import com.lagradost.cloudstream3.extractors.Streamcash
 import com.lagradost.cloudstream3.extractors.Thebesthostertv
 import com.lagradost.cloudstream3.extractors.VidChampions
@@ -1539,6 +1540,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     BayfilesHost(),
     MovieLinkBdHost(),
     FreshLinksHost(),
+    SeenSt(),
 )
 
 

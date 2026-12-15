@@ -678,6 +678,8 @@ object DataStoreHelper {
         }
     }
 
+    /** To prevent some issues with set key, we just use a dirty cache to prevent duplicate calls */
+    var oldData = listOf<Any?>()
     /**
      * Sets the position, duration, and resume data of an episode/movie,
      * If nextEpisode is not specified it will not be able to set the next episode as resumable if progress > NEXT_WATCH_EPISODE_PERCENTAGE
@@ -692,6 +694,13 @@ object DataStoreHelper {
     ) {
         if (isNsfwSession()) return
         if (!isWatchHistoryEnabled()) return
+
+        // Duplicate playback callbacks would otherwise write the same keys again and again.
+        // The plugin is part of the signature so two plugins that play the same id keep
+        // their own progress.
+        val newData = listOf(id, position, duration, currentEpisode, nextEpisode, sourcePlugin)
+        if (newData == oldData) return
+        oldData = newData
 
         // Content opened from outside the app (a downloaded file picked in a file manager,
         // a uri sent by another app) has no provider, no parent result and no episode list.
