@@ -1544,12 +1544,23 @@ class HomeViewModel : ViewModel() {
                 }
                 val usableFallback = LiveEventSchedule.findCustomApi() ?: fallback
                 if (usableFallback != null) {
-                    // The saved provider is still missing, but this fallback is already on
-                    // screen: leave it alone instead of refetching it on every plugin batch.
-                    val alreadyShowing =
-                        currentApi === usableFallback && currentPage is Resource.Success
-                    if (!alreadyShowing) {
-                        loadAndCancel(usableFallback, skipCache = skipCache)
+                    // Plugins are still loading: the saved provider may still appear, so
+                    // don't publish the fallback's name or start a second homepage fetch.
+                    // Keep the saved name on screen behind the loading state; the
+                    // plugins-loaded retry loads the real provider when it registers.
+                    val pluginsSettled =
+                        PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()
+                    if (!pluginsSettled && !fromUI && preferredApiName != null) {
+                        _page.postValue(Resource.Loading())
+                        _apiName.postValue(preferredApiName)
+                    } else {
+                        val alreadyShowing =
+                            currentApi === usableFallback && currentPage is Resource.Success
+                        if (!alreadyShowing) {
+                            loadAndCancel(usableFallback, skipCache = skipCache)
+                        } else {
+                            _apiName.postValue(usableFallback.name)
+                        }
                     }
                 } else if (PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()) {
                     loadAndCancel(noneApi, skipCache = skipCache)
