@@ -26,6 +26,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 
 data class ExpandableSearchList(
@@ -36,6 +39,11 @@ const val SEARCH_HISTORY_KEY = "search_history"
 const val NSFW_SEARCH_HISTORY_KEY = "search_history_nsfw"
 
 class SearchViewModel : ViewModel() {
+    companion object {
+        /** Hard cap on one search, so a stuck provider cannot hold the loading bar. */
+        private const val SEARCH_TOTAL_TIMEOUT_MS = 25_000L
+    }
+
     private val _searchResponse: MutableLiveData<Resource<ExpandableSearchList>> =
         MutableLiveData()
     val searchResponse: LiveData<Resource<ExpandableSearchList>> get() = _searchResponse
@@ -66,7 +74,7 @@ class SearchViewModel : ViewModel() {
     /** Save which providers can searched again and which search result page they are on.
      * Maps provider name to search list.
      * @see [HomeViewModel.expandable] */
-    private val expandableSearches: MutableMap<String, ExpandableSearchList> = mutableMapOf()
+    private val expandableSearches: MutableMap<String, ExpandableSearchList> = ConcurrentHashMap()
 
     private var currentSearchIndex = 0
     private var onGoingSearch: Job? = null
@@ -75,16 +83,31 @@ class SearchViewModel : ViewModel() {
         repos = APIHolder.apisWithBuiltins().map { APIRepository(it) }
     }
 
+    /**
+     * Number of providers the next search will use. Lets the search screen notice that
+     * plugins finished loading after a search already ran with an incomplete list.
+     */
+    val providerCount: Int get() = repos.size
+
     fun searchAndCancel(
         query: String,
         providersActive: Set<String> = setOf(),
         ignoreSettings: Boolean = false,
         isQuickSearch: Boolean = false,
         isNsfw: Boolean = false,
+        /** Contextual searches (a plugin's own search) must not pollute global history. */
+        saveHistory: Boolean = true,
     ) {
         currentSearchIndex++
         onGoingSearch?.cancel()
-        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch, isNsfw)
+        onGoingSearch = search(
+            query,
+            providersActive,
+            ignoreSettings,
+            isQuickSearch,
+            isNsfw,
+            saveHistory,
+        )
     }
 
     /** Search history is kept separately so 18+ searches never mix with normal ones. */
@@ -212,6 +235,7 @@ class SearchViewModel : ViewModel() {
         ignoreSettings: Boolean = false,
         isQuickSearch: Boolean = false,
         isNsfw: Boolean = false,
+        saveHistory: Boolean = true,
     ) =
         viewModelScope.launchSafe {
             val currentIndex = currentSearchIndex
@@ -220,7 +244,7 @@ class SearchViewModel : ViewModel() {
                 return@launchSafe
             }
 
-            if (!isQuickSearch) {
+            if (!isQuickSearch && saveHistory) {
                 val key = query.hashCode().toString()
                 setKey(
                     getSearchHistoryKey(isNsfw),
@@ -240,30 +264,53 @@ class SearchViewModel : ViewModel() {
 
             lastQuery = query
 
-            withContext(Dispatchers.IO) { // This interrupts UI otherwise
-                repos.filter { a ->
-                    (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
-                }.amap { a -> // Parallel
-                    val search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    if (currentSearchIndex != currentIndex) return@amap
-                    if (search is Resource.Success) {
-                        val searchValue = search.value
-                        // Remember the exact plugin for every result so progress and
-                        // provider selection stay separated for same-named providers.
-                        searchValue.items.forEach { it.setSourcePlugin(a.api.sourcePlugin) }
-                        expandableSearches[a.api.getProviderLabel()] =
-                            ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
-                    }
-
-                    _currentSearch.postValue(expandableSearches)
-                }
-
-                if (currentSearchIndex != currentIndex) return@withContext // this should prevent rewrite of existing data bug
-
-                _currentSearch.postValue(expandableSearches)
-                val list = bundleSearch(expandableSearches)
-
-                _searchResponse.postValue(Resource.Success(list))
+            // Search can be opened before any plugin has registered (cold start with a
+            // skipped/deferred plugin load). Completing an empty search at once looks like
+            // a dead screen, so wait a moment and pick the freshly loaded providers up.
+            if (repos.isEmpty()) {
+                delay(1_000)
+                reloadRepos()
             }
+
+            // One slow or hanging provider must not keep the whole search on the loading
+            // bar until its own timeout (up to two minutes). Whatever arrived when the
+            // budget runs out is shown instead, and the first answer already publishes.
+            val publishedFirstResult = AtomicBoolean(false)
+            withTimeoutOrNull(SEARCH_TOTAL_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) { // This interrupts UI otherwise
+                    repos.filter { a ->
+                        (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
+                    }.amap { a -> // Parallel
+                        val search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                        if (currentSearchIndex != currentIndex) return@amap
+                        if (search is Resource.Success) {
+                            val searchValue = search.value
+                            // Remember the exact plugin for every result so progress and
+                            // provider selection stay separated for same-named providers.
+                            searchValue.items.forEach { it.setSourcePlugin(a.api.sourcePlugin) }
+                            expandableSearches[a.api.getProviderLabel()] =
+                                ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
+                        }
+
+                        _currentSearch.postValue(expandableSearches)
+
+                        // Show results as soon as one provider answers; the final post
+                        // below replaces the partial list with everything that arrived.
+                        if (!publishedFirstResult.get()) {
+                            val partial = bundleSearch(expandableSearches)
+                            if (partial.list.isNotEmpty() &&
+                                publishedFirstResult.compareAndSet(false, true)
+                            ) {
+                                _searchResponse.postValue(Resource.Success(partial))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (currentSearchIndex != currentIndex) return@launchSafe // this should prevent rewrite of existing data bug
+
+            _currentSearch.postValue(expandableSearches)
+            _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
         }
 }

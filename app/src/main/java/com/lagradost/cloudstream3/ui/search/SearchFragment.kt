@@ -191,6 +191,8 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
     fun search(query: String?) {
         if (query == null) return
         searchViewModel.clearSuggestions()
+        // A new query must not keep showing the previous query's results under the loader.
+        (binding?.searchAutofitResults?.adapter as? SearchAdapter)?.submitList(emptyList())
         // don't resume state from prev search
         (binding?.searchMasterRecycler?.adapter as? BaseAdapter<*, *>)?.clearState()
         context?.let { ctx ->
@@ -252,7 +254,18 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
     // This needs to be run after view created
 
     private fun reloadRepos(success: Boolean = false) = main {
+        val previousProviderCount = searchViewModel.providerCount
         searchViewModel.reloadRepos()
+        // A search can run before plugins have finished loading (cold start, or a Home
+        // restored from another device). When the provider list grows, run the typed
+        // query again instead of making the user leave and reopen the screen.
+        val typedQuery = binding?.mainSearch?.query?.toString().orEmpty()
+        if (typedQuery.length > 1 &&
+            !nsfwModeChangeInProgress &&
+            searchViewModel.providerCount > previousProviderCount
+        ) {
+            search(typedQuery)
+        }
         context?.filterProviderByPreferredMedia()?.let { validAPIs ->
             val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()
             bindChips(

@@ -30,6 +30,7 @@ import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.launchSafe
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamProvider
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
 import com.lagradost.cloudstream3.ui.APIRepository
@@ -347,8 +348,15 @@ class HomeViewModel : ViewModel() {
 
             customCricketCachedAt = System.currentTimeMillis()
             _customCricketLive.postValue(cards)
-            rememberCards(api, cards)
-            cleanupLiveCards(listOf(api to cards))
+            // The in-app provider serves every live row (cricket, public events, Live TV,
+            // shows, sports) from one home page. This refresh only knows the cricket row,
+            // so it must not replace that provider's full card set or prune Continue
+            // Watching against it: doing so removed still-running public events. The
+            // provider's own home load remembers every row and prunes against that.
+            if (api !is CustomLiveStreamProvider) {
+                rememberCards(api, cards)
+                cleanupLiveCards(listOf(api to cards))
+            }
         }
     }
 

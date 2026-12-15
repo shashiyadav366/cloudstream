@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
@@ -511,10 +512,19 @@ object CustomLiveStreamApi {
      * single successful creation survives app restarts and is reused instead of asking again.
      */
     suspend fun guestToken(force: Boolean = false): String = guestTokenMutex.withLock {
+        // Every live and search request depends on this session, so creating it must finish
+        // even when the caller is cancelled. An as-you-type search is replaced on the next
+        // keystroke; cancelling the session creation there used to leave the app without a
+        // token, so the first search after typing came back empty until the plugin was
+        // reopened and a later request happened to finish the session.
+        withContext(NonCancellable) { resolveGuestToken(force) }
+    }
+
+    private suspend fun resolveGuestToken(force: Boolean): String {
         val now = System.currentTimeMillis()
         if (!force) {
             val cached = usableGuestToken(now)
-            if (cached.isNotBlank()) return@withLock cached
+            if (cached.isNotBlank()) return cached
         }
 
         // A previously created guest session is reused across app launches. Refresh it only
@@ -526,7 +536,7 @@ object CustomLiveStreamApi {
         ) {
             cacheGuestToken(saved, now)
             Log.i(TAG, "guest session restored from storage")
-            return@withLock saved
+            return saved
         }
 
         // First try the stable install id. If the server refuses it, a throwaway guest id is
@@ -551,15 +561,15 @@ object CustomLiveStreamApi {
             // A refresh failure must not drop a still-valid saved session.
             if (saved.isNotBlank()) {
                 Log.i(TAG, "guest refresh failed; keeping saved session")
-                return@withLock keepGuestTokenDuringBackoff(saved, now)
+                return keepGuestTokenDuringBackoff(saved, now)
             }
             Log.i(TAG, "guest session unavailable")
-            return@withLock ""
+            return ""
         }
         cacheGuestToken(token, now)
         CustomLiveStreamSession.storeGuestToken(token)
         Log.i(TAG, "guest session issued len=${token.length}")
-        token
+        return token
     }
 
     /**
@@ -1560,7 +1570,11 @@ object CustomLiveStreamApi {
         rememberMedia(result)
         // A guest probe always hits the login wall for premium movies, so only verify with a
         // real account session. Guest browsing still shows the genuine explore cards.
-        return if (verifyLinks && !isGuestToken(token)) keepPlayable(result, token) else result
+        if (!verifyLinks || isGuestToken(token)) return result
+        // Verification probes every card, so bound it: a slow CDN must not keep the search
+        // open for tens of seconds. If the probe does not finish in time the cards are
+        // still returned, since opening one resolves a fresh link anyway.
+        return withTimeoutOrNull(8_000L) { keepPlayable(result, token) } ?: result
     }
 
     /** Drops cards whose watch API cannot return a link, so search never offers dead cards. */

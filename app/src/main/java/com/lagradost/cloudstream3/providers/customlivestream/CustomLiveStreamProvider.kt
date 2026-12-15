@@ -164,6 +164,12 @@ class CustomLiveStreamProvider : MainAPI() {
     override val hasQuickSearch = true
     override val mainPage = listOf(MainPageData("Live TV", "live", true))
 
+    /**
+     * Search performs an extra playability probe on top of the explore request. A slow CDN
+     * must never hold the whole app search for the default two minutes.
+     */
+    override val searchTimeoutMs: Long? = 30_000L
+
     /** Plugin-only cookie URL dialog; the browser has its own independent field. */
     override var providerSetupAction: (() -> Unit)? = {
         CommonActivity.activity?.let { CustomLiveStreamSettings.showCookieUrlDialog(it) }

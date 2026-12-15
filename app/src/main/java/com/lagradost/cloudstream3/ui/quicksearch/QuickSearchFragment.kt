@@ -47,6 +47,8 @@ import com.lagradost.cloudstream3.utils.UIHelper.getSpanCount
 import com.lagradost.cloudstream3.utils.UIHelper.hideKeyboard
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.utils.UIHelper.popCurrentPage
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import java.util.concurrent.locks.ReentrantLock
 
 class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
@@ -90,6 +92,8 @@ class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
 
     private var providers: Set<String>? = null
     private lateinit var searchViewModel: SearchViewModel
+    /** Pending as-you-type search; replaced when the next character arrives. */
+    private var autoSearchJob: Job? = null
 
     private var bottomSheetDialog: BottomSheetDialog? = null
 
@@ -118,6 +122,7 @@ class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
     override fun onDestroy() {
         super.onDestroy()
         clickCallback = null
+        autoSearchJob?.cancel()
     }
 
     fun search(context: Context?, query: String, isQuickSearch: Boolean): Boolean {
@@ -127,7 +132,10 @@ class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
                 query = query,
                 ignoreSettings = false,
                 providersActive = active,
-                isQuickSearch = isQuickSearch
+                isQuickSearch = isQuickSearch,
+                // A search started from inside a plugin/list context is not a global
+                // search; it must not be written to the global search history.
+                saveHistory = false,
             )
             return true
         }
@@ -252,14 +260,25 @@ class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
 
         binding.quickSearch.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
             override fun onQueryTextSubmit(query: String): Boolean {
+                // The typed query is searched now; a pending as-you-type search is redundant.
+                autoSearchJob?.cancel()
                 if (search(context, query, false))
                     hideKeyboard(binding.quickSearch)
                 return true
             }
 
             override fun onQueryTextChange(newText: String): Boolean {
-                if (isSingleProviderQuickSearch)
-                    search(context, newText, true)
+                if (isSingleProviderQuickSearch) {
+                    // Search once typing pauses instead of on every keystroke. Firing per
+                    // character cancelled the previous request (and the session it was
+                    // still creating), which made the first search after typing return
+                    // nothing until the plugin was reopened.
+                    autoSearchJob?.cancel()
+                    autoSearchJob = ioSafe {
+                        delay(300)
+                        search(context, newText, true)
+                    }
+                }
                 return true
             }
         })
