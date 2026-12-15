@@ -1554,8 +1554,16 @@ class HomeViewModel : ViewModel() {
                         _page.postValue(Resource.Loading())
                         _apiName.postValue(preferredApiName)
                     } else {
+                        // Never keep showing the in-app live provider after its
+                        // toggle was turned off: it is unregistered, so Home must
+                        // switch to the first installed provider below instead of
+                        // reusing the removed instance already on screen.
+                        val showingDisabledCls =
+                            currentApi is CustomLiveStreamProvider &&
+                                context?.let { !CustomLiveStreamVisibility.isEnabled(it) } == true
                         val alreadyShowing =
-                            currentApi === usableFallback && currentPage is Resource.Success
+                            !showingDisabledCls &&
+                                currentApi === usableFallback && currentPage is Resource.Success
                         if (!alreadyShowing) {
                             loadAndCancel(usableFallback, skipCache = skipCache)
                         } else {
