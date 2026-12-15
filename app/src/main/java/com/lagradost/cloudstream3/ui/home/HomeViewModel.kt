@@ -1416,10 +1416,25 @@ class HomeViewModel : ViewModel() {
 
             // if we don't need to reload and we have a complete homepage or currently loading the same thing then return
             val currentLoading = isCurrentlyLoadingName
+            // A complete page only counts when it belongs to the provider that was asked
+            // for. The first cold-start load can run before the saved plugin is registered
+            // and fall back to the in-app live provider; without this check that fallback
+            // page would look complete and the plugins-loaded retry would never switch back.
+            val currentApi = repo?.api
+            val requestedSource = DataStoreHelper.currentHomeSource
+            val showingRequestedProvider =
+                preferredApiName == null ||
+                    preferredApiName == noneApi.name ||
+                    preferredApiName == randomApi.name ||
+                    (
+                        currentApi?.name == preferredApiName &&
+                            (requestedSource == null || currentApi?.sourcePlugin == requestedSource)
+                        )
             val hasCompleteHome =
                 currentPage is Resource.Success &&
                     currentPage.value.hasHomeCards() &&
-                    !currentPage.value.hasEmptyHomeSections()
+                    !currentPage.value.hasEmptyHomeSections() &&
+                    showingRequestedProvider
             if (!forceReload && (hasCompleteHome || (currentLoading != null && currentLoading == preferredApiName))) {
                 return@ioSafe
             }
@@ -1529,7 +1544,13 @@ class HomeViewModel : ViewModel() {
                 }
                 val usableFallback = LiveEventSchedule.findCustomApi() ?: fallback
                 if (usableFallback != null) {
-                    loadAndCancel(usableFallback, skipCache = skipCache)
+                    // The saved provider is still missing, but this fallback is already on
+                    // screen: leave it alone instead of refetching it on every plugin batch.
+                    val alreadyShowing =
+                        currentApi === usableFallback && currentPage is Resource.Success
+                    if (!alreadyShowing) {
+                        loadAndCancel(usableFallback, skipCache = skipCache)
+                    }
                 } else if (PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()) {
                     loadAndCancel(noneApi, skipCache = skipCache)
                 } else {

@@ -821,7 +821,16 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         this.sendBroadcast(broadcastIntent)
         afterPluginsLoadedEvent -= ::onAllPluginsLoaded
         detachBackPressedCallback("MainActivityDefault")
-        super.onDestroy()
+        try {
+            super.onDestroy()
+        } catch (t: Exception) {
+            // A third-party plugin WebView dialog can still be attached when Android tears
+            // the activity window down; AndroidX then dismisses it and throws
+            // "View not attached to window manager". This only happens while the activity is
+            // already being destroyed, so it is logged instead of restarting the app into
+            // crash recovery (safe mode) on the next launch.
+            logError(t)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
