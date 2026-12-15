@@ -23,6 +23,7 @@ import com.lagradost.cloudstream3.BuildConfig
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeAsync
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamSession
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
@@ -44,6 +45,9 @@ import com.lagradost.cloudstream3.utils.DataStore.setKeySync
 import com.lagradost.cloudstream3.utils.ImageLoader.buildImageLoader
 import com.lagradost.cloudstream3.utils.LinkBlocker
 import com.lagradost.cloudstream3.utils.PromoPopupFilter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileNotFoundException
@@ -126,6 +130,16 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
         // older than the last rotation.
         runCatching {
             if (CustomLiveStreamVisibility.isEnabled(this)) CustomLiveStreamSession.restoreCookies()
+        }
+        // A backup never carries a session, so a restored install starts with none. Create the
+        // free guest session on-device right away (network only, no WebView) so the first live
+        // tap already has a token instead of waiting for it during playback.
+        runCatching {
+            if (CustomLiveStreamVisibility.isEnabled(this)) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { CustomLiveStreamApi.warmSession() }
+                }
+            }
         }
         // If we want to initialize Coil as early as possible, maybe when
         // loading an image or GIF in a splash screen activity.

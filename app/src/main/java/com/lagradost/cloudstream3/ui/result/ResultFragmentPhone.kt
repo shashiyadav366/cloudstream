@@ -425,6 +425,13 @@ open class ResultFragmentPhone : BaseFragment<FragmentResultSwipeBinding>(
         resultBinding = binding.fragmentResult
         recommendationBinding = binding.resultRecommendations
 
+        // The layout default is visible, but the episode-specific listener is only attached
+        // when the movie observer fires. Always attach a working fallback so a play tap can
+        // never be ignored (for example when a page has episodes but never posts the movie).
+        resultBinding?.resultPlayMovie?.apply {
+            setOnClickListener { viewModel.playPrimaryEpisode() }
+        }
+
         // Set up trailer player
         val ctx = context ?: return
         playerHostView = PlayerView(ctx)

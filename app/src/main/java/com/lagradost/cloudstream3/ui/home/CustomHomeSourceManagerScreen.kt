@@ -362,7 +362,8 @@ object CustomHomeSourceManagerScreen : SearchableSettings {
 
     private fun buildChoices(context: Context): List<CategoryChoice> {
         val choices = mutableListOf<CategoryChoice>()
-        APIHolder.apis.asSequence()
+        // Builtin providers live in their own registry; merge without duplicates.
+        APIHolder.apisWithBuiltins().asSequence()
             .filter {
                 it.hasMainPage &&
                     it.name.isNotBlank() &&

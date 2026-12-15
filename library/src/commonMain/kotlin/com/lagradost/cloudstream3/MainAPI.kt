@@ -131,6 +131,26 @@ object APIHolder {
     var apis: AtomicList<MainAPI> = atomicListOf()
     var apiMap: Map<String, Int>? = null
 
+    /**
+     * Builtin in-app providers (e.g. Custom Live Stream). Kept in their own
+     * registry, separate from [allProviders]/[apis], so plugin unload and
+     * duplicate-plugin dedupe can never remove them. Lookups merge this list
+     * after the plugin registries.
+     */
+    var builtinProviders = atomicListOf<MainAPI>()
+
+    /**
+     * [apis] and [builtinProviders] merged, without listing the same provider twice.
+     *
+     * Builtins are also mirrored into [apis] so the screens that read that list
+     * directly keep seeing them, so a plain concatenation lists them twice.
+     */
+    fun apisWithBuiltins(): List<MainAPI> {
+        val pluginApis = apis.let { list -> list.withLock { list.toList() } }
+        val builtins = builtinProviders.let { list -> list.withLock { list.toList() } }
+        return (pluginApis + builtins).distinctBy { it.name to it.sourcePlugin }
+    }
+
     fun addPluginMapping(plugin: MainAPI) {
         apis.withLock {
             apis = apis + plugin
@@ -154,14 +174,22 @@ object APIHolder {
 
     fun getApiFromNameNull(apiName: String?): MainAPI? {
         if (apiName == null) return null
-        return allProviders.withLock {
+        val found = allProviders.withLock {
             initMap()
             apis.withLock {
+                // Validate the cached index: after the provider list is rebuilt
+                // it can point at a different provider, which must never be
+                // returned for this name (and must not skip the fallback search).
                 apiMap?.get(apiName)?.let { apis.getOrNull(it) }
-                // Leave the ?. null check, it can crash regardless
-                ?: allProviders.firstOrNull { it.name == apiName }
+                    ?.takeIf { it.name == apiName }
+                    // Search the live list too: a provider can be registered there
+                    // without (yet) being mirrored into allProviders.
+                    ?: apis.firstOrNull { it.name == apiName }
+                    // Leave the ?. null check, it can crash regardless
+                    ?: allProviders.firstOrNull { it.name == apiName }
             }
         }
+        return found ?: builtinProviders.firstOrNull { it.name == apiName }
     }
 
     /**
@@ -195,9 +223,10 @@ object APIHolder {
 
     fun getApiFromUrlNull(url: String?): MainAPI? {
         if (url == null) return null
-        return allProviders.withLock {
+        val found = allProviders.withLock {
             allProviders.firstOrNull { url.startsWith(it.mainUrl) }
         }
+        return found ?: builtinProviders.firstOrNull { url.startsWith(it.mainUrl) }
     }
 
     /**

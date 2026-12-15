@@ -251,16 +251,29 @@ object DataStoreHelper {
      * After restoring a backup, the stored source is the other device's plugin path.
      * Resolve it to the matching plugin installed here so the selected default
      * homepage provider stays highlighted and keeps loading after the restore.
+     *
+     * An in-app provider has no plugin file at all, so a restored path must be
+     * dropped for it: otherwise every lookup tries a source that can never match
+     * and only the name fallback keeps the selection working.
      */
     fun normalizeCurrentHomeSource() {
         val homepage = currentHomePage ?: return
         val source = currentHomeSource ?: return
         val api = com.lagradost.cloudstream3.APIHolder
-            .getApiFromSourceAndNameNull(homepage, source) ?: return
-        val localSource = api.sourcePlugin ?: return
-        if (localSource != source) {
-            currentHomeSource = localSource
+            .getApiFromSourceAndNameNull(homepage, source)
+        if (api != null) {
+            val localSource = api.sourcePlugin ?: return
+            if (localSource != source) {
+                currentHomeSource = localSource
+            }
+            return
         }
+        // The saved path belongs to another install. Keep the selection pointing at a
+        // builtin provider of the same name by removing the unusable path.
+        val builtin = com.lagradost.cloudstream3.APIHolder.builtinProviders.let { registry ->
+            registry.withLock { registry.firstOrNull { it.name == homepage && it.sourcePlugin == null } }
+        }
+        if (builtin != null) currentHomeSource = null
     }
 
     fun setAccount(account: Account, showToast : Boolean = true) {

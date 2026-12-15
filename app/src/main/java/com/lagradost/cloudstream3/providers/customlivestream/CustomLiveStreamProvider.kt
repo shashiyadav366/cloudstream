@@ -27,7 +27,7 @@ import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * A fully in-app custom live-stream provider.
@@ -56,18 +56,38 @@ class CustomLiveStreamProvider : MainAPI() {
         private var cachedChannels: List<CustomLiveStreamApi.LiveEvent> = emptyList()
         private var cachedChannelsAt = 0L
         private var lastAutoImportAt = 0L
-        /** Forces one cache-bypassing session read on first play without re-importing cookies. */
-        private val initialSessionRefresh = AtomicBoolean(true)
 
         /**
-         * Marks a real user play action. The next link load takes the verified fresh path
-         * without touching setup state, saved cookies, or the renewal/import flags.
+         * When the user last tapped play on a specific item.
+         *
+         * A signed live URL is bound to a single playback session, so reusing the link a
+         * previous play already consumed makes every tap after the first one fail. Each play
+         * tap therefore records its item here and that item is always resolved fresh for this
+         * window, no matter how many other items were played before it in the same process.
+         */
+        private val manualPlayAt = ConcurrentHashMap<String, Long>()
+        private const val MANUAL_PLAY_FRESH_MS = 5 * 60_000L
+
+        /**
+         * Marks a real user play action. The next link load for this item takes the verified
+         * fresh path without touching setup state, saved cookies, or the renewal/import flags.
          */
         fun markManualPlay(data: String? = null) {
-            val activity = CommonActivity.activity ?: return
-            if (!CustomLiveStreamVisibility.isEnabled(activity)) return
-            if (!data.isNullOrBlank() && CustomExtraLiveApi.isExtra(data)) return
-            initialSessionRefresh.set(true)
+            if (data.isNullOrBlank()) return
+            if (CustomExtraLiveApi.isExtra(data)) return
+            val key = CustomLiveStreamApi.extractSlugPath(data) ?: return
+            val now = System.currentTimeMillis()
+            // Bounded: entries older than the window are meaningless, so they are dropped
+            // before adding a new one instead of keeping a per-process history.
+            manualPlayAt.entries.removeAll { now - it.value > MANUAL_PLAY_FRESH_MS }
+            manualPlayAt[key] = now
+        }
+
+        /** True while this item is being played by the user, i.e. it must not reuse a link. */
+        private fun isManualPlay(data: String): Boolean {
+            val key = CustomLiveStreamApi.extractSlugPath(data) ?: return false
+            val at = manualPlayAt[key] ?: return false
+            return System.currentTimeMillis() - at <= MANUAL_PLAY_FRESH_MS
         }
 
         /** Reads a fresh login automatically when the inbuilt browser finishes a provider page. */
@@ -98,10 +118,6 @@ class CustomLiveStreamProvider : MainAPI() {
             return true
         }
 
-        /** One cache-bypassing session read on the first play after a manual click. */
-        private fun consumeInitialSessionRefresh(): Boolean =
-            initialSessionRefresh.getAndSet(false)
-
         /** Keeps the expiry alarm aligned with the latest session read from the inbuilt browser. */
         private fun captureSessionAndReschedule() {
             val before = CustomLiveStreamSession.sessionExpiresAt
@@ -118,7 +134,7 @@ class CustomLiveStreamProvider : MainAPI() {
             cachedTokenAt = 0L
             cachedChannels = emptyList()
             cachedChannelsAt = 0L
-            initialSessionRefresh.set(true)
+            manualPlayAt.clear()
             CustomLiveStreamApi.invalidateGuestSession()
             CustomLiveStreamApi.clearUpcoming()
             CustomLiveStreamApi.requestFreshResolution()
@@ -644,12 +660,12 @@ class CustomLiveStreamProvider : MainAPI() {
             return CustomExtraLiveApi.loadLinks(data, callback)
         }
         val renewed = CustomLiveStreamApi.consumeFreshResolution()
-        val initial = consumeInitialSessionRefresh()
+        val manual = isManualPlay(data)
         val currentToken = sessionToken()
         val cold = !CustomLiveStreamApi.hasCached(data, currentToken)
-        // The first manual play must take the same verified path as renewal. Otherwise the
-        // result-page preload can hand the player a short-lived cached link that fails once.
-        val fresh = renewed || cold || initial
+        // A play tap and a renewal take the same verified fresh path. Serving the link a
+        // previous play already used is what made every tap after the first one fail.
+        val fresh = renewed || manual || cold
         val token = if (fresh) {
             sessionToken(bypassCache = true, force = renewed)
         } else {
@@ -663,7 +679,7 @@ class CustomLiveStreamProvider : MainAPI() {
         Log.i(
             TAG,
             "loadLinks links=${links.size} fresh=$fresh renewed=$renewed cold=$cold " +
-                "initialSession=$initial data=${data.take(120)}",
+                "manual=$manual data=${data.take(120)}",
         )
         if (links.isEmpty()) {
             // The saved token can be present but expired server-side. Re-import the saved

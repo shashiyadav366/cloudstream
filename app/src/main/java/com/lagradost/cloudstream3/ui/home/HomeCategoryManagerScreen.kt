@@ -80,7 +80,8 @@ object HomeCategoryManagerScreen : SearchableSettings {
         val fetching = remember { mutableStateMapOf<String, Boolean>() }
 
         val providers = remember(pluginRevision) {
-            APIHolder.apis.toList()
+            // Builtin providers live in their own registry; merge without duplicates.
+            APIHolder.apisWithBuiltins()
                 .filter { api ->
                     api.name.isNotBlank() &&
                         api.hasMainPage &&

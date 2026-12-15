@@ -477,7 +477,8 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                                 return true
                             }
 
-                            val matchedApi = apis.filter { str.startsWith(it.mainUrl) }.firstOrNull()
+                            val matchedApi = APIHolder.apisWithBuiltins()
+                                .filter { str.startsWith(it.mainUrl) }.firstOrNull()
                             if (matchedApi != null) {
                                 loadResult(str, matchedApi.name, "", startAction)
                                 return true
@@ -978,6 +979,10 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                         logError(e)
                     }
                 }
+                // The lists above are rebuilt from allProviders and plugin unloading
+                // can run right after startup. Re-assert the builtin provider here so
+                // it is present for the very next Home load / picker build.
+                CustomLiveStreamVisibility.ensureRegistered()
             }
         }
     }
@@ -1412,6 +1417,16 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         updateTv()
         deferPluginsOnEmptyHome = shouldDeferPluginsOnEmptyHome()
+        // Register the in-app live provider before any plugin work below can fire
+        // plugins-loaded events. Registering it later from a background coroutine
+        // raced plugin loading: Home could resolve the saved provider before it
+        // existed, fall back to None, and never retry (startup sync does not notify).
+        CustomLiveStreamVisibility.syncOnStartup(this@MainActivity)
+        // A restored backup stores the other device's plugin path for the selected
+        // homepage provider. Fix it up as soon as the in-app provider is registered,
+        // so a selection that has no plugin file (or has one installed here under a
+        // different path) resolves on the very first Home load.
+        DataStoreHelper.normalizeCurrentHomeSource()
 
         // Backups are manual only. A version change still recompiles plugin oat files,
         // but it must never upload a backup on its own.
@@ -1776,9 +1791,6 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         SearchResultBuilder.updateCache(this)
 
         ioSafe {
-            // The in-app provider is only added when its customization switch is on.
-            // With the switch off it is never constructed or initialized.
-            CustomLiveStreamVisibility.syncOnStartup(this@MainActivity)
             initAll()
             // No duplicates (which can happen by registerMainAPI)
             apis = allProviders.distinctBy { it }

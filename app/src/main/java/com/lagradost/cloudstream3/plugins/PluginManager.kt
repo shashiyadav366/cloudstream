@@ -43,6 +43,7 @@ import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.plugins.RepositoryManager.ONLINE_PLUGINS_FOLDER
 import com.lagradost.cloudstream3.plugins.RepositoryManager.PREBUILT_REPOSITORIES
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.plugins.RepositoryManager.downloadPluginToFile
 import com.lagradost.cloudstream3.plugins.RepositoryManager.getRepoPlugins
 import com.lagradost.cloudstream3.plugins.RepositoryManager.sha256
@@ -943,6 +944,11 @@ object PluginManager {
         VideoClickActionHolder.allVideoClickActions.withLock {
             VideoClickActionHolder.allVideoClickActions.removeAll { action -> action.sourcePlugin == plugin.filename }
         }
+
+        // The builtin provider is in-app (sourcePlugin stays null) and must outlive
+        // every plugin unload path. Re-assert it in case a plugin's beforeUnload or
+        // a list rebuild dropped it.
+        CustomLiveStreamVisibility.ensureRegistered()
 
         synchronized(classLoaders) {
             classLoaders.values.removeIf { v -> v == plugin }

@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.ui.home
 
+import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
@@ -34,9 +35,8 @@ object LiveEventSchedule {
      * so it is not part of [findApis], but its live cricket rows can still feed the
      * Home header slider.
      */
-    fun findCustomApi(): MainAPI? = apis.withLock {
-        apis.firstOrNull { it is CustomLiveStreamProvider }
-    }
+    fun findCustomApi(): MainAPI? =
+        APIHolder.builtinProviders.firstOrNull { it is CustomLiveStreamProvider }
 
     /**
      * Returns all cricket cards from a plugin's 2-3 day schedule. The Home row

@@ -4,10 +4,12 @@ import android.net.Uri
 import android.util.Log
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.APIHolder.getApiFromSourceAndNameNull
+import com.lagradost.cloudstream3.APIHolder.getApiFromUrlNull
 import com.lagradost.cloudstream3.APIHolder.unixTime
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isLiveStream
@@ -36,6 +38,15 @@ class RepoLinkGenerator(
     val page: LoadResponse? = null,
     /** When true, a completed local download is played instead of resolving provider links. */
     private val preferDownloads: Boolean = false,
+    /**
+     * The provider that produced [episodes], when the caller still holds it.
+     *
+     * Playback must not depend on the provider still being findable by name: an episode can
+     * come from stored/restored data (Continue Watching, a backup) or from a provider that
+     * was registered under a different name. Keeping the instance makes the play work in
+     * exactly the cases where a name lookup would fail.
+     */
+    val api: MainAPI? = null,
 ) : VideoGenerator<ResultEpisode>(episodes) {
     companion object {
         const val TAG = "RepoLink"
@@ -63,11 +74,9 @@ class RepoLinkGenerator(
             preferDownloads: Boolean = false,
         ): RepoLinkGenerator? {
             if (episodeData.isBlank() || parentId == null) return null
-            if (getApiFromSourceAndNameNull(apiName, sourcePlugin) == null &&
-                getApiFromNameNull(apiName) == null
-            ) {
-                return null
-            }
+            val resumeApi = getApiFromSourceAndNameNull(apiName, sourcePlugin)
+                ?: getApiFromNameNull(apiName)
+                ?: return null
 
             val entry = ResultEpisode(
                 headerName = name ?: apiName,
@@ -92,7 +101,12 @@ class RepoLinkGenerator(
                 sourcePlugin = sourcePlugin,
             )
 
-            return RepoLinkGenerator(listOf(entry), page = null, preferDownloads = preferDownloads)
+            return RepoLinkGenerator(
+                listOf(entry),
+                page = null,
+                preferDownloads = preferDownloads,
+                api = resumeApi,
+            )
         }
     }
 
@@ -123,6 +137,32 @@ class RepoLinkGenerator(
             relativePath = info.relativePath,
             sourcePlugin = current.sourcePlugin,
         )
+    }
+
+    /**
+     * Finds the provider that can generate links for [current].
+     *
+     * The episode's own apiName/sourcePlugin are tried first, but they can be stale after a
+     * restore, a plugin rename, or when the entry was stored by an older install. The page
+     * data and finally the episode data URL are used as fallbacks so a play never fails only
+     * because a name no longer matches.
+     */
+    private fun resolveProviderFor(current: ResultEpisode): MainAPI? {
+        // The caller's live instance is authoritative; it cannot be stale.
+        api?.let { return it }
+
+        getApiFromSourceAndNameNull(current.apiName, current.sourcePlugin)?.let { return it }
+        getApiFromNameNull(current.apiName)?.let { return it }
+
+        page?.let { loaded ->
+            getApiFromSourceAndNameNull(loaded.apiName, current.sourcePlugin)?.let { return it }
+            getApiFromNameNull(loaded.apiName)?.let { return it }
+            getApiFromUrlNull(loaded.url)?.let { return it }
+        }
+
+        getApiFromUrlNull(current.data)?.let { return it }
+
+        return null
     }
 
     // this is a simple array that is used to instantly load links if they are already loaded
@@ -225,9 +265,8 @@ class RepoLinkGenerator(
         }
 
         val result = APIRepository(
-            getApiFromSourceAndNameNull(current.apiName, current.sourcePlugin)
-                ?: getApiFromNameNull(current.apiName)
-                ?: throw Exception("This provider does not exist")
+            resolveProviderFor(current)
+                ?: throw Exception("This provider does not exist: ${current.apiName}")
         ).loadLinks(
             current.data,
             isCasting = isCasting,

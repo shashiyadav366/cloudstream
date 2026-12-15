@@ -30,6 +30,7 @@ import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.launchSafe
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.services.LiveEventScheduleWorker
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.noneApi
@@ -1296,7 +1297,11 @@ class HomeViewModel : ViewModel() {
         // loading state and then the fresh API response. Its rows are still used
         // to fill categories that the fresh response did not return.
         loadAndCancel(
-            apiName.value ?: noneApi.name,
+            // Displayed name can be stuck on None after a transient lookup miss;
+            // fall back to the persisted selection so reload can recover it.
+            apiName.value?.takeIf { it != noneApi.name }
+                ?: DataStoreHelper.currentHomePage
+                ?: noneApi.name,
             forceReload = true,
             fromUI = true,
             skipCache = true,
@@ -1483,9 +1488,41 @@ class HomeViewModel : ViewModel() {
                     }
                 }
             } else if (api == null) {
-                // API is not found aka not loaded or removed, post the loading
-                // progress if waiting for plugins, otherwise nothing
-                if (PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()) {
+                // The provider must never look gone while its toggle is on: re-assert
+                // it and retry the same lookup once before falling back to None.
+                CustomLiveStreamVisibility.ensureRegistered()
+                val retriedApi =
+                    if (DataStoreHelper.currentHomeSource == null) {
+                        getApiFromNameNull(preferredApiName)
+                    } else {
+                        APIHolder.getApiFromSourceAndNameNull(
+                            preferredApiName,
+                            DataStoreHelper.currentHomeSource
+                        ) ?: getApiFromNameNull(preferredApiName)
+                    }
+                if (retriedApi != null) {
+                    loadAndCancel(retriedApi, skipCache = skipCache)
+                    reloadAccount()
+                    return@ioSafe
+                }
+                // A restore can point Home at an extension this device does not have,
+                // because a backup never carries plugin files. Never strand Home on
+                // "None" when something is usable: show the in-app live section when
+                // it is on, otherwise the first provider that is really installed.
+                // The restored selection is left untouched, so installing the
+                // extension brings it back on the next load.
+                val fallback = context?.let { ctx ->
+                    ctx.filterProviderByPreferredMedia(
+                        includeNsfw = MainAPI.settingsForProvider.enableAdult
+                    ).firstOrNull { candidate ->
+                        !HomeCategorySettings.isProviderFullyHidden(ctx, candidate) &&
+                            !CustomHomeSources.isBlockedProvider(candidate)
+                    }
+                }
+                val usableFallback = LiveEventSchedule.findCustomApi() ?: fallback
+                if (usableFallback != null) {
+                    loadAndCancel(usableFallback, skipCache = skipCache)
+                } else if (PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()) {
                     loadAndCancel(noneApi, skipCache = skipCache)
                 } else {
                     _page.postValue(Resource.Loading())

@@ -127,6 +127,8 @@ object CustomHomeSources {
     fun resolveApi(ref: CategoryRef): MainAPI? =
         APIHolder.apis.firstOrNull {
             HomeCategorySettings.providerKey(it) == ref.providerKey
+        } ?: APIHolder.builtinProviders.firstOrNull {
+            HomeCategorySettings.providerKey(it) == ref.providerKey
         }
 
     /**

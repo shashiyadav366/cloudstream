@@ -1201,7 +1201,7 @@ class ResultViewModel2 : ViewModel() {
         isCasting: Boolean = false,
         retryOnEmpty: Boolean = false
     ): LinkLoadingResult {
-        val tempGenerator = RepoLinkGenerator(listOf(result))
+        val tempGenerator = RepoLinkGenerator(listOf(result), api = currentRepo?.api)
 
         val links: MutableSet<ExtractorLink> = mutableSetOf()
         val subs: MutableSet<SubtitleData> = mutableSetOf()
@@ -1264,6 +1264,20 @@ class ResultViewModel2 : ViewModel() {
         viewModelScope.launchSafe {
             handleEpisodeClickEvent(click)
         }
+
+    /**
+     * Fallback for the single play button. Resolves the episode when the button is
+     * tapped, so a page that has episodes but never posted the movie value still plays
+     * instead of doing nothing. Shows a visible message when there is nothing to play.
+     */
+    fun playPrimaryEpisode() {
+        val episode = getMovie() ?: currentEpisodes.values.flatten().firstOrNull()
+        if (episode == null) {
+            showToast(R.string.no_links_found_toast, Toast.LENGTH_SHORT)
+            return
+        }
+        handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, episode))
+    }
 
     fun releaseEpisodeSynopsis() {
         _episodeSynopsis.postValue(null)
@@ -1402,17 +1416,21 @@ class ResultViewModel2 : ViewModel() {
             }
 
             ACTION_CLICK_DEFAULT -> {
-                activity?.let { ctx ->
-                    if (ctx.isConnectedToChromecast()) {
-                        handleEpisodeClickEvent(
-                            click.copy(action = ACTION_CHROME_CAST_EPISODE)
-                        )
-                    } else {
-                        val action = getPlayerAction(ctx)
-                        handleEpisodeClickEvent(
-                            click.copy(action = action)
-                        )
-                    }
+                val ctx = activity
+                if (ctx == null) {
+                    // No host activity (should not happen): say so instead of swallowing the tap.
+                    showToast(R.string.unexpected_error, Toast.LENGTH_SHORT)
+                    return
+                }
+                if (ctx.isConnectedToChromecast()) {
+                    handleEpisodeClickEvent(
+                        click.copy(action = ACTION_CHROME_CAST_EPISODE)
+                    )
+                } else {
+                    val action = getPlayerAction(ctx)
+                    handleEpisodeClickEvent(
+                        click.copy(action = action)
+                    )
                 }
             }
 
@@ -1589,13 +1607,21 @@ class ResultViewModel2 : ViewModel() {
                 val playFromSource = click.action == ACTION_PLAY_EPISODE_FROM_SOURCE
                 val isCustomMedia = currentResponse?.type == TvType.CustomMedia
 
-                val generator = generator ?: return
+                // A play tap must never be a no-op. If the page generator is missing
+                // (page restored/updated without passing through postEpisodeRange), rebuild
+                // it from the tapped episode instead of silently returning.
+                val resolvedGenerator = generator ?: RepoLinkGenerator(
+                    listOf(click.data),
+                    page = currentResponse,
+                    preferDownloads = true,
+                    api = currentRepo?.api,
+                ).also { generator = it }
 
                 // I know kinda shit to iterate all, but it is 100% sure to work
-                val index = generator.videos.indexOfFirst { value -> value.id == click.data.id }
+                val index = resolvedGenerator.videos.indexOfFirst { value -> value.id == click.data.id }
 
                 if (isCustomMedia) {
-                    generator.generateLinks(
+                    resolvedGenerator.generateLinks(
                         offset = index,
                         clearCache = true,
                         isCasting = false,
@@ -1607,11 +1633,12 @@ class ResultViewModel2 : ViewModel() {
                     // "Play from source" uses a fresh generator that ignores them.
                     val playerGenerator = if (playFromSource) {
                         RepoLinkGenerator(
-                            generator.videos,
-                            page = generator.page,
+                            resolvedGenerator.videos,
+                            page = resolvedGenerator.page,
                             preferDownloads = false,
+                            api = resolvedGenerator.api,
                         )
-                    } else generator
+                    } else resolvedGenerator
 
                     activity?.navigate(
                         R.id.global_to_navigation_player,
@@ -1657,7 +1684,13 @@ class ResultViewModel2 : ViewModel() {
             }
 
             else -> {
-                val action = VideoClickActionHolder.getActionById(click.action) ?: return
+                val action = VideoClickActionHolder.getActionById(click.action)
+                if (action == null) {
+                    // The saved default player no longer exists (uninstalled or unloaded
+                    // extension). Never leave a play tap doing nothing: use the internal player.
+                    handleEpisodeClickEvent(click.copy(action = ACTION_PLAY_EPISODE_IN_PLAYER))
+                    return
+                }
 
                 // Special handling for AlwaysAskAction - show player selection dialog
                 if (action is AlwaysAskAction) {
@@ -2126,7 +2159,12 @@ class ResultViewModel2 : ViewModel() {
 
         generator = if (isMovie) {
             getMovie()?.let {
-                RepoLinkGenerator(listOf(it), page = currentResponse, preferDownloads = true)
+                RepoLinkGenerator(
+                    listOf(it),
+                    page = currentResponse,
+                    preferDownloads = true,
+                    api = currentRepo?.api,
+                )
             }
         } else {
             val episodes = currentEpisodes.filter { it.key.dubStatus == indexer.dubStatus }
@@ -2134,7 +2172,12 @@ class ResultViewModel2 : ViewModel() {
                 .sortedBy { it.first.season }
                 .flatMap { it.second }
 
-            RepoLinkGenerator(episodes, page = currentResponse, preferDownloads = true)
+            RepoLinkGenerator(
+                episodes,
+                page = currentResponse,
+                preferDownloads = true,
+                api = currentRepo?.api,
+            )
         }
 
         if (isMovie) {
@@ -2717,8 +2760,17 @@ class ResultViewModel2 : ViewModel() {
 
             // set api: prefer the exact plugin that produced the result, since two
             // plugins may expose the same provider name.
-            val api = APIHolder.getApiFromSourceAndNameNull(apiName, sourcePlugin)
+            var api = APIHolder.getApiFromSourceAndNameNull(apiName, sourcePlugin)
                 ?: APIHolder.getApiFromNameNull(apiName) ?: APIHolder.getApiFromUrlNull(url)
+            if (api == null) {
+                // Builtin providers must never look gone while their toggle is on:
+                // re-assert and retry once before failing the card.
+                com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
+                    .ensureRegistered()
+                api = APIHolder.getApiFromSourceAndNameNull(apiName, sourcePlugin)
+                    ?: APIHolder.getApiFromNameNull(apiName)
+                    ?: APIHolder.getApiFromUrlNull(url)
+            }
             if (api == null) {
                 _page.postValue(
                     Resource.Failure(

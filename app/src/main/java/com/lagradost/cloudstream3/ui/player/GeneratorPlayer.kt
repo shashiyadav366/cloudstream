@@ -3818,6 +3818,8 @@ fun closePlayerForActivityDestroy() {
 
         // Avoid showing no links found
         if (generator == null || index == null) {
+            // Never exit silently: a play tap that cannot reach the player must say why.
+            showToast(R.string.unexpected_error, Toast.LENGTH_SHORT)
             exitPlayer()
             return
         }

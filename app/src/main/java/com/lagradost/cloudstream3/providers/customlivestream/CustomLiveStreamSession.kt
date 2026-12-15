@@ -162,10 +162,11 @@ object CustomLiveStreamSession {
         if (chosenToken.isBlank()) return
 
         val expiry = jwtExpiryMillis(chosenToken)
-        // The browser jar can still hold an older copy (for example after a rotation was saved
-        // only privately). Never replace a later-expiring token with an earlier one.
+        // The private copy can still hold a later-expiring token (for example after a rotation
+        // was saved only privately). Keep that copy, but never force it over the live jar: the
+        // cookie this device is currently logged in with always wins. The saved copy is only
+        // re-installed when the live jar has none (see restoreCookies).
         if (jwtExpiryMillis(savedUserToken()) > expiry) {
-            restoreCookies(force = true)
             return
         }
         val now = System.currentTimeMillis()
@@ -247,9 +248,10 @@ object CustomLiveStreamSession {
     /**
      * Re-installs only the saved token cookies before the provider makes any request.
      *
-     * A healthy live jar is kept unless [force] is set or the saved copy has a later expiry. This
-     * matters after the site (or a background refresh) rotates the account token: an older saved
-     * copy must never overwrite a newer login.
+     * A live jar holding a usable account token is always kept (unless [force] is set): the
+     * saved copy is only installed when the jar has no usable login. This matters after the
+     * site (or a background refresh) rotates the account token, and after a backup restore:
+     * neither may swap the account this device is logged in with.
      */
     fun restoreCookies(force: Boolean = false) {
         val savedToken = savedUserToken()
@@ -274,21 +276,21 @@ object CustomLiveStreamSession {
         val tokenPairs = bestPairs.mapValues { (_, triple) -> "${triple.first}=${triple.second}" }
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         val current = currentSessionPairs(manager)
-        val currentToken = current.filter { (name, _) ->
-            name.equals("userUP", ignoreCase = true)
-        }.map { (_, value) -> value }
-            .filter { it.isNotBlank() }
+        val savedExpiry = jwtExpiryMillis(savedToken)
+        // The live jar already holds this device's login (a usable, non-guest, unexpired
+        // account token). Keep it whatever the saved copy's expiry: a restore must never swap
+        // the account this device is logged in with. Realign the renewal alarm with the token
+        // actually in use instead.
+        val liveAccountToken = current
+            .filter { (name, _) -> name.equals("userUP", ignoreCase = true) }
+            .map { (_, value) -> value }
+            .filter { isAccountToken(it) }
             .maxByOrNull { jwtExpiryMillis(it) }
             .orEmpty()
-        val currentExpiry = jwtExpiryMillis(currentToken)
-        val savedExpiry = jwtExpiryMillis(savedToken)
-        if (!force && current.isNotEmpty() && !hasBadSessionState(current) &&
-            savedExpiry <= currentExpiry
-        ) {
-            // The live jar already has the newest login. Keep it and realign the renewal alarm
-            // with the token actually in use (a restored older backup must not shorten it).
-            if (currentExpiry > 0L && currentExpiry != sessionExpiresAt) {
-                sessionExpiresAt = currentExpiry
+        if (!force && liveAccountToken.isNotBlank()) {
+            val liveExpiry = jwtExpiryMillis(liveAccountToken)
+            if (liveExpiry > 0L && liveExpiry != sessionExpiresAt) {
+                sessionExpiresAt = liveExpiry
             }
             return
         }

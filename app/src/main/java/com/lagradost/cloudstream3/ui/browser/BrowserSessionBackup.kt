@@ -626,7 +626,13 @@ object BrowserSessionBackup {
         }
     }
 
-    /** Called after a backup is restored, before the activity is recreated. */
+    /**
+     * Called after a backup is restored, before the activity is recreated.
+     *
+     * The snapshot only fills gaps: a usable cookie already in the live jar always wins, so a
+     * restore (or a cold start right after one) can never overwrite the login this device
+     * already has — not even with a longer-lived token captured earlier on this same device.
+     */
     fun restore(context: Context) {
         val raw = runCatching { context.getSharedPrefs().getString(KEY, null) }.getOrNull()
             ?: return
@@ -641,15 +647,17 @@ object BrowserSessionBackup {
             if (!MediaSniffer.isHttpUrl(entry.url)) return@forEach
             val host = hostOf(entry.url).orEmpty()
             if (isSessionUrl(entry.url)) {
-                // Never replace a newer live account token with an older saved one. This is what
-                // used to log the inbuilt browser out on the next cold start after a rotation.
+                // Never replace a live account token with a saved one, whatever their expiries:
+                // the live jar holds this device's current login, and replacing it is what used
+                // to log the inbuilt browser out on the next cold start after a rotation. A
+                // saved token is only installed when the live jar has no usable account token
+                // of that name (missing, guest or expired — all filtered out above).
                 val live = managedCookies(
                     runCatching { manager.getCookie(entry.url).orEmpty() }.getOrDefault(""),
                     nowSeconds,
                 ).associateBy { it.name.lowercase(Locale.US) }
                 bestManagedCookies(entry.cookie).forEach cookieLoop@{ cookie ->
-                    val current = live[cookie.name.lowercase(Locale.US)]
-                    if (current != null && current.expirySeconds >= cookie.expirySeconds) {
+                    if (live[cookie.name.lowercase(Locale.US)] != null) {
                         return@cookieLoop
                     }
                     val maxAge = if (cookie.expirySeconds > nowSeconds) {
@@ -667,10 +675,20 @@ object BrowserSessionBackup {
                 }
                 return@forEach
             }
+            // Fill missing cookies only: a cookie the live jar already has belongs to this
+            // device's current session and must never be overwritten by the snapshot.
+            val liveNames = runCatching { manager.getCookie(entry.url).orEmpty() }
+                .getOrDefault("")
+                .split(';')
+                .mapNotNull { it.substringBefore('=').trim().takeIf(String::isNotBlank) }
+                .map { it.lowercase(Locale.US) }
+                .toMutableSet()
             entry.cookie.split(';')
                 .map { it.trim() }
                 .filter { it.contains('=') && it.length <= COOKIE_LIMIT }
                 .forEach { pair ->
+                    val name = pair.substringBefore('=').trim().lowercase(Locale.US)
+                    if (!liveNames.add(name)) return@forEach
                     val persistent = "$pair; Path=/; Max-Age=$RESTORED_COOKIE_MAX_AGE_SECONDS"
                     runCatching { manager.setCookie(entry.url, persistent) }
                     if (host.isNotBlank()) {

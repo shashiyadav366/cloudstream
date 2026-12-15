@@ -562,6 +562,39 @@ object CustomLiveStreamApi {
         token
     }
 
+    /**
+     * Makes sure this install has a usable session before the first live tap.
+     *
+     * A backup never carries a session, so a restored or freshly installed device starts
+     * with none. The site mints a free guest session for the app itself, so it is created
+     * on-device here, once, at startup: an account login is used when present, an already
+     * saved guest token is reused, and otherwise the guest endpoint is called directly.
+     *
+     * Network only (no WebView), so it is safe to call from Application startup. The
+     * WebView handshake stays on the play path where an activity exists.
+     *
+     * @return true when a token is available afterwards.
+     */
+    suspend fun warmSession(): Boolean {
+        val now = System.currentTimeMillis()
+        if (userToken().isNotBlank()) return true
+        if (usableGuestToken(now).isNotBlank()) return true
+        if (CustomLiveStreamSession.savedGuestToken().isNotBlank()) return true
+        repeat(2) { attempt ->
+            var token = requestGuestToken(CustomLiveStreamSession.deviceId)
+            if (token.isBlank()) token = requestGuestToken(UUID.randomUUID().toString())
+            if (token.isNotBlank()) {
+                cacheGuestToken(token, now)
+                CustomLiveStreamSession.storeGuestToken(token)
+                Log.i(TAG, "guest session created at startup")
+                return true
+            }
+            if (attempt == 0) delay(1_500L)
+        }
+        Log.i(TAG, "guest session not created at startup")
+        return false
+    }
+
     /** Drops only the in-memory guest layer; the persisted token is reloaded on next use. */
     internal fun invalidateGuestSession() {
         guestTokenCache = ""

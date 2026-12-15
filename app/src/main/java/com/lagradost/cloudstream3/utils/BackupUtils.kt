@@ -200,7 +200,15 @@ object BackupUtils {
 
     /** false if key should not be contained in backup */
     private fun String.isTransferable(): Boolean {
-        return !nonTransferableKeys.any { this.contains(it) }
+        if (nonTransferableKeys.any { this.contains(it) }) return false
+        // Cookie/token/session material is bound to this device and its login: Cloudflare
+        // clearance cookies, extension session cookies and shared tokens must neither be
+        // written into a (possibly shared) backup nor restored over a login that already
+        // exists on this device. Login and cookie renewal happen only on-device. This also
+        // neutralises older backups from either APK that still carry such keys.
+        val lower = lowercase(Locale.ROOT)
+        return !lower.contains("cookie") && !lower.contains("token") &&
+            !lower.contains("session")
     }
 
     /**
@@ -343,19 +351,18 @@ object BackupUtils {
             cleaned["browser_open_tabs"] = it
         }
 
-        val domains = when (val raw = cleaned["browser_imported_cookie_domains"]) {
-            is Set<*> -> raw.filterIsInstance<String>()
-            is List<*> -> raw.filterIsInstance<String>()
-            else -> emptyList()
-        }.distinct().filter { it.equals("hotstar.com", ignoreCase = true) || !it.mentionsHotstar() }
-        val orderedDomains = domains.filter { it.equals("hotstar.com", ignoreCase = true) } +
-            domains.filterNot { it.equals("hotstar.com", ignoreCase = true) }
-        cleaned["browser_imported_cookie_domains"] = orderedDomains.take(BACKUP_LIST_LIMIT).toSet()
+        // Imported-cookie domains are session-related: they must not travel in a backup or be
+        // restored over this device's own list. Cookies are loaded and renewed on-device only.
+        cleaned.remove("browser_imported_cookie_domains")
+
+        // Standalone browser-media entries embed the link's Cookie headers. They are
+        // device-local playback state: never back them up, the browser re-detects and
+        // renews them on-device.
+        cleaned.keys.filter { it.startsWith("browser_standalone_media_") }
+            .forEach { cleaned.remove(it) }
 
         var result: Map<String, Any?> = cleaned
-        listOf("browser_standalone_media_", "remembered_stream_source/").forEach { prefix ->
-            result = capBackupPrefix(result, prefix)
-        }
+        result = capBackupPrefix(result, "remembered_stream_source/")
         return result
     }
 
