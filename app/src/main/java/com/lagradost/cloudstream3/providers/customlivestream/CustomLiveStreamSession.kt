@@ -27,6 +27,7 @@ object CustomLiveStreamSession {
     private const val LAST_REFRESH_KEY = "customlivestream_last_refresh_at"
     private const val SESSION_EXPIRY_KEY = "customlivestream_session_expiry"
     private const val GUEST_TOKEN_KEY = "customlivestream_guest_token"
+    private const val GUEST_EXPIRY_KEY = "customlivestream_guest_expiry"
     private const val GUEST_BOOTSTRAP_KEY = "customlivestream_guest_bootstrap_at"
     private const val DEVICE_ID_KEY = "customlivestream_device_id"
     private const val MAIN = "https://www.hotstar.com"
@@ -106,12 +107,25 @@ object CustomLiveStreamSession {
         get() = getKey<String>(GUEST_TOKEN_KEY, defVal = "") ?: ""
         set(value) = setKeySync(GUEST_TOKEN_KEY, value.trim())
 
+    /**
+     * Persisted expiry of the guest token (JWT exp, or issue time + fallback TTL
+     * when the token has no exp claim). Mirrors the account [sessionExpiresAt]:
+     * renewal scheduling and reuse decisions must not treat a guest token as
+     * valid forever just because it carries no exp claim.
+     */
+    var guestTokenExpiresAt: Long
+        get() = getKey(GUEST_EXPIRY_KEY, 0L) ?: 0L
+        set(value) = setKeySync(GUEST_EXPIRY_KEY, value)
+
     /** A persisted guest token that is still usable, or empty. */
     fun savedGuestToken(): String {
         val value = guestTokenValue
         if (value.isBlank()) return ""
         if (!CustomLiveStreamApi.isGuestToken(value)) return ""
         if (CustomLiveStreamApi.isExpiredToken(value)) return ""
+        // Legacy installs saved the token before its expiry was persisted:
+        // treat unknown expiry as expired so a fresh, tracked token is minted.
+        if (guestTokenExpiresAt <= System.currentTimeMillis()) return ""
         return value
     }
 
@@ -124,8 +138,23 @@ object CustomLiveStreamSession {
         val previousExpiry = jwtExpiryMillis(previous)
         val newExpiry = jwtExpiryMillis(value)
         if (previousExpiry > 0L && (newExpiry == 0L || newExpiry < previousExpiry)) return false
-        if (value == previous) return false
+        if (value == previous) {
+            // Backfill the persisted expiry for tokens saved before it was tracked.
+            if (guestTokenExpiresAt <= 0L) {
+                guestTokenExpiresAt = if (newExpiry > 0L) {
+                    newExpiry
+                } else {
+                    System.currentTimeMillis() + FALLBACK_SESSION_TTL_MS
+                }
+            }
+            return false
+        }
         guestTokenValue = value
+        guestTokenExpiresAt = if (newExpiry > 0L) {
+            newExpiry
+        } else {
+            System.currentTimeMillis() + FALLBACK_SESSION_TTL_MS
+        }
         return true
     }
 
@@ -534,6 +563,7 @@ object CustomLiveStreamSession {
         setKeySync(LAST_REFRESH_KEY, 0L)
         setKeySync(SESSION_EXPIRY_KEY, 0L)
         setKeySync(GUEST_TOKEN_KEY, "")
+        setKeySync(GUEST_EXPIRY_KEY, 0L)
         setKeySync(GUEST_BOOTSTRAP_KEY, 0L)
         clearSavedCookies()
     }

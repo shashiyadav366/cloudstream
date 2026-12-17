@@ -128,7 +128,8 @@ class CustomLiveStreamRenewalWorker(
             cancelAlarm(context)
             if (!CustomLiveStreamVisibility.isEnabled(context)) return
 
-            val expiry = CustomLiveStreamSession.sessionExpiresAt
+            val expiry = CustomLiveStreamSession.sessionExpiresAt.takeIf { it > 0L }
+                ?: CustomLiveStreamSession.guestTokenExpiresAt
             if (expiry <= 0L) return
             val delay = (expiry - System.currentTimeMillis() - PRE_EXPIRY_WINDOW_MS)
                 .coerceAtLeast(0L)
@@ -173,6 +174,27 @@ class CustomLiveStreamRenewalWorker(
         if (hasFreshToken() && expiry > now + PRE_EXPIRY_WINDOW_MS) {
             enqueue(applicationContext)
             return Result.success()
+        }
+
+        // Guest (non-login) sessions renew proactively before expiry, mirroring
+        // the account flow: mint a fresh guest token inside the refresh window
+        // so stale guest sessions never accumulate into server-side limit or
+        // internal-server-error responses. Account sessions are untouched.
+        if (!hasFreshToken()) {
+            val guestExpiry = CustomLiveStreamSession.guestTokenExpiresAt
+            if (guestExpiry <= 0L || now >= guestExpiry - PRE_EXPIRY_WINDOW_MS) {
+                val freshGuest = runCatching {
+                    CustomLiveStreamApi.guestToken(force = true)
+                }.getOrDefault("")
+                if (freshGuest.isNotBlank()) {
+                    CustomLiveStreamProvider.invalidateCaches()
+                    enqueue(applicationContext)
+                    return Result.success()
+                }
+            } else {
+                enqueue(applicationContext)
+                return Result.success()
+            }
         }
 
         // No saved URL is required: the site rotates its own token when its home page is

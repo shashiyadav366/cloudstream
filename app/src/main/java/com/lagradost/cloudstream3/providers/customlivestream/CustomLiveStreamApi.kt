@@ -487,20 +487,34 @@ object CustomLiveStreamApi {
         return ""
     }
 
+    /**
+     * Effective expiry of a guest token: the earlier of its JWT exp claim and
+     * the persisted expiry (mirrors the account session expiry), falling back
+     * to the fallback TTL only when neither is known.
+     */
+    private fun effectiveGuestExpiry(token: String, now: Long): Long {
+        val jwtExpiry = tokenExpiryMillis(token)
+        val persistedExpiry = CustomLiveStreamSession.guestTokenExpiresAt
+        return when {
+            jwtExpiry > 0L && persistedExpiry > 0L -> minOf(jwtExpiry, persistedExpiry)
+            jwtExpiry > 0L -> jwtExpiry
+            persistedExpiry > 0L -> persistedExpiry
+            else -> now + GUEST_FALLBACK_TTL_MS
+        }
+    }
+
     /** Replaces the in-memory guest session and clears any previous failure backoff. */
     private fun cacheGuestToken(token: String, now: Long) {
-        val expiry = tokenExpiryMillis(token)
         guestTokenCache = token
-        guestTokenExpiresAt = if (expiry > 0L) expiry else now + GUEST_FALLBACK_TTL_MS
+        guestTokenExpiresAt = effectiveGuestExpiry(token, now)
         guestRefreshAfter = 0L
     }
 
     /** Keeps a still-valid token during a refresh failure and delays the next attempt. */
     private fun keepGuestTokenDuringBackoff(token: String, now: Long): String {
         if (token.isNotBlank()) {
-            val expiry = tokenExpiryMillis(token)
             guestTokenCache = token
-            guestTokenExpiresAt = if (expiry > 0L) expiry else now + GUEST_FALLBACK_TTL_MS
+            guestTokenExpiresAt = effectiveGuestExpiry(token, now)
             guestRefreshAfter = now + GUEST_RETRY_BACKOFF_MS
         }
         return token
@@ -530,9 +544,9 @@ object CustomLiveStreamApi {
         // A previously created guest session is reused across app launches. Refresh it only
         // when it is close to expiry (or when a caller explicitly forces a retry).
         val saved = CustomLiveStreamSession.savedGuestToken()
-        val savedExpiry = if (saved.isNotBlank()) tokenExpiryMillis(saved) else 0L
+        val savedExpiry = if (saved.isNotBlank()) effectiveGuestExpiry(saved, now) else 0L
         if (!force && saved.isNotBlank() &&
-            (savedExpiry <= 0L || savedExpiry - now > GUEST_REFRESH_MARGIN_MS)
+            savedExpiry - now > GUEST_REFRESH_MARGIN_MS
         ) {
             cacheGuestToken(saved, now)
             Log.i(TAG, "guest session restored from storage")
