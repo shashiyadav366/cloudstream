@@ -215,6 +215,8 @@ class PlayerPreferences(
     val extraBrightnessEnabled = preferences.getBoolean("extra_brightness_key", false)
     val rememberBrightnessEnabled = preferences.getBoolean("remember_brightness_enabled_key", true)
     val rememberStreamSourceEnabled = preferences.getBoolean("remember_stream_source_enabled_key", true)
+    /** Full ASS/SSA rendering with libass, same key as R.string.libass_subtitles_key */
+    val libassEnabled = preferences.getBoolean("libass_subtitles_key", false)
     val swipeHorizontalEnabled = preferences.getBoolean("swipe_enabled_key", true)
     val swipeVerticalEnabled = preferences.getBoolean("swipe_vertical_enabled_key", true)
     val doubleTapToSeekEnabled = preferences.getBoolean("double_tap_enabled_key", false)

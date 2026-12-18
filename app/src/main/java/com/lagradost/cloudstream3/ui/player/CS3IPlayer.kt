@@ -76,6 +76,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.ui.SubtitleView
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
@@ -149,6 +150,9 @@ const val toleranceAfterUs = 300_000L
 class CS3IPlayer : IPlayer {
     private var playerListener: Player.Listener? = null
     private var offlineResumeListener: Player.Listener? = null
+
+    /** libass for ASS/SSA subtitles, null if disabled */
+    private var assSupport: LibassSubtitleSupport? = null
     private var isPlaying = false
     private var userPaused = false
     private var liveEdgeCatchupAppliedFor: String? = null
@@ -304,8 +308,18 @@ class CS3IPlayer : IPlayer {
         return this.replace(Regex("""^\d+:"""), "")
     }
 
-    fun initSubtitles(subView: SubtitleView?, subHolder: FrameLayout?, style: SaveCaptionStyle?) {
+    fun initSubtitles(
+        subView: SubtitleView?,
+        subHolder: FrameLayout?,
+        style: SaveCaptionStyle?,
+        playerView: androidx.media3.ui.PlayerView? = null
+    ) {
         subtitleHelper.initSubtitles(subView, subHolder, style)
+        if (playerView != null) {
+            subtitleHelper.exoPlayerView = playerView
+            // The player might already exist, move the ASS overlay to the new view
+            assSupport?.attachOverlay(playerView)
+        }
     }
 
     override fun getPreview(fraction: Float): Bitmap? {
@@ -784,6 +798,8 @@ class CS3IPlayer : IPlayer {
             stop()
             release()
         }
+        assSupport?.release()
+        assSupport = null
         //simpleCache?.release()
 
         exoPlayer = null
@@ -1356,6 +1372,11 @@ class CS3IPlayer : IPlayer {
         /** External audio tracks to merge with the video */
         audioSources: List<MediaSource> = emptyList()
     ): ExoPlayer {
+        // One libass instance per player
+        assSupport?.release()
+        val libass = LibassSubtitleSupport.createIfEnabled(context)
+        assSupport = libass
+
         val exoPlayerBuilder =
             ExoPlayer.Builder(context)
                 // ExoPlayer's default bandwidth meter is an app-wide singleton. That makes a
@@ -1511,7 +1532,7 @@ class CS3IPlayer : IPlayer {
                     ).map {
                         if (it is TextRenderer) {
                             CustomDecoder.subtitleOffset = subtitleOffset
-                            val decoder = CustomSubtitleDecoderFactory()
+                            val decoder = CustomSubtitleDecoderFactory(libass)
 
                             // @OptIn(ExperimentalApi::class)
                             val currentTextRenderer = TextRenderer(
@@ -1530,6 +1551,10 @@ class CS3IPlayer : IPlayer {
                             currentTextRenderer
                         } else
                             it
+                    }.let { renderers ->
+                        // libass needs the playback position for animations
+                        val timeRenderer = libass?.timeRenderer
+                        if (timeRenderer != null) renderers + timeRenderer else renderers
                     }.toTypedArray()
                 }
                 .setTrackSelector(
@@ -1575,6 +1600,9 @@ class CS3IPlayer : IPlayer {
         )
 
         return exoPlayerBuilder.build().apply {
+            // Must be attached before setMediaSource
+            assSupport?.attach(this)
+            assSupport?.attachOverlay(subtitleHelper.exoPlayerView)
             setPlayWhenReady(playWhenReady)
 
             // This preserves watch history for VOD.
@@ -1628,6 +1656,7 @@ class CS3IPlayer : IPlayer {
         // This includes the updated MKV extractor that enabled seeking in formats where the seek information is at the back of the file
         val extractorFactor = UpdatedDefaultExtractorsFactory()
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_MERGE_FRAGMENTED_SIDX)
+            .also { it.assSupport = assSupport }
 
         // Create an online connection with cache for all online sources. When the user has
         // not configured a cache, the previous code still created a 0-byte SimpleCache and
@@ -1661,6 +1690,13 @@ class CS3IPlayer : IPlayer {
             DefaultMediaSourceFactory(context, extractorFactor)
         }).setLiveTargetOffsetMs(PREFERRED_LIVE_OFFSET)
             .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+
+        assSupport?.let { libass ->
+            // Embedded MKV ASS tracks are drawn by libass instead of being converted to cues
+            defaultMediaSourceFactory.setSubtitleParserFactory(
+                libass.wrapParserFactory(DefaultSubtitleParserFactory())
+            )
+        }
 
         // If there is only one item then treat it as normal, if multiple: concatenate the items.
         val videoMediaSource = if (mediaItemSlices.size == 1) {
@@ -2043,12 +2079,16 @@ class CS3IPlayer : IPlayer {
                     }
                 }
 
-               override fun onPlayerError(error: PlaybackException) {
-    when {
-        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
-                && exoPlayer?.duration != TIME_UNSET -> {
-            exoPlayer?.prepare()
-        }
+                override fun onPlayerError(error: PlaybackException) {
+                    // If the Network fails then ignore the exception if the stream has started playing.
+                    // This is to switch mirrors automatically if the stream has not been fetched, but
+                    // allow playing the buffer without internet. The duration alone does not tell:
+                    // a HLS playlist gives it before any of the video has loaded.
+                    when {
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                                && exoPlayer?.duration != TIME_UNSET && hasUsedFirstRender -> {
+                            exoPlayer?.prepare()
+                        }
 
         error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> {
             exoPlayer?.seekToDefaultPosition()
