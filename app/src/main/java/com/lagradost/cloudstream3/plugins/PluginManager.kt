@@ -66,6 +66,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
 
 // Different keys for local and not since local can be removed at any time without app knowing, hence the local are getting rebuilt on every app start
 const val PLUGINS_KEY = "PLUGINS_KEY"
@@ -181,6 +182,7 @@ object PluginManager {
     }
 
     suspend fun deleteRepositoryData(repositoryPath: String) {
+        Log.i(TAG, "Deleting repository data: $repositoryPath")
         lock.withLock {
             val plugins = getPluginsOnline().filter {
                 !it.filePath.contains(repositoryPath)
@@ -262,6 +264,7 @@ object PluginManager {
         }
 
         ignoredPlugins.forEach { data ->
+            Log.i(TAG, "Uninstalling ignored plugin: ${data.internalName} at ${data.filePath}")
             val file = File(data.filePath)
             if (file.exists() && !file.delete()) {
                 Log.w(TAG, "Failed to delete ignored plugin file: ${data.filePath}")
@@ -333,16 +336,16 @@ object PluginManager {
 
     var currentlyLoading: String? = null
 
+    // Plugins load in parallel, and these maps are read from the UI, the plugin
+    // loader and extensions at the same time. Concurrent maps keep the unlocked
+    // reads safe; the synchronized blocks around compound changes stay as they are.
     // Maps filepath to plugin
-    val plugins: MutableMap<String, BasePlugin> =
-        LinkedHashMap<String, BasePlugin>()
+    val plugins: MutableMap<String, BasePlugin> = ConcurrentHashMap()
 
     // Maps urls to plugin
-    val urlPlugins: MutableMap<String, BasePlugin> =
-        LinkedHashMap<String, BasePlugin>()
+    val urlPlugins: MutableMap<String, BasePlugin> = ConcurrentHashMap()
 
-    private val classLoaders: MutableMap<PathClassLoader, BasePlugin> =
-        HashMap<PathClassLoader, BasePlugin>()
+    private val classLoaders: MutableMap<PathClassLoader, BasePlugin> = ConcurrentHashMap()
 
     var loadedLocalPlugins = false
         private set
@@ -400,16 +403,60 @@ object PluginManager {
         data.internalName.replace("provider", "", ignoreCase = true)
             .equals(apiName, ignoreCase = true)
 
+    private fun findSavedPluginForApi(context: Context, apiName: String): PluginData? =
+        getPluginsOnline().firstOrNull { matchesApiName(it, apiName) }
+            ?: getPluginsLocal().firstOrNull { matchesApiName(it, apiName) }
+            // The registry entry can be missing while the .cs3 file is still on disk
+            // (interrupted write, restore, failed update). Find the file itself so an
+            // installed provider can always be loaded on demand.
+            ?: findPluginFileForApi(context, apiName)
+
     suspend fun loadSinglePlugin(context: Context, apiName: String): Boolean {
-        return (getPluginsOnline().firstOrNull { matchesApiName(it, apiName) }
-            ?: getPluginsLocal().firstOrNull { matchesApiName(it, apiName) })?.let { savedData ->
-            // OnlinePluginData(savedData, onlineData)
-            loadPlugin(
-                context,
-                File(savedData.filePath),
-                savedData
-            )
-        } ?: false
+        val savedData = findSavedPluginForApi(context, apiName) ?: return false
+        return loadPlugin(
+            context,
+            File(savedData.filePath),
+            savedData
+        )
+    }
+
+    /**
+     * Forces a reload of the plugin providing [apiName]. Used when the provider is
+     * missing from the registry even though its plugin file is loaded: another
+     * extension's hook may have removed the provider mapping, and only re-running the
+     * plugin's own load() registers it again.
+     */
+    suspend fun reloadSinglePlugin(context: Context, apiName: String): Boolean {
+        val savedData = findSavedPluginForApi(context, apiName) ?: return false
+        if (plugins.containsKey(savedData.filePath)) {
+            Log.i(TAG, "Provider ${apiName} missing, reloading ${savedData.internalName}")
+            unloadPlugin(savedData.filePath)
+        }
+        return loadPlugin(
+            context,
+            File(savedData.filePath),
+            savedData
+        )
+    }
+
+    /** Scans the downloaded extensions for a plugin file matching [apiName]. */
+    private fun findPluginFileForApi(context: Context, apiName: String): PluginData? {
+        val root = File("${context.filesDir}/$ONLINE_PLUGINS_FOLDER")
+        if (!root.exists()) return null
+        return root.walkTopDown()
+            .filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }
+            .map { file ->
+                PluginData(
+                    internalName = file.nameWithoutExtension.substringBeforeLast('.'),
+                    url = null,
+                    isOnline = true,
+                    filePath = file.absolutePath,
+                    version = PLUGIN_VERSION_NOT_SET
+                )
+            }
+            .firstOrNull { data ->
+                matchesApiName(data, apiName) && !isIgnoredByName(data.internalName)
+            }
     }
 
     /**
@@ -663,6 +710,10 @@ object PluginManager {
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(context: Context) {
         assertNonRecursiveCallstack()
 
+        // Re-register files whose registry entry was lost, otherwise they would never be
+        // loaded again and their providers would stay missing until a manual reinstall.
+        recoverOrphanedPlugins(context)
+
         // Load only a few plugins at a time. Loading every .cs3 at once can make
         // class loading fail on slower devices and during startup.
         (getPluginsOnline()).toList().chunked(PLUGIN_LOAD_BATCH_SIZE).forEach { batch ->
@@ -673,6 +724,54 @@ object PluginManager {
                     pluginData
                 )
             }
+        }
+    }
+
+    /** True if any ignore-list entry (legacy or scoped) refers to this internal name. */
+    private fun isIgnoredByName(internalName: String): Boolean {
+        val key = getPluginIdentityKey(internalName)
+        return getIgnoredPluginNames().any { ignored ->
+            getPluginIdentityKey(ignored.substringAfterLast(IGNORED_PLUGIN_KEY_SEPARATOR)) == key
+        }
+    }
+
+    /**
+     * Re-registers plugin files that exist on disk but are missing from the saved registry.
+     *
+     * A registry entry can be lost while the .cs3 file stays behind (interrupted write,
+     * backup restore, failed update). Such a file was never loaded again, so its providers
+     * stayed missing until the user reinstalled the plugin by hand.
+     */
+    private suspend fun recoverOrphanedPlugins(context: Context) {
+        val root = File("${context.filesDir}/$ONLINE_PLUGINS_FOLDER")
+        if (!root.exists()) return
+        val registered = getPluginsOnline().map { File(it.filePath).absolutePath }.toSet()
+
+        val missing = registered.filterNot { File(it).exists() }
+        if (missing.isNotEmpty()) {
+            Log.w(TAG, "Registry has ${missing.size} plugin(s) whose file is missing: $missing")
+        }
+
+        val orphans = root.walkTopDown()
+            .filter { it.isFile && it.extension.equals("cs3", ignoreCase = true) }
+            .filterNot { it.absolutePath in registered }
+            .toList()
+        orphans.forEach { file ->
+            val internalName = file.nameWithoutExtension.substringBeforeLast('.')
+            if (isIgnoredByName(internalName)) {
+                Log.i(TAG, "Not recovering ignored plugin file: ${file.absolutePath}")
+                return@forEach
+            }
+            Log.i(TAG, "Recovering plugin missing from registry: $internalName at ${file.absolutePath}")
+            setPluginData(
+                PluginData(
+                    internalName = internalName,
+                    url = null,
+                    isOnline = true,
+                    filePath = file.absolutePath,
+                    version = PLUGIN_VERSION_NOT_SET
+                )
+            )
         }
     }
 
@@ -839,6 +938,7 @@ object PluginManager {
             loader.getResourceAsStream("manifest.json").use { stream ->
                 if (stream == null) {
                     Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
+                    currentlyLoading = null
                     return false
                 }
                 InputStreamReader(stream).use { reader ->
@@ -909,9 +1009,78 @@ object PluginManager {
                     Toast.LENGTH_LONG
                 )
             }
+            // A failed load must not stay half-registered: the instance was already put in
+            // the loaded maps before load() ran, so later loads of the same file would be
+            // skipped as "already loaded" even though none of its providers exist. That left
+            // the provider missing until the user uninstalled and reinstalled the plugin.
+            if (plugins.containsKey(filePath)) {
+                unloadPlugin(filePath)
+            }
             currentlyLoading = null
             false
         }
+    }
+
+    /**
+     * File path of the plugin whose code called into the provider registry, or null
+     * when the call comes from the app itself. Extensions share the app's package
+     * names, so the owning class loader is what identifies them.
+     */
+    private fun callingPluginPath(): String? {
+        val appLoader = PluginManager::class.java.classLoader ?: return null
+        val loaders = synchronized(classLoaders) { classLoaders.keys.toList() }
+        for (frame in Thread.currentThread().stackTrace) {
+            val className = frame.className
+            if (className.startsWith("com.lagradost.cloudstream3.MainAPI") ||
+                className.startsWith("com.lagradost.cloudstream3.plugins.PluginManager") ||
+                className.startsWith("com.lagradost.cloudstream3.CloudStreamApp")
+            ) continue
+            if (runCatching { appLoader.loadClass(className) }.isSuccess) continue
+            for (loader in loaders) {
+                if (runCatching { loader.loadClass(className) }.isSuccess) {
+                    return synchronized(classLoaders) { classLoaders[loader] }?.filename
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * File path of the plugin that defines [cls], or null for app classes. Used for
+     * hooked provider wrappers, which have no source plugin of their own.
+     */
+    private fun pluginPathForClass(cls: Class<*>): String? {
+        val appLoader = PluginManager::class.java.classLoader
+        if (appLoader != null &&
+            runCatching { appLoader.loadClass(cls.name) === cls }.getOrDefault(false)
+        ) return null
+        synchronized(classLoaders) {
+            return classLoaders.entries.firstOrNull { (loader, _) ->
+                runCatching { loader.loadClass(cls.name) === cls }.getOrDefault(false)
+            }?.value?.filename
+        }
+    }
+
+    /**
+     * Registry ownership policy: a plugin may only remove provider mappings that it
+     * owns, so one extension can never unregister another one's providers. Stale
+     * mappings (plugin no longer loaded) and app-side cleanup are always allowed.
+     */
+    fun isProviderRemovalAllowed(target: MainAPI): Boolean {
+        val caller = callingPluginPath() ?: return true
+        // The saved source plugin is authoritative; hooked wrappers have none, so
+        // fall back to the plugin that defined their class.
+        val owner = target.sourcePlugin ?: pluginPathForClass(target.javaClass) ?: return true
+        if (!plugins.containsKey(owner)) return true
+        val allowed = caller == owner
+        if (!allowed) {
+            Log.i(
+                TAG,
+                "Blocked provider removal by another extension: " +
+                    "${target.name} owner=$owner caller=$caller"
+            )
+        }
+        return allowed
     }
 
     fun unloadPlugin(absolutePath: String) {
@@ -1011,7 +1180,29 @@ object PluginManager {
                 }
             ) ?: return@forEach
 
-            paths.filter { it != bestPath }.forEach { unloadPlugin(it) }
+            paths.filter { it != bestPath }.forEach { path ->
+                // Never unload the last registered copy of a provider: if the kept
+                // copy's registration is already gone (a hook removed it), unloading
+                // this one too would erase the provider completely.
+                val lostProviders = APIHolder.allProviders.withLock {
+                    APIHolder.allProviders
+                        .filter { it.sourcePlugin == path }
+                        .filter { removed ->
+                            APIHolder.allProviders.none {
+                                it !== removed && it.name == removed.name
+                            }
+                        }
+                        .map { it.name }
+                }
+                if (lostProviders.isEmpty()) {
+                    unloadPlugin(path)
+                } else {
+                    Log.i(
+                        TAG,
+                        "Keeping duplicate plugin $path: last provider of $lostProviders"
+                    )
+                }
+            }
         }
     }
 
@@ -1026,6 +1217,47 @@ object PluginManager {
         val folderName = getPluginSanitizedFileName(repositoryUrl) // Guaranteed unique
         val fileName = getPluginSanitizedFileName(internalName)
         return File("${context.filesDir}/${ONLINE_PLUGINS_FOLDER}/${folderName}/$fileName.cs3")
+    }
+
+    /**
+     * Finds the installed file for a plugin, or null when it is not installed.
+     *
+     * Falls back to the installed-plugin registry (matched by plugin url, then
+     * by normalized internal name) when the computed path does not exist. The
+     * computed path changes whenever a repository renames the plugin
+     * (internalName) or the user re-adds the repository under a different url
+     * string, which otherwise made an installed plugin look not installed
+     * until it was uninstalled and installed again.
+     */
+    fun getInstalledPluginPath(
+        context: Context,
+        internalName: String,
+        repositoryUrl: String,
+        pluginUrl: String? = null,
+    ): File? {
+        val computedPath = getPluginPath(context, internalName, repositoryUrl)
+        if (computedPath.exists()) return computedPath
+
+        val installedPlugins = getPluginsOnline() + getPluginsLocal()
+        // Exact download url first: it survives repository url string changes and
+        // internal-name renames.
+        val byUrl = pluginUrl?.let { url ->
+            installedPlugins.firstOrNull { it.url == url }
+        }
+        if (byUrl != null) return File(byUrl.filePath).takeIf { it.exists() }
+
+        // Name fallback is limited to the same repository folder. Several
+        // repositories publish plugins that share an internal name (for example
+        // MovieLinkBDProvider). Matching by name across repositories made those
+        // entries all point at one installed file, so installing, blocking or
+        // uninstalling one affected all of them.
+        val pluginKey = getPluginIdentityKey(internalName)
+        val repoFolder = computedPath.parentFile
+        val match = installedPlugins.firstOrNull {
+            getPluginIdentityKey(it.internalName) == pluginKey &&
+                File(it.filePath).parentFile == repoFolder
+        }
+        return match?.let { File(it.filePath) }?.takeIf { it.exists() }
     }
 
     suspend fun downloadPlugin(
@@ -1101,6 +1333,7 @@ object PluginManager {
 
         return try {
             if (File(file.absolutePath).delete()) {
+                Log.i(TAG, "Deleted plugin file: ${file.absolutePath}")
                 unloadPlugin(file.absolutePath)
                 list.forEach { deletePluginData(it) }
                 return true
@@ -1116,6 +1349,7 @@ object PluginManager {
      * action, which must remove every downloaded .cs3 before installing fresh copies.
      */
     suspend fun hardDeletePlugin(data: PluginData) {
+        Log.i(TAG, "Hard deleting plugin: ${data.internalName} at ${data.filePath}")
         unloadPlugin(data.filePath)
         runCatching { File(data.filePath).delete() }
         deletePluginData(data)
@@ -1175,7 +1409,10 @@ object PluginManager {
                 unloadPlugin(pluginData.savedData.filePath)
             } else {
                 val existingFile = File(pluginData.savedData.filePath)
-                if (existingFile.exists()) existingFile.delete()
+                // The old file is kept until the replacement has actually downloaded:
+                // downloadPluginToFile writes to a temp file and swaps it in atomically,
+                // so a failed download (offline, hash mismatch) must not remove a
+                // working provider.
 
                 if (downloadPlugin(
                         activity,

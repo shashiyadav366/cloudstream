@@ -122,6 +122,14 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        // Extensions share one provider registry and an extension hook can remove
+        // another extension's provider. A removed mapping is restored on a failed
+        // lookup, but never for a plugin that is no longer installed.
+        APIHolder.restorePolicy = { api ->
+            api.sourcePlugin == null || PluginManager.plugins.containsKey(api.sourcePlugin)
+        }
+        // Only the owning plugin may remove a provider mapping in the first place.
+        APIHolder.mutationGuard = { api -> PluginManager.isProviderRemovalAllowed(api) }
         // Put the last inbuilt-browser session back before any WebView is created. Cookies
         // captured on exit are otherwise lost when Android kills the app between visits.
         runCatching { BrowserSessionBackup.restore(this) }

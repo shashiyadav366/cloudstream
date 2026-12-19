@@ -965,7 +965,10 @@ object BackupUtils {
                 editor.setKeyRaw(it.key, it.value)
             }
         }
-        editor.apply()
+        // The activity is recreated right after a restore and the process may die
+        // (crash, force stop) before an asynchronous apply reaches the disk. That
+        // made a restored backup look like it had never been applied.
+        editor.commit()
     }
 
     /**

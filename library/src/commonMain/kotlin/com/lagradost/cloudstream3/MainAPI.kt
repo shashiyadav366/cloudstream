@@ -151,18 +151,144 @@ object APIHolder {
         return (pluginApis + builtins).distinctBy { it.name to it.sourcePlugin }
     }
 
+    /**
+     * Provider mappings removed at runtime, newest last, with their removal time.
+     * Extensions can remove another extension's provider (hooks do exactly that), so
+     * the instance is kept and put back when a lookup finds nothing.
+     */
+    private val recentlyRemoved = mutableListOf<Pair<MainAPI, Long>>()
+    private const val RECENTLY_REMOVED_LIMIT = 100
+    private const val RESTORE_WINDOW_MS = 10 * 60 * 1000L
+
+    /**
+     * Optional veto installed by the app: entries it rejects are never restored
+     * (for example mappings of plugins that are no longer installed).
+     */
+    var restorePolicy: ((MainAPI) -> Boolean)? = null
+
+    /**
+     * Optional ownership check installed by the app: a mapping may only be removed
+     * when this returns true. Extensions share this registry, so without it one
+     * extension can silently unregister another one's providers.
+     */
+    var mutationGuard: ((MainAPI) -> Boolean)? = null
+
     fun addPluginMapping(plugin: MainAPI) {
         apis.withLock {
+            recentlyRemoved.removeAll { it.first == plugin }
             apis = apis + plugin
         }
         initMap(true)
     }
 
     fun removePluginMapping(plugin: MainAPI) {
+        val guard = mutationGuard
+        if (guard != null && !guard(plugin)) {
+            com.lagradost.api.Log.w(
+                "APIHolder",
+                "Refused removal of provider: ${plugin.name} source=${plugin.sourcePlugin} " +
+                    "(not owned by the caller)"
+            )
+            return
+        }
+        com.lagradost.api.Log.i(
+            "APIHolder",
+            "Removing provider: ${plugin.name} source=${plugin.sourcePlugin}"
+        )
+        // Extensions may also call this directly (e.g. to install their own hook),
+        // so name the caller to make an unexplained removal traceable.
+        com.lagradost.api.Log.i(
+            "APIHolder",
+            "Removal caller: " + Throwable().stackTrace
+                .drop(1)
+                .take(6)
+                .joinToString(" <- ") { "${it.className}.${it.methodName}:${it.lineNumber}" }
+        )
         apis.withLock {
             apis = apis.filter { it != plugin }
+            recentlyRemoved.add(plugin to unixTimeMS)
+            while (recentlyRemoved.size > RECENTLY_REMOVED_LIMIT) {
+                recentlyRemoved.removeAt(0)
+            }
         }
         initMap(true)
+    }
+
+    /**
+     * Puts back a provider that was removed but never replaced: matches by exact name
+     * first, then by normalized name, preferring [sourcePlugin]. [isUsable] lets the
+     * caller veto entries whose plugin is no longer installed. Returns the restored
+     * provider, or null when nothing was put back.
+     */
+    fun restoreRemovedApi(
+        apiName: String?,
+        sourcePlugin: String? = null,
+        isUsable: (MainAPI) -> Boolean = { true },
+    ): MainAPI? {
+        if (apiName == null) return null
+        fun String.normalized() = lowercase().filter { it.isLetterOrDigit() }
+        val wanted = apiName.normalized()
+        val now = unixTimeMS
+        val restored = apis.withLock {
+            if (apis.any {
+                    it.name == apiName && (sourcePlugin == null || it.sourcePlugin == sourcePlugin)
+                }
+            ) {
+                return@withLock null
+            }
+            val candidates = recentlyRemoved.asReversed()
+                .filter { (api, removedAt) ->
+                    now - removedAt < RESTORE_WINDOW_MS &&
+                        isUsable(api) &&
+                        (api.name == apiName || api.name.normalized() == wanted)
+                }
+                .map { it.first }
+            val best = candidates.firstOrNull { it.sourcePlugin == sourcePlugin }
+                ?: candidates.firstOrNull()
+                ?: return@withLock null
+            recentlyRemoved.removeAll { it.first == best }
+            apis = apis + best
+            best
+        }
+        if (restored != null) {
+            com.lagradost.api.Log.i(
+                "APIHolder",
+                "Restored removed provider: ${restored.name} source=${restored.sourcePlugin}"
+            )
+            initMap(true)
+        }
+        return restored
+    }
+
+    /**
+     * Puts back every removed provider whose plugin is still usable, for example after
+     * extensions hooked and unregistered providers while plugins were loading. Returns
+     * the number of restored providers.
+     */
+    fun restoreAllRemoved(isUsable: (MainAPI) -> Boolean = { true }): Int {
+        val now = unixTimeMS
+        val toRestore = mutableListOf<MainAPI>()
+        apis.withLock {
+            recentlyRemoved.removeAll { (api, removedAt) ->
+                val expired = now - removedAt >= RESTORE_WINDOW_MS
+                // Name-only duplicate check: restoring a wrapper next to the real
+                // provider of the same name would list the plugin twice.
+                val duplicate = apis.any { it.name == api.name }
+                val restore = !expired && !duplicate && isUsable(api)
+                if (restore) toRestore.add(api)
+                expired || restore
+            }
+        }
+        if (toRestore.isEmpty()) return 0
+        apis.withLock {
+            apis = apis + toRestore
+        }
+        initMap(true)
+        com.lagradost.api.Log.i(
+            "APIHolder",
+            "Restored ${toRestore.size} removed provider(s): ${toRestore.map { it.name }}"
+        )
+        return toRestore.size
     }
 
     private fun initMap(forcedUpdate: Boolean = false) {
@@ -189,7 +315,11 @@ object APIHolder {
                     ?: allProviders.firstOrNull { it.name == apiName }
             }
         }
-        return found ?: builtinProviders.firstOrNull { it.name == apiName }
+        return found
+            ?: builtinProviders.firstOrNull { it.name == apiName }
+            // An extension hook may have removed this provider without leaving a
+            // working replacement; put the removed instance back.
+            ?: restoreRemovedApi(apiName, isUsable = restorePolicy ?: { true })
     }
 
     /**
@@ -209,7 +339,7 @@ object APIHolder {
             }
         }
         val portableSource = sourcePlugin.portablePluginId()
-        return allProviders.withLock {
+        val found = allProviders.withLock {
             allProviders.firstOrNull { it.sourcePlugin == sourcePlugin && it.name == apiName }
                 // Plugin paths differ between installs/devices, but the path relative
                 // to `Extensions/` is stable. This keeps a restored homepage provider
@@ -219,6 +349,26 @@ object APIHolder {
                         it.sourcePlugin?.portablePluginId() == portableSource
                 }
         }
+        return found
+            ?: restoreRemovedApi(apiName, sourcePlugin, restorePolicy ?: { true })
+    }
+
+    /**
+     * Name-normalized fallback for [getApiFromNameNull]: matches providers whose name only
+     * differs by case, spaces or punctuation ("Movie Link BD" vs "MovieLinkBD"), preferring
+     * the given plugin source. Only used after the exact lookups fail.
+     */
+    fun getApiFromNameLoose(apiName: String?, sourcePlugin: String? = null): MainAPI? {
+        if (apiName == null) return null
+        fun String.normalized() = lowercase().filter { it.isLetterOrDigit() }
+        val wanted = apiName.normalized()
+        if (wanted.isBlank()) return null
+        val candidates = apis.withLock { apis.toList() } +
+            allProviders.withLock { allProviders.toList() } +
+            builtinProviders.withLock { builtinProviders.toList() }
+        return candidates.firstOrNull {
+            it.sourcePlugin == sourcePlugin && it.name.normalized() == wanted
+        } ?: candidates.firstOrNull { it.name.normalized() == wanted }
     }
 
     fun getApiFromUrlNull(url: String?): MainAPI? {

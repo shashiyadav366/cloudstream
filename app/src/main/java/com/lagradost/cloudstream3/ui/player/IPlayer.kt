@@ -224,30 +224,34 @@ const val EXTRA_CONTROL_TYPE = "control_type"
 
 /** Abstract Exoplayer logic, can be expanded to other players */
 interface IPlayer {
+    // NOTE: members added after the initial release must keep a default
+    // implementation (JvmDefaultMode.ENABLE). Precompiled external
+    // implementations (e.g. BoostedIPlayer) do not have them, and a new
+    // abstract member crashes them with AbstractMethodError at runtime.
     /** Whether the currently loaded stream is a live stream. */
-    val isLiveStream: Boolean
+    val isLiveStream: Boolean get() = false
 
     /** Whether the currently loaded stream is audio-only (music, audio file, podcast, etc). */
-    val isAudioOnlyStream: Boolean
+    val isAudioOnlyStream: Boolean get() = false
 
     /** Hint the player that the next stream is audio-only based on its content type. */
-    fun setAudioOnlyStream(audioOnly: Boolean)
+    fun setAudioOnlyStream(audioOnly: Boolean) {}
 
     fun getPlaybackSpeed(): Float
     fun setPlaybackSpeed(speed: Float)
 
     fun getIsPlaying(): Boolean
     /** Whether playback was requested by the user, even while buffering or recovering. */
-    fun getPlayWhenReady(): Boolean
+    fun getPlayWhenReady(): Boolean = getIsPlaying()
     /** True only after an explicit UI pause, so automatic recovery never pauses by itself. */
-    fun hasUserPaused(): Boolean
+    fun hasUserPaused(): Boolean = false
     /** Current player duration in milliseconds */
     fun getDuration(): Long?
     /** Current player position in milliseconds */
     fun getPosition(): Long?
 
     /** Current player volume, 0f means muted, 1f is max */
-    fun getVolume(): Float
+    fun getVolume(): Float = 1f
 
     fun seekTime(time: Long, source: PlayerEventSource = PlayerEventSource.UI)
     fun seekTo(time: Long, source: PlayerEventSource = PlayerEventSource.UI)
@@ -335,7 +339,7 @@ interface IPlayer {
      * render video. Used to avoid entering PiP mode (which would only show a black
      * screen) for a broken video.
      */
-    fun hasFatalError(): Boolean
+    fun hasFatalError(): Boolean = false
 
     fun getVideoTracks(): CurrentTracks
 
@@ -360,4 +364,141 @@ interface IPlayer {
 
     /** Get the current subtitle cues, for use with syncing */
     fun getSubtitleCues(): List<SubtitleCue>
+}
+
+/**
+ * The [CS3IPlayer] this player forwards to, when it is a wrapper around one.
+ *
+ * Some external players (for example StreamBoost's BoostedIPlayer) implement [IPlayer] by
+ * delegating to a [CS3IPlayer] instance. They are compiled against the [IPlayer] of their
+ * release, so members added later are missing from the wrapper and throw [AbstractMethodError].
+ * The delegate itself is a normal [CS3IPlayer] and has all of them.
+ */
+private fun IPlayer.delegatedPlayer(): IPlayer? {
+    // Explicit star projection: javaClass is Class<IPlayer>, but superclass returns
+    // a captured Class<in ...>, which does not fit Class<IPlayer>.
+    val cls: Class<*> = javaClass
+
+    // A field holding the wrapped player is the most stable way to find it.
+    runCatching {
+        generateSequence(cls) { it.superclass }
+            .flatMap { it.declaredFields.asSequence() }
+            .firstOrNull { CS3IPlayer::class.java.isAssignableFrom(it.type) }
+            ?.let { field ->
+                field.isAccessible = true
+                field.get(this) as? IPlayer
+            }
+    }.getOrNull()?.let { return it }
+
+    // Otherwise a getter such as getDelegate$StreamBoost().
+    return runCatching {
+        cls.methods.firstOrNull { method ->
+            method.parameterCount == 0 &&
+                method.name != "getClass" &&
+                CS3IPlayer::class.java.isAssignableFrom(method.returnType)
+        }?.invoke(this) as? IPlayer
+    }.getOrNull()
+}
+
+/**
+ * Runs [block] on this player and, when it throws a linkage error because an external
+ * precompiled implementation lacks the called member, retries the same call on the wrapped
+ * [CS3IPlayer] if there is one. Returns [fallback] when neither works.
+ */
+fun <T> IPlayer.compatibleCall(fallback: T, block: (IPlayer) -> T): T {
+    return try {
+        block(this)
+    } catch (_: LinkageError) {
+        val delegate = delegatedPlayer()
+        if (delegate == null) {
+            fallback
+        } else {
+            try {
+                block(delegate)
+            } catch (_: LinkageError) {
+                fallback
+            }
+        }
+    }
+}
+
+/**
+ * Safe accessors for the members that external, precompiled [IPlayer] implementations may be
+ * missing (see the note in [IPlayer]). On builds with minSdk < 24 interface defaults are
+ * desugared, so an implementation compiled before a member existed throws
+ * [AbstractMethodError] instead of inheriting the default. UI paths that must never crash use
+ * these instead of calling the members directly.
+ */
+val IPlayer.compatibleVolume: Float
+    get() = compatibleCall(1f) { it.getVolume() }
+
+val IPlayer.compatibleIsLiveStream: Boolean
+    get() = compatibleCall(false) { it.isLiveStream }
+
+val IPlayer.compatibleIsAudioOnlyStream: Boolean
+    get() = compatibleCall(false) { it.isAudioOnlyStream }
+
+fun IPlayer.compatibleHasFatalError(): Boolean =
+    compatibleCall(false) { it.hasFatalError() }
+
+fun IPlayer.compatibleHasUserPaused(): Boolean =
+    compatibleCall(false) { it.hasUserPaused() }
+
+fun IPlayer.compatibleSetAudioOnlyStream(audioOnly: Boolean) {
+    compatibleCall(Unit) { it.setAudioOnlyStream(audioOnly) }
+}
+
+fun IPlayer.compatibleBeginSeamlessRenewal() {
+    compatibleCall(Unit) { it.beginSeamlessRenewal() }
+}
+
+fun IPlayer.compatibleRequestFreezeFrame() {
+    compatibleCall(Unit) { it.requestFreezeFrame() }
+}
+
+fun IPlayer.compatibleClearFreezeFrame() {
+    compatibleCall(Unit) { it.clearFreezeFrame() }
+}
+
+fun IPlayer.compatibleUpdateActiveStreamUrl(
+    url: String,
+    headers: Map<String, String>? = null,
+) {
+    compatibleCall(Unit) { it.updateActiveStreamUrl(url, headers) }
+}
+
+/**
+ * [IPlayer.loadPlayer] that also works on an external player compiled before its parameters
+ * were added. The wrapper around a [CS3IPlayer] is not recompiled by the app, so its older
+ * overload throws [AbstractMethodError]; the call is then retried on the wrapped player.
+ */
+@Suppress("LongParameterList")
+fun IPlayer.compatibleLoadPlayer(
+    context: Context,
+    sameEpisode: Boolean,
+    link: ExtractorLink? = null,
+    data: ExtractorUri? = null,
+    startPosition: Long? = null,
+    subtitles: Set<SubtitleData>,
+    subtitle: SubtitleData?,
+    autoPlay: Boolean? = true,
+    preview: Boolean = true,
+    freshStart: Boolean = false,
+    forcePlay: Boolean = false,
+) {
+    compatibleCall(Unit) {
+        it.loadPlayer(
+            context,
+            sameEpisode,
+            link,
+            data,
+            startPosition,
+            subtitles,
+            subtitle,
+            autoPlay,
+            preview,
+            freshStart,
+            forcePlay,
+        )
+    }
 }

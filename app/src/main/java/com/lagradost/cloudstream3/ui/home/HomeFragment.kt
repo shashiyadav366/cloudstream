@@ -505,6 +505,21 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                             HomeCategorySettings.isProviderFullyHidden(this@selectHomepage, it) ||
                                 CustomHomeSources.isBlockedProvider(it)
                         }
+                        // A hooked wrapper can register the same provider name
+                        // without a plugin source. It is an implementation detail,
+                        // not a choice, and has no repository label, so hide it when
+                        // a plugin-backed copy with the same name exists (builtins
+                        // have no source either and are kept).
+                        .let { providers ->
+                            val pluginBackedNames = providers
+                                .filter { it.sourcePlugin != null }
+                                .mapTo(hashSetOf()) { it.name }
+                            providers.filterNot { api ->
+                                api.sourcePlugin == null &&
+                                    api.name in pluginBackedNames &&
+                                    !APIHolder.builtinProviders.contains(api)
+                            }
+                        }
                 )
             }
             //val builder: AlertDialog.Builder = AlertDialog.Builder(this)

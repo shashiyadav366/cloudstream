@@ -331,7 +331,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
             // current player right away rather than only on the next video. If it was turned off,
             // go back to normal speed instead of staying stuck at the remembered speed.
             // Live streams and audio-only content always play at 1x and never remember speed.
-            if (!player.isLiveStream && !player.isAudioOnlyStream) {
+            if (!player.compatibleIsLiveStream && !player.compatibleIsAudioOnlyStream) {
                 if (rememberPlayBackSpeedEnabled) {
                     setPlayBackSpeed(DataStoreHelper.playBackSpeed)
                 } else if (wasRememberPlayBackSpeedEnabled) {
@@ -600,7 +600,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
                 // which would incorrectly close the player. isPIPPossible() covers the same
                 // checks, so use it directly here.
                 if (player.isActive() &&
-                    !player.hasFatalError() &&
+                    !player.compatibleHasFatalError() &&
                     activity?.isPIPPossible() == true
                 ) {
                     activity?.let { enterPip(it) }
@@ -627,7 +627,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
         try {
             // Live stream and audio-only speeds are session-only and never remembered.
             // Static video speeds are only remembered when the user enabled it.
-            if (rememberPlayBackSpeedEnabled && !player.isLiveStream && !player.isAudioOnlyStream) {
+            if (rememberPlayBackSpeedEnabled && !player.compatibleIsLiveStream && !player.compatibleIsAudioOnlyStream) {
                 DataStoreHelper.playBackSpeed = speed
             }
         } catch (e: Exception) {
@@ -1639,7 +1639,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
     /** Keeps the mute button icon in sync with the current player volume. */
     private fun updateMuteButton() {
         val button = playerBinding?.playerMuteBtt ?: return
-        val isMuted = player.getVolume() <= 0f
+        val isMuted = player.compatibleVolume <= 0f
         button.setIconResource(
             if (isMuted) R.drawable.ic_baseline_volume_off_24
             else R.drawable.ic_baseline_volume_up_24

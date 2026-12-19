@@ -69,9 +69,12 @@ class PluginsViewModel : ViewModel() {
         private fun isDownloaded(
             context: Context,
             pluginName: String,
-            repositoryUrl: String
+            repositoryUrl: String,
+            pluginUrl: String? = null
         ): Boolean {
-            return getPluginPath(context, pluginName, repositoryUrl).exists()
+            return PluginManager.getInstalledPluginPath(
+                context, pluginName, repositoryUrl, pluginUrl
+            ) != null
         }
 
         private suspend fun getPlugins(
@@ -455,7 +458,7 @@ class PluginsViewModel : ViewModel() {
                 it.plugin.tvTypes
             ) || isAdult
         }.map { plugin ->
-            PluginViewData(plugin, isDownloaded(context, plugin.plugin.internalName, plugin.repositoryData.url))
+            PluginViewData(plugin, isDownloaded(context, plugin.plugin.internalName, plugin.repositoryData.url, plugin.plugin.url))
         }
 
         // The same plugin can be published by several repositories. Show it once,

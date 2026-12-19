@@ -84,6 +84,9 @@ data class Editor(
         editor.apply()
         System.gc()
     }
+
+    /** Like [apply], but waits until the values are written to disk. */
+    fun commit(): Boolean = editor.commit()
 }
 
 object DataStore {

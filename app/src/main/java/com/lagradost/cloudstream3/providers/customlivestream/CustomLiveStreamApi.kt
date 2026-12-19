@@ -3,9 +3,12 @@ package com.lagradost.cloudstream3.providers.customlivestream
 import android.util.Base64
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -14,8 +17,11 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
@@ -106,7 +112,7 @@ object CustomLiveStreamApi {
         rawHttp.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
@@ -165,14 +171,27 @@ object CustomLiveStreamApi {
     /** Earliest time a near-expiry guest token may be refreshed again after a failed attempt. */
     private var guestRefreshAfter = 0L
     private val guestTokenMutex = Mutex()
+    /** Background WebView bootstrap for browsing paths, which must not wait for it. */
+    private val guestBootstrapScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val guestBootstrapInFlight = AtomicBoolean(false)
     /** Refresh a persisted guest token this long before it expires. */
     private const val GUEST_REFRESH_MARGIN_MS = 60 * 60 * 1000L
     /** After a failed refresh, keep serving the still-valid token for this long before retrying. */
     private const val GUEST_RETRY_BACKOFF_MS = 10 * 60 * 1000L
+    /**
+     * After guest creation fails everywhere (no token at all), don't repeat the same
+     * minting round-trips on every request. Without this, each home/search/row load
+     * paid the full freshstart attempts again, so contents stayed blank for that long.
+     */
+    private const val GUEST_FAILURE_BACKOFF_MS = 60 * 1000L
     /** Horizon used when a token has no `exp` claim. */
     private const val GUEST_FALLBACK_TTL_MS = 12 * 60 * 60 * 1000L
     /** Never run the one-time WebView bootstrap more often than this. Persisted across launches. */
     private const val GUEST_BOOTSTRAP_COOLDOWN_MS = 10 * 60 * 1000L
+    /** Upper bound for one WebView bootstrap; polling usually finishes long before this. */
+    private const val GUEST_BOOTSTRAP_TIMEOUT_MS = 12_000L
+    private const val GUEST_BOOTSTRAP_POLL_MS = 500L
+    private const val GUEST_BOOTSTRAP_POLL_ATTEMPTS = 24
 
     private const val MAIN = "https://www.hotstar.com"
     private const val IMAGE_BASE = "https://img10.hotstar.com/image/upload/f_auto,q_auto,w_640"
@@ -525,16 +544,27 @@ object CustomLiveStreamApi {
      * before login. The token is persisted privately (never in the shared cookie store), so a
      * single successful creation survives app restarts and is reused instead of asking again.
      */
-    suspend fun guestToken(force: Boolean = false): String = guestTokenMutex.withLock {
+    suspend fun guestToken(
+        force: Boolean = false,
+        allowWebViewBootstrap: Boolean? = null,
+    ): String = guestTokenMutex.withLock {
         // Every live and search request depends on this session, so creating it must finish
         // even when the caller is cancelled. An as-you-type search is replaced on the next
         // keystroke; cancelling the session creation there used to leave the app without a
         // token, so the first search after typing came back empty until the plugin was
         // reopened and a later request happened to finish the session.
-        withContext(NonCancellable) { resolveGuestToken(force) }
+        // The WebView bootstrap only runs inline on forced calls (playback retry,
+        // renewal); browsing calls launch it in the background so contents are not
+        // held hostage to a WebView handshake (especially slow on TVs).
+        withContext(NonCancellable) {
+            resolveGuestToken(force, allowWebViewBootstrap ?: force)
+        }
     }
 
-    private suspend fun resolveGuestToken(force: Boolean): String {
+    private suspend fun resolveGuestToken(
+        force: Boolean,
+        allowWebViewBootstrap: Boolean,
+    ): String {
         val now = System.currentTimeMillis()
         if (!force) {
             val cached = usableGuestToken(now)
@@ -553,6 +583,29 @@ object CustomLiveStreamApi {
             return saved
         }
 
+        if (!force) {
+            // Reuse a guest token the inbuilt browser already holds before spending two
+            // freshstart round-trips: where the endpoint refuses to mint (HTTP 400), those
+            // calls only delayed the contents. A token due for refresh still mints below.
+            val browserToken = browserGuestToken()
+            if (browserToken.isNotBlank()) {
+                val browserExpiry = tokenExpiryMillis(browserToken)
+                    .takeIf { it > 0L } ?: (now + GUEST_FALLBACK_TTL_MS)
+                if (browserExpiry - now > GUEST_REFRESH_MARGIN_MS) {
+                    cacheGuestToken(browserToken, now)
+                    CustomLiveStreamSession.storeGuestToken(browserToken)
+                    return browserToken
+                }
+            }
+            // A recent attempt already failed everywhere; don't repeat the same minting
+            // round-trips on every request. A browser token appearing since is handled
+            // by the check above, and an explicit force retry bypasses this.
+            if (saved.isBlank() && guestTokenCache.isBlank() && now < guestRefreshAfter) {
+                launchGuestBootstrapInBackground()
+                return ""
+            }
+        }
+
         // First try the stable install id. If the server refuses it, a throwaway guest id is
         // used only for this public guest session; the account device identity is unchanged.
         var token = requestGuestToken(CustomLiveStreamSession.deviceId)
@@ -567,9 +620,15 @@ object CustomLiveStreamApi {
         }
         // Automate the website step itself: let the real page create the guest cookie inside a
         // WebView, then persist it. This removes the manual "open the site" chore.
+        // Browsing calls don't wait for it: the bootstrap runs in the background and
+        // caches the token for the next load, so contents show immediately.
         if (token.isBlank()) {
-            token = bootstrapGuestTokenFromWebView()
-            if (token.isNotBlank()) Log.i(TAG, "guest session created automatically")
+            if (allowWebViewBootstrap) {
+                token = bootstrapGuestTokenFromWebView()
+                if (token.isNotBlank()) Log.i(TAG, "guest session created automatically")
+            } else {
+                launchGuestBootstrapInBackground()
+            }
         }
         if (token.isBlank()) {
             // A refresh failure must not drop a still-valid saved session.
@@ -577,7 +636,8 @@ object CustomLiveStreamApi {
                 Log.i(TAG, "guest refresh failed; keeping saved session")
                 return keepGuestTokenDuringBackoff(saved, now)
             }
-            Log.i(TAG, "guest session unavailable")
+            guestRefreshAfter = now + GUEST_FAILURE_BACKOFF_MS
+            Log.i(TAG, "guest session unavailable; backing off")
             return ""
         }
         cacheGuestToken(token, now)
@@ -604,6 +664,16 @@ object CustomLiveStreamApi {
         if (userToken().isNotBlank()) return true
         if (usableGuestToken(now).isNotBlank()) return true
         if (CustomLiveStreamSession.savedGuestToken().isNotBlank()) return true
+        // The browser may already hold a guest session; reusing it avoids burning the
+        // startup minting attempts (and the first home load repeating them) on devices
+        // where freshstart refuses to mint.
+        val browserToken = browserGuestToken()
+        if (browserToken.isNotBlank()) {
+            cacheGuestToken(browserToken, now)
+            CustomLiveStreamSession.storeGuestToken(browserToken)
+            Log.i(TAG, "guest session reused from browser at startup")
+            return true
+        }
         repeat(2) { attempt ->
             var token = requestGuestToken(CustomLiveStreamSession.deviceId)
             if (token.isBlank()) token = requestGuestToken(UUID.randomUUID().toString())
@@ -615,6 +685,8 @@ object CustomLiveStreamApi {
             }
             if (attempt == 0) delay(1_500L)
         }
+        // Don't let the first home load immediately repeat all of the above.
+        guestRefreshAfter = System.currentTimeMillis() + GUEST_FAILURE_BACKOFF_MS
         Log.i(TAG, "guest session not created at startup")
         return false
     }
@@ -626,10 +698,32 @@ object CustomLiveStreamApi {
         guestRefreshAfter = 0L
     }
 
+    /** Starts the WebView bootstrap without holding up the caller. At most one runs at a time. */
+    private fun launchGuestBootstrapInBackground() {
+        if (!guestBootstrapInFlight.compareAndSet(false, true)) return
+        guestBootstrapScope.launch {
+            try {
+                val token = bootstrapGuestTokenFromWebView()
+                if (token.isNotBlank()) {
+                    cacheGuestToken(token, System.currentTimeMillis())
+                    CustomLiveStreamSession.storeGuestToken(token)
+                    Log.i(TAG, "guest session created automatically (background)")
+                }
+            } catch (t: Throwable) {
+                Log.i(TAG, "guest background bootstrap failed: ${t.javaClass.simpleName}")
+            } finally {
+                guestBootstrapInFlight.set(false)
+            }
+        }
+    }
+
     /**
      * Last-resort automatic guest creation. Loads the real page in a WebView so the site's own
      * JavaScript performs its normal freshstart handshake and installs the guest cookie. The
      * cookie is then saved privately, so later launches never need this again.
+     *
+     * Polls for the cookie and stops as soon as it appears, and fails immediately when no
+     * WebView is available (common on TVs), instead of always burning the full timeout.
      *
      * The attempt time is persisted, so a device with a broken WebView does not pay the timeout
      * on every cold start.
@@ -647,16 +741,65 @@ object CustomLiveStreamApi {
         // A logged-in account already has full access; never pop a WebView for a guest session.
         if (userToken().isNotBlank()) return ""
         if (CustomLiveStreamSession.hasSavedCookies()) return ""
+        val context = CloudStreamApp.context?.applicationContext ?: return ""
         return runCatching {
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("$MAIN/api/internal/bff/v2/_never_match_guest_bootstrap"),
-                userAgent = WEB_UA,
-                useOkhttp = false,
-                timeout = 12_000L,
-            )
-            resolver.resolveUsingWebView("$MAIN/in")
-            delay(1_000L)
-            browserGuestToken()
+            withContext(Dispatchers.Main) {
+                val result = CompletableDeferred<String>()
+                var webView: WebView? = null
+                var active = true
+
+                fun finish(token: String) {
+                    if (active && !result.isCompleted) result.complete(token)
+                }
+
+                fun poll(view: WebView, attempt: Int) {
+                    if (!active) return
+                    val token = browserGuestToken()
+                    if (token.isNotBlank()) {
+                        finish(token)
+                        return
+                    }
+                    if (attempt >= GUEST_BOOTSTRAP_POLL_ATTEMPTS) {
+                        finish("")
+                        return
+                    }
+                    view.postDelayed({ poll(view, attempt + 1) }, GUEST_BOOTSTRAP_POLL_MS)
+                }
+
+                try {
+                    val view = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        settings.userAgentString = WEB_UA
+                        webViewClient = object : WebViewClient() {
+                            @Deprecated("Deprecated for new APIs, kept for Android 5 compatibility")
+                            override fun onReceivedError(
+                                view: WebView?,
+                                errorCode: Int,
+                                description: String?,
+                                failingUrl: String?,
+                            ) {
+                                finish("")
+                            }
+                        }
+                    }
+                    webView = view
+                    view.loadUrl("$MAIN/in")
+                    view.postDelayed({ poll(view, 0) }, GUEST_BOOTSTRAP_POLL_MS)
+                } catch (t: Throwable) {
+                    Log.i(TAG, "guest auto-create: WebView unavailable: ${t.javaClass.simpleName}")
+                    finish("")
+                }
+                try {
+                    withTimeoutOrNull(GUEST_BOOTSTRAP_TIMEOUT_MS) { result.await() } ?: ""
+                } finally {
+                    active = false
+                    webView?.stopLoading()
+                    webView?.destroy()
+                    webView = null
+                }
+            }
         }.onFailure {
             Log.i(TAG, "guest auto-create failed: ${it.javaClass.simpleName}")
         }.getOrDefault("")

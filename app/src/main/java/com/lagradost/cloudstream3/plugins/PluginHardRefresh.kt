@@ -16,9 +16,11 @@ import java.io.File
 /**
  * Plugin update helper used by the existing Automatic plugin updates setting.
  *
- * Only plugins whose repository version is newer are removed and downloaded again. Their old
- * files and dex caches are deleted, then provider/search caches are forced to rebuild so a TV does
- * not keep using a stale provider. Plugins that are already current are left untouched.
+ * Only plugins whose repository version is newer are downloaded again. Replacements are
+ * downloaded to a temp file and swapped in atomically by the download path, so the old
+ * file and registry entry survive until the new copy is in place; provider/search caches
+ * are then forced to rebuild so a TV does not keep using a stale provider. Plugins that
+ * are already current are left untouched.
  */
 object PluginHardRefresh {
 
@@ -63,10 +65,12 @@ object PluginHardRefresh {
             main { showToast(R.string.hard_refresh_plugins_start, Toast.LENGTH_LONG) }
         }
 
-        // Remove only the outdated plugin files and their generated dex caches.
-        outdated.forEach { (_, local) ->
-            PluginManager.hardDeletePlugin(local)
-        }
+        // Only the generated dex caches are removed up front. The plugin files and
+        // registry entries stay until their replacement has actually downloaded:
+        // deleting them first meant any failed startup download (offline, repo
+        // hiccup, hash mismatch) permanently removed the provider until the user
+        // manually reinstalled it. downloadPlugin() swaps the file atomically and
+        // reloads it, and leaves the old copy untouched when the download fails.
         outdated.map { (wrapper, _) -> wrapper.repositoryData.url }
             .distinct()
             .forEach { repositoryUrl -> deleteOatCache(activity, repositoryUrl) }
@@ -76,6 +80,15 @@ object PluginHardRefresh {
         val toInstall = outdated.map { (wrapper, _) -> wrapper }
             .filter { wrapper ->
                 !PluginManager.isPluginIgnored(wrapper.plugin.internalName, wrapper.plugin.url)
+            }
+
+        // Remotely disabled plugins are downloaded but not loaded; drop their
+        // currently loaded copy so they disappear for this session as before.
+        toInstall.filter { it.plugin.status == PROVIDER_STATUS_DOWN }
+            .forEach { wrapper ->
+                val local = installedByKey[wrapper.plugin.internalName to wrapper.plugin.url]
+                    ?: return@forEach
+                PluginManager.unloadPlugin(local.filePath)
             }
 
         if (showToasts) {
@@ -126,27 +139,14 @@ object PluginHardRefresh {
         }
 
         val freshPlugins = fetchFreshPlugins()
-        val installedKeys = PluginManager.getPluginsOnline()
+        val previouslyInstalled = PluginManager.getPluginsOnline().toList()
+        val installedKeys = previouslyInstalled
             .map { it.internalName to it.url }
             .toSet()
 
-        PluginManager.getPluginsOnline().forEach { data ->
-            PluginManager.hardDeletePlugin(data)
-        }
-
-        val extensionRoot = File(activity.filesDir, RepositoryManager.ONLINE_PLUGINS_FOLDER)
-        extensionRoot.walkTopDown().toList().forEach { file ->
-            when {
-                file.isFile && file.extension.equals("cs3", ignoreCase = true) -> {
-                    PluginManager.unloadPlugin(file.absolutePath)
-                    runCatching { file.delete() }
-                }
-
-                file.isDirectory && file.name == "oat" -> {
-                    runCatching { file.deleteRecursively() }
-                }
-            }
-        }
+        // Dex caches are cleared up front; plugin files are only replaced once their
+        // fresh copy has downloaded (see runIfNeeded), so a failed refresh cannot
+        // wipe out every installed provider.
         PluginManager.deleteAllOatFiles(activity)
         PluginsViewModel.clearRepositoryCache()
 
@@ -154,6 +154,15 @@ object PluginHardRefresh {
             wrapper.plugin.internalName to wrapper.plugin.url in installedKeys &&
                     !PluginManager.isPluginIgnored(wrapper.plugin.internalName, wrapper.plugin.url)
         }
+
+        // Remotely disabled plugins are downloaded but not loaded; drop their
+        // currently loaded copy so they disappear for this session as before.
+        val previouslyByKey = previouslyInstalled.associateBy { it.internalName to it.url }
+        toInstall.filter { it.plugin.status == PROVIDER_STATUS_DOWN }
+            .forEach { wrapper ->
+                previouslyByKey[wrapper.plugin.internalName to wrapper.plugin.url]
+                    ?.let { PluginManager.unloadPlugin(it.filePath) }
+            }
 
         val results = toInstall.amap { wrapper ->
             PluginManager.downloadPlugin(
@@ -165,6 +174,17 @@ object PluginHardRefresh {
                 wrapper.plugin.status != PROVIDER_STATUS_DOWN
             )
         }
+
+        // Everything installed before that is not being (re)installed above — no
+        // longer published by any repository, or blocked — is now removed for real.
+        // This still only happens after the replacements above have been attempted,
+        // and a plugin whose download failed keeps its old working copy.
+        val reinstalledKeys: Set<Pair<String, String?>> = toInstall
+            .map { it.plugin.internalName to it.plugin.url }
+            .toSet()
+        previouslyInstalled
+            .filter { (it.internalName to it.url) !in reinstalledKeys }
+            .forEach { data -> PluginManager.hardDeletePlugin(data) }
 
         main { afterPluginsLoadedEvent.invoke(true) }
 

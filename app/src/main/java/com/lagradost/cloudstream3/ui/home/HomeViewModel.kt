@@ -1528,6 +1528,29 @@ class HomeViewModel : ViewModel() {
                     reloadAccount()
                     return@ioSafe
                 }
+                // The plugin file may still be on disk while its provider is not
+                // loaded (deferred startup or a lost registry entry). Load it now
+                // instead of switching Home away from the saved provider.
+                val loadContext = context
+                if (preferredApiName != null && loadContext != null) {
+                    runCatching {
+                        PluginManager.reloadSinglePlugin(loadContext, preferredApiName)
+                    }
+                    val reloadedApi =
+                        if (DataStoreHelper.currentHomeSource == null) {
+                            getApiFromNameNull(preferredApiName)
+                        } else {
+                            APIHolder.getApiFromSourceAndNameNull(
+                                preferredApiName,
+                                DataStoreHelper.currentHomeSource
+                            ) ?: getApiFromNameNull(preferredApiName)
+                        }
+                    if (reloadedApi != null) {
+                        loadAndCancel(reloadedApi, skipCache = skipCache)
+                        reloadAccount()
+                        return@ioSafe
+                    }
+                }
                 // A restore can point Home at an extension this device does not have,
                 // because a backup never carries plugin files. Never strand Home on
                 // "None" when something is usable: show the in-app live section when

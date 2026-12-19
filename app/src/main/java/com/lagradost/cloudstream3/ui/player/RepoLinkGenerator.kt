@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.player
 
 import android.net.Uri
 import android.util.Log
+import com.lagradost.cloudstream3.APIHolder.getApiFromNameLoose
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.APIHolder.getApiFromSourceAndNameNull
 import com.lagradost.cloudstream3.APIHolder.getApiFromUrlNull
@@ -153,6 +154,7 @@ class RepoLinkGenerator(
 
         getApiFromSourceAndNameNull(current.apiName, current.sourcePlugin)?.let { return it }
         getApiFromNameNull(current.apiName)?.let { return it }
+        getApiFromNameLoose(current.apiName, current.sourcePlugin)?.let { return it }
 
         page?.let { loaded ->
             getApiFromSourceAndNameNull(loaded.apiName, current.sourcePlugin)?.let { return it }
@@ -264,9 +266,18 @@ class RepoLinkGenerator(
             }
         }
 
+        val currentProvider = resolveProviderFor(current)
+        if (currentProvider == null) {
+            Log.e(
+                TAG,
+                "Provider not found for play: apiName=${current.apiName} " +
+                    "sourcePlugin=${current.sourcePlugin} pageApi=${page?.apiName} " +
+                    "target=${StreamRequestContext.safeTarget(current.data)}"
+            )
+            throw Exception("This provider does not exist: ${current.apiName}")
+        }
         val result = APIRepository(
-            resolveProviderFor(current)
-                ?: throw Exception("This provider does not exist: ${current.apiName}")
+            currentProvider
         ).loadLinks(
             current.data,
             isCasting = isCasting,

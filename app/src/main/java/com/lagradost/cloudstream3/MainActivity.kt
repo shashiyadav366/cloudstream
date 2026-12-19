@@ -992,6 +992,24 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                 // can run right after startup. Re-assert the builtin provider here so
                 // it is present for the very next Home load / picker build.
                 CustomLiveStreamVisibility.ensureRegistered()
+
+                // Extension hooks can unregister providers while plugins load. Put
+                // back removed mappings of still-installed plugins right away, so the
+                // provider list is correct without opening a card or reinstalling.
+                APIHolder.restoreAllRemoved(APIHolder.restorePolicy ?: { true })
+
+                // Extension hooks and duplicate cleanup can unregister the saved Home
+                // provider while its plugin file stays installed. Reload that plugin
+                // once so the provider is back in the list instead of silently falling
+                // back until the user reinstalls it.
+                val homeApi = DataStoreHelper.currentHomePage
+                if (homeApi != null && APIHolder.getApiFromNameNull(homeApi) == null) {
+                    val recovered = PluginManager.reloadSinglePlugin(this@MainActivity, homeApi)
+                    Log.i(
+                        "PluginManager",
+                        "Home provider '$homeApi' missing after startup, reloaded=$recovered"
+                    )
+                }
             }
         }
     }

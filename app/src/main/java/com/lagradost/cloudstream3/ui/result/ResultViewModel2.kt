@@ -20,6 +20,7 @@ import com.lagradost.cloudstream3.APIHolder.unixTimeMS
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.AnimeLoadResponse
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
+import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity.activity
@@ -2772,6 +2773,38 @@ class ResultViewModel2 : ViewModel() {
                     ?: APIHolder.getApiFromUrlNull(url)
             }
             if (api == null) {
+                // The provider's plugin may simply not be loaded yet (deferred
+                // startup, or it was unloaded after an update). Install on demand
+                // instead of failing a card that actually can be played.
+                activity?.let { ctx ->
+                    runCatching { PluginManager.reloadSinglePlugin(ctx, apiName) }
+                }
+                api = APIHolder.getApiFromSourceAndNameNull(apiName, sourcePlugin)
+                    ?: APIHolder.getApiFromNameNull(apiName)
+                    ?: APIHolder.getApiFromUrlNull(url)
+            }
+            if (api == null) {
+                // Last resort: the registered name may only differ by spacing,
+                // punctuation or case from the saved one.
+                api = APIHolder.getApiFromNameLoose(apiName, sourcePlugin)
+            }
+            if (api == null) {
+                // Keep the failing lookup traceable: which provider was asked for and
+                // which registered names looked similar at that moment.
+                val allRegistered = APIHolder.allProviders.toList()
+                Log.e(
+                    "ResultViewModel",
+                    "Provider not found: apiName=$apiName sourcePlugin=$sourcePlugin " +
+                        "pluginLoaded=${sourcePlugin?.let { PluginManager.plugins.containsKey(it) }} " +
+                        "total=${allRegistered.size} " +
+                        "sameSource=${allRegistered.filter { it.sourcePlugin == sourcePlugin }.map { it.name }} " +
+                        "similar=${APIHolder.apisWithBuiltins().mapNotNull { registered ->
+                            registered.name.takeIf {
+                                it.contains(apiName, ignoreCase = true) ||
+                                    apiName.contains(it, ignoreCase = true)
+                            }
+                        }}"
+                )
                 _page.postValue(
                     Resource.Failure(
                         false,

@@ -519,6 +519,10 @@ object AppContextUtils {
         // The re-assertion keeps them present in the plugin lists as well, since
         // parts of the UI and the duplicate-plugin rebuild read those directly.
         CustomLiveStreamVisibility.ensureRegistered()
+        // A provider removed during startup (extension hooks) must still show up in
+        // every provider list; restoring here also covers lists opened before the
+        // startup reconcile ran.
+        APIHolder.restoreAllRemoved(APIHolder.restorePolicy ?: { true })
         val allApis =
             APIHolder.apisWithBuiltins().filter { api -> (hasUniversal || langs.contains(api.lang)) && (api.hasMainPage || !hasHomePageIsRequired) }
         val nsfwOverrides = NsfwPluginStore.getInstalledOverrides()

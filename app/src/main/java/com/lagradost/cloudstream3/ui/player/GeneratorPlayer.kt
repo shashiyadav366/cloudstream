@@ -314,7 +314,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun isCurrentItemLive(): Boolean = when (val meta = currentMeta) {
         is ResultEpisode -> meta.tvType.isLiveStream()
         is ExtractorUri -> meta.tvType?.isLiveStream() == true
-        else -> player.isLiveStream
+        else -> player.compatibleIsLiveStream
     }
 
     /** Stable key identifying the stream currently being played. */
@@ -424,11 +424,11 @@ class GeneratorPlayer : FullScreenPlayer() {
             "source failed, trying next source " +
                     "${videoLinkKey(candidate)?.let { StreamRequestContext.safeTarget(it) } ?: "unknown"}"
         )
-        player.beginSeamlessRenewal()
+        player.compatibleBeginSeamlessRenewal()
         loadLink(
             candidate,
             sameEpisode = true,
-            forcePlay = !player.hasUserPaused(),
+            forcePlay = !player.compatibleHasUserPaused(),
             freshStart = true,
         )
         return true
@@ -445,7 +445,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (!isAdded) return
         if (!isCurrentItemLive()) {
             pendingLiveSourceLink = null
-            player.beginSeamlessRenewal()
+            player.compatibleBeginSeamlessRenewal()
             loadLink(link, sameEpisode = true, forcePlay = forcePlay)
             return
         }
@@ -454,7 +454,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             val pending = pendingLiveSourceLink ?: return@postDelayed
             pendingLiveSourceLink = null
             if (isAdded) {
-                player.beginSeamlessRenewal()
+                player.compatibleBeginSeamlessRenewal()
                 loadLink(pending, sameEpisode = true, forcePlay = forcePlay, freshStart = true)
             }
         }, LIVE_SOURCE_SWITCH_DEBOUNCE_MS)
@@ -962,7 +962,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         loadExtractorJob(link.first)
         // Audio content (music, audiobooks, podcasts, audio files) always plays at 1x and
         // never remembers a playback speed, just like live streams.
-        player.setAudioOnlyStream(
+        player.compatibleSetAudioOnlyStream(
             when (val meta = currentMeta) {
                 is ResultEpisode -> meta.tvType.isAudioType()
                 is ExtractorUri -> meta.tvType?.isAudioType() == true
@@ -973,7 +973,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         context?.let { ctx ->
             val (url, uri) = link
             val subtitles = viewModel.state.subtitles
-            player.loadPlayer(
+            player.compatibleLoadPlayer(
                 ctx,
                 sameEpisode,
                 url,
@@ -2304,7 +2304,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 )
                 PlaybackTelemetry.logSummary(TAG, info = false)
                 // A background retry must not override an explicit pause.
-                if (!player.hasUserPaused()) {
+                if (!player.compatibleHasUserPaused()) {
                     player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
                 }
                 return
@@ -2483,7 +2483,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         oldUrl: String,
         previous: VideoLink?,
         freshLink: ExtractorLink,
-        forcePlay: Boolean = !player.hasUserPaused(),
+        forcePlay: Boolean = !player.compatibleHasUserPaused(),
         deferDomainSwitch: Boolean = true,
         currentExpiry: Long? = null,
     ) {
@@ -2540,9 +2540,9 @@ class GeneratorPlayer : FullScreenPlayer() {
             )
             // Capture the active rendition and the last decoded frame before the old surface is
             // released. A pure credential swap keeps the current tracks and leaves no stale frame.
-            player.requestFreezeFrame()
+            player.compatibleRequestFreezeFrame()
             frozenFrameActive = true
-            player.beginSeamlessRenewal()
+            player.compatibleBeginSeamlessRenewal()
             PlaybackTelemetry.recordReload()
             PlaybackTelemetry.logSummary(TAG)
             // A new CDN location has its own live timeline; never carry the old position/window.
@@ -2556,7 +2556,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
 
         PlaybackTelemetry.recordInPlaceSwap()
-        player.updateActiveStreamUrl(freshLink.url, freshLink.headers)
+        player.compatibleUpdateActiveStreamUrl(freshLink.url, freshLink.headers)
         // The new token needs its own proactive schedule; this call also cancels the job that
         // is running now, which is safe because the swap has already been committed.
         scheduleSignedUrlRefresh(freshPair)
@@ -2686,11 +2686,11 @@ class GeneratorPlayer : FullScreenPlayer() {
                     return@runOnMainThread
                 }
 
-                val wasPlaying = !player.hasUserPaused()
+                val wasPlaying = !player.compatibleHasUserPaused()
                 if (StreamRequestContext.isSameLocation(current.url, warmedLink.url)) {
                     // Player already errored. Hide the transitional buffer state before asking it
                     // to play again; the fresh credentials are already installed in place.
-                    player.beginSeamlessRenewal()
+                    player.compatibleBeginSeamlessRenewal()
                 }
                 installRenewedLinkInPlace(
                     current.url,
@@ -2809,7 +2809,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     /** The original error handling path: mark the link errored, log, surface to the UI. */
     private fun handlePlayerError(exception: Throwable) {
         if (frozenFrameActive) {
-            player.clearFreezeFrame()
+            player.compatibleClearFreezeFrame()
             frozenFrameActive = false
         }
         binding?.playerLoadingOverlay?.isVisible = false
@@ -3214,7 +3214,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 if (setSubtitles(current, false)) {
                     player.saveData()
                     player.reloadPlayer(ctx)
-                    if (!player.hasUserPaused()) {
+                    if (!player.compatibleHasUserPaused()) {
                         player.handleEvent(CSPlayerEvent.Play)
                     }
                     return true
@@ -3226,7 +3226,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                     if (setSubtitles(sub, false)) {
                         player.saveData()
                         player.reloadPlayer(ctx)
-                        if (!player.hasUserPaused()) {
+                        if (!player.compatibleHasUserPaused()) {
                             player.handleEvent(CSPlayerEvent.Play)
                         }
                         return true
@@ -3250,7 +3250,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
         player.saveData()
         player.reloadPlayer(ctx)
-        if (!player.hasUserPaused()) {
+        if (!player.compatibleHasUserPaused()) {
             player.handleEvent(CSPlayerEvent.Play)
         }
     }
@@ -3756,7 +3756,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         pendingDomainSwitch = null
         failedSourceKeys.clear()
         frozenFrameActive = false
-        player.clearFreezeFrame()
+        player.compatibleClearFreezeFrame()
         cancelFallbackStart()
         binding?.overlayLoadingSkipButton?.isVisible = false
         binding?.playerLoadingOverlay?.isVisible = true
@@ -3867,7 +3867,7 @@ fun closePlayerForActivityDestroy() {
             viewModel.loadLinks()
         } else {
             // Recreated view, so we need to recreate the
-            player.beginSeamlessRenewal()
+            player.compatibleBeginSeamlessRenewal()
             loadLink(selectedLink, true)
         }
 

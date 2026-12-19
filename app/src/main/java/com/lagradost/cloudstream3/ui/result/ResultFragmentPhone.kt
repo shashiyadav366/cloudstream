@@ -56,6 +56,7 @@ import com.lagradost.cloudstream3.ui.player.CS3IPlayer
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.IPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerView
+import com.lagradost.cloudstream3.ui.player.compatibleLoadPlayer
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityProfileDialog
 import com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment
 import com.lagradost.cloudstream3.ui.result.ResultFragment.bindLogo
@@ -243,7 +244,7 @@ open class ResultFragmentPhone : BaseFragment<FragmentResultSwipeBinding>(
                 ?.let { (extractedTrailerLink, _) ->
                     context?.let { ctx ->
                         player.onPause()
-                        player.loadPlayer(
+                        player.compatibleLoadPlayer(
                             ctx,
                             false,
                             extractedTrailerLink,

@@ -14,7 +14,9 @@ import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.plugins.PluginManager.deletePlugin
 import com.lagradost.cloudstream3.plugins.PluginManager.getPluginPath
+import com.lagradost.cloudstream3.plugins.PluginManager.getPluginSanitizedFileName
 import com.lagradost.cloudstream3.plugins.PluginManager.unloadPlugin
+import com.lagradost.cloudstream3.plugins.RepositoryManager.ONLINE_PLUGINS_FOLDER
 import com.lagradost.cloudstream3.plugins.RepositoryManager.PREBUILT_REPOSITORIES
 import com.lagradost.cloudstream3.plugins.RepositoryManager.addRepository
 import com.lagradost.cloudstream3.plugins.RepositoryManager.convertRawGitUrl
@@ -32,6 +34,7 @@ import com.lagradost.cloudstream4.viewmodels.RepositoryInfo
 import com.lagradost.cloudstream4.viewmodels.RepositoryManager
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -79,6 +82,7 @@ object AndroidRepositoryManager : RepositoryManager {
                 throw ErrorLoadingException(activity.getString(R.string.error_invalid_url))
             }
 
+            try {
             val parsedRepository = app.get(
                 url = convertRawGitUrl(url),
                 cacheTime = 15,
@@ -112,10 +116,14 @@ object AndroidRepositoryManager : RepositoryManager {
                 ).parsed<Array<SitePlugin>>()
             }.flatMap { plugins ->
                 plugins.map { plugin ->
-                    val file = getPluginPath(
+                    // The computed path alone is not reliable: it changes when the
+                    // repository renames the plugin or the repository url string
+                    // changed since install. Fall back to the installed registry.
+                    val installedPath = PluginManager.getInstalledPluginPath(
                         context = activity,
                         internalName = plugin.internalName,
-                        repositoryUrl = url
+                        repositoryUrl = url,
+                        pluginUrl = plugin.url
                     )
                     val language = plugin.language?.trim()
                     // Repository metadata stays authoritative unless the user manually marked
@@ -153,11 +161,7 @@ object AndroidRepositoryManager : RepositoryManager {
                             digest = DigestPair.parse(plugin.fileHash)
                         ),
                         status = PluginStatus.Idle,
-                        downloadLocation = if (file.exists()) {
-                            file.absolutePath
-                        } else {
-                            null
-                        },
+                        downloadLocation = installedPath?.absolutePath,
                         repository = repositoryUuid,
                     )
                 }
@@ -170,7 +174,72 @@ object AndroidRepositoryManager : RepositoryManager {
                 description = parsedRepository.description,
             )
             info to plugins
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Exception) {
+                // The repository could not be fetched (e.g. its repo.json now
+                // returns 404). Already-installed plugins of this repository
+                // must stay visible instead of vanishing from the list until
+                // they are uninstalled and installed again.
+                val installedPlugins = installedPluginsForRepository(
+                    context = activity,
+                    repositoryUrl = url,
+                    repositoryUuid = repositoryUuid
+                )
+                if (installedPlugins.isEmpty()) throw t
+                repository to installedPlugins
+            }
         }
+
+    /**
+     * Plugins installed from [repositoryUrl], synthesized from the installed
+     * registry. Used when the remote repository cannot be fetched.
+     */
+    private fun installedPluginsForRepository(
+        context: android.content.Context,
+        repositoryUrl: String,
+        repositoryUuid: Uuid,
+    ): List<Plugin> {
+        val repoFolder = File(context.filesDir, ONLINE_PLUGINS_FOLDER)
+            .resolve(getPluginSanitizedFileName(repositoryUrl))
+        return PluginManager.getPluginsOnline()
+            .filter { data ->
+                File(data.filePath).parentFile == repoFolder && File(data.filePath).exists()
+            }
+            .map { data ->
+                Plugin(
+                    info = PluginInfo(
+                        name = data.internalName,
+                        internalName = data.internalName,
+                        version = data.version,
+                        tvTypes = NsfwPluginStore.applyOverride(
+                            internalName = data.internalName,
+                            pluginUrl = data.url,
+                            repositoryTypes = emptyList(),
+                        ).toPersistentList(),
+                        authors = persistentListOf(),
+                        status = 1,
+                        iconUrl = null,
+                        language = null,
+                        description = null,
+                        repositoryUrl = repositoryUrl,
+                        ignored = PluginManager.isPluginIgnored(data.internalName, data.url),
+                    ),
+                    source = data.url?.let { pluginUrl ->
+                        PluginDownloadSource(
+                            size = File(data.filePath).length(),
+                            repositoryUrl = repositoryUrl,
+                            pluginUrl = pluginUrl,
+                            internalName = data.internalName,
+                            digest = null,
+                        )
+                    },
+                    status = PluginStatus.Idle,
+                    downloadLocation = data.filePath,
+                    repository = repositoryUuid,
+                )
+            }
+    }
 
     override suspend fun downloadPlugin(
         source: PluginDownloadSource,
