@@ -8,7 +8,7 @@ import java.lang.ref.WeakReference
 const val LIVE_MARGIN = 6_000L
 
 // How many ms should we be behind the real live point?
-// Too low, and we cannot pre-buffer
+// Too low, and we cannot pre-buffer (any jitter starves the player)
 // Too high, and we are no longer live
 const val PREFERRED_LIVE_OFFSET = 5_000L
 
