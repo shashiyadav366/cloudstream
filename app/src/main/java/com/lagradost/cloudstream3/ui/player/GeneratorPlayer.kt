@@ -2229,6 +2229,13 @@ class GeneratorPlayer : FullScreenPlayer() {
         val activeLink = currentSelectedLink?.first
         val offlineLink = currentSelectedLink?.takeIf { it.first == null && it.second != null }
 
+        // A 429 from a CDN is an identity refusal, not just a short-lived URL. In guest mode
+        // the stale WebView cookies are merged into every request and survive every renewal,
+        // so the provider expires them here - the automatic version of clearing browser data.
+        if (StreamPlaybackErrors.httpStatus(exception) == 429) {
+            CustomLiveStreamApi.renewGuestIdentityAfterRefusal(activeLink?.url)
+        }
+
         // A downloaded file can be missing or corrupt even though the completion check
         // passed. Try the provider once instead of retrying the broken local file.
         if (offlineLink != null) {

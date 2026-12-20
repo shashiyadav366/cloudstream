@@ -189,9 +189,9 @@ object CustomLiveStreamApi {
     /** Never run the one-time WebView bootstrap more often than this. Persisted across launches. */
     private const val GUEST_BOOTSTRAP_COOLDOWN_MS = 10 * 60 * 1000L
     /** Upper bound for one WebView bootstrap; polling usually finishes long before this. */
-    private const val GUEST_BOOTSTRAP_TIMEOUT_MS = 12_000L
+    private const val GUEST_BOOTSTRAP_TIMEOUT_MS = 30_000L
     private const val GUEST_BOOTSTRAP_POLL_MS = 500L
-    private const val GUEST_BOOTSTRAP_POLL_ATTEMPTS = 24
+    private const val GUEST_BOOTSTRAP_POLL_ATTEMPTS = 60
 
     private const val MAIN = "https://www.hotstar.com"
     private const val IMAGE_BASE = "https://img10.hotstar.com/image/upload/f_auto,q_auto,w_640"
@@ -527,6 +527,9 @@ object CustomLiveStreamApi {
         guestTokenCache = token
         guestTokenExpiresAt = effectiveGuestExpiry(token, now)
         guestRefreshAfter = 0L
+        // Keep the shared jar in sync: the player sends its cookies with every request and
+        // they override the request's own Cookie header.
+        CustomLiveStreamSession.installGuestToken(token)
     }
 
     /** Keeps a still-valid token during a refresh failure and delays the next attempt. */
@@ -696,6 +699,27 @@ object CustomLiveStreamApi {
         guestTokenCache = ""
         guestTokenExpiresAt = 0L
         guestRefreshAfter = 0L
+    }
+
+    /**
+     * Renews a guest identity the CDN has started refusing (HTTP 429).
+     *
+     * An account session is renewed automatically and its rotated token is written into the
+     * WebView jar. A guest token used to be renewed only in private storage, while the old
+     * guest cookies stayed in the jar - and since the player merges that jar into every
+     * stream request, the refusal survived every retry until the browser data was cleared by
+     * hand. Expire the stale guest cookies, forget the private copy and let the next
+     * resolution mint a fresh guest session.
+     *
+     * Does nothing for non-Hotstar URLs or while a real account login is present.
+     */
+    fun renewGuestIdentityAfterRefusal(streamUrl: String?) {
+        if (streamUrl.isNullOrBlank() || !CustomLiveStreamSession.isProviderUrl(streamUrl)) return
+        if (CustomLiveStreamSession.hasAccountToken()) return
+        CustomLiveStreamSession.expireGuestBrowserCookies(streamUrl)
+        CustomLiveStreamSession.resetGuestToken()
+        invalidateGuestSession()
+        Log.i(TAG, "guest identity renewed after CDN refusal")
     }
 
     /** Starts the WebView bootstrap without holding up the caller. At most one runs at a time. */

@@ -552,6 +552,84 @@ object CustomLiveStreamSession {
     /** A saved copy only counts as usable when it holds a live account token. */
     fun hasSavedCookies(): Boolean = savedUserToken().isNotBlank()
 
+    /** True when the shared WebView jar holds a usable account login. */
+    fun hasAccountToken(): Boolean {
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return false
+        return currentSessionPairs(manager).any { (name, value) ->
+            name.equals("userUP", ignoreCase = true) && isAccountToken(value)
+        }
+    }
+
+    /**
+     * Installs a renewed guest token into the shared jar.
+     *
+     * The player merges the WebView jar into every stream request, and jar cookies override
+     * the request's own Cookie header. Saving a renewed guest token only privately would
+     * therefore keep sending the previous guest identity. A usable account login always
+     * wins; only guest/expired copies are replaced.
+     */
+    fun installGuestToken(token: String) {
+        if (token.isBlank() || !CustomLiveStreamApi.isGuestToken(token)) return
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        if (hasAccountToken()) return
+        runCatching {
+            manager.setCookie(
+                "$MAIN/",
+                "userUP=$token; Domain=$DOMAIN; Path=/; Max-Age=$MAX_AGE_SECONDS; Secure",
+            )
+            manager.flush()
+        }
+    }
+
+    /**
+     * Expires the cookies a stale guest identity left in the shared WebView jar.
+     *
+     * This is the automatic version of clearing the browser data by hand: the player sends
+     * these cookies with every stream request, so a CDN refusal (HTTP 429) survives any
+     * number of renewals while they stay. Never touches the jar while a valid account login
+     * is present - that session is renewed by the token rotation path instead.
+     */
+    fun expireGuestBrowserCookies(streamUrl: String? = null) {
+        if (hasAccountToken()) return
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+        val urls = buildList {
+            addAll(SESSION_URLS)
+            streamUrl?.takeIf { isProviderUrl(it) }?.let { add(it) }
+        }
+        val streamHost = streamUrl
+            ?.let { runCatching { URI(it).host }.getOrNull() }
+            ?.trimEnd('.')
+            ?.takeIf { it.isNotBlank() }
+        val names = urls.flatMap { url ->
+            runCatching { manager.getCookie(url) }.getOrNull().orEmpty()
+                .split(';')
+                .map { it.trim().substringBefore('=').trim() }
+                .filter { it.isNotEmpty() }
+        }.toSortedSet()
+        if (names.isEmpty()) return
+        val expired = "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"
+        names.forEach { name ->
+            SESSION_DOMAINS.forEach { domain ->
+                val domainPart = domain?.let { "; Domain=$it" }.orEmpty()
+                runCatching { manager.setCookie(MAIN, "$name=; $expired$domainPart") }
+            }
+            if (streamHost != null) {
+                runCatching { manager.setCookie("https://$streamHost/", "$name=; $expired") }
+                runCatching {
+                    manager.setCookie("https://$streamHost/", "$name=; $expired; Domain=$streamHost")
+                }
+            }
+        }
+        runCatching { manager.flush() }
+    }
+
+    /** Forgets the private guest copy so the next resolution mints a fresh identity. */
+    fun resetGuestToken() {
+        setKeySync(GUEST_TOKEN_KEY, "")
+        setKeySync(GUEST_EXPIRY_KEY, 0L)
+        setKeySync(GUEST_BOOTSTRAP_KEY, 0L)
+    }
+
     /** Drops the private cookie copy when the user replaces or clears the cookie URL. */
     fun clearSavedCookies() {
         setKeySync(COOKIE_HEADER_KEY, "")
