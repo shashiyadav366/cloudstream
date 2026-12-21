@@ -126,13 +126,23 @@ object StreamLinkRenewal {
         now: Long = System.currentTimeMillis(),
     ): ExtractorLink? {
         val currentExpiry = signedExpiryMillis(current.url) ?: return null
-        return candidates.firstOrNull { candidate ->
+        val fresh = candidates.filter { candidate ->
             if (!matchesIdentity(current, candidate) || !isFresher(current, candidate)) {
-                return@firstOrNull false
+                return@filter false
             }
-            val candidateExpiry = signedExpiryMillis(candidate.url) ?: return@firstOrNull false
+            val candidateExpiry = signedExpiryMillis(candidate.url) ?: return@filter false
             candidateExpiry > currentExpiry && candidateExpiry > now
         }
+        // Prefer a candidate on the same host/path: its credentials can be swapped in place,
+        // so playback continues without the reload a CDN host change requires.
+        return fresh.minByOrNull { if (isSameLocation(current.url, it.url)) 0 else 1 }
+    }
+
+    /** Same scheme/host/path, i.e. the URL can be re-pointed without reloading the source. */
+    private fun isSameLocation(first: String, second: String): Boolean {
+        val a = runCatching { Uri.parse(first) }.getOrNull() ?: return false
+        val b = runCatching { Uri.parse(second) }.getOrNull() ?: return false
+        return a.scheme == b.scheme && a.host == b.host && a.path == b.path
     }
 
     /**

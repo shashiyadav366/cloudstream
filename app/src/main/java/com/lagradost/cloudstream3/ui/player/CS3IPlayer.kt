@@ -75,7 +75,6 @@ import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelector
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.ui.SubtitleView
@@ -1466,11 +1465,10 @@ class CS3IPlayer : IPlayer {
 
         val exoPlayerBuilder =
             ExoPlayer.Builder(context)
-                // ExoPlayer's default bandwidth meter is an app-wide singleton. That makes a
-                // newly switched source inherit the previous source's measured throughput and
-                // jump straight to its quality. Give every player its own meter so each source
-                // starts from its own estimate and ramps up naturally.
-                .setBandwidthMeter(DefaultBandwidthMeter.Builder(context).build())
+                // Keep ExoPlayer's default app-wide bandwidth meter: it remembers the
+                // measured throughput from earlier playback, so a new source starts at
+                // your real network speed and reaches the highest quality quickly
+                // instead of ramping up from a low guess on every play.
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(context)
                         .setLiveTargetOffsetMs(PREFERRED_LIVE_OFFSET)

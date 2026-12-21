@@ -2229,11 +2229,11 @@ class GeneratorPlayer : FullScreenPlayer() {
         val activeLink = currentSelectedLink?.first
         val offlineLink = currentSelectedLink?.takeIf { it.first == null && it.second != null }
 
-        // A 429 from a CDN is an identity refusal, not just a short-lived URL. In guest mode
-        // the stale WebView cookies are merged into every request and survive every renewal,
-        // so the provider expires them here - the automatic version of clearing browser data.
-        if (StreamPlaybackErrors.httpStatus(exception) == 429) {
-            CustomLiveStreamApi.renewGuestIdentityAfterRefusal(activeLink?.url)
+        // A 429 from a Hotstar CDN in guest mode: the burned guest identity is reset
+        // together with the jar right away, so the next play starts as a fresh visitor.
+        // Never runs while a valid account login exists (checked inside).
+        if (StreamPlaybackErrors.httpStatus(exception) == 429 && activeLink != null) {
+            CustomLiveStreamApi.renewGuestIdentityAfterRefusal(activeLink.url)
         }
 
         // A downloaded file can be missing or corrupt even though the completion check
@@ -2951,7 +2951,32 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (!isPlayerActive.compareAndSet(false, true)) {
             return
         }
-        loadLink(linkToPlay.link, false)
+        val initialLink = linkToPlay.link
+        val initialSource = initialLink.first
+        val generation = sourceLoadGeneration
+        // Warm a signed live link before the player sees it, but only when the WebView jar
+        // holds no cookies for it. A healthy jar (the normal case) keeps the old direct load;
+        // an empty jar is exactly the state where the first request would be refused and the
+        // error/renewal cycle would play out before the video starts.
+        val jarHasCookies = runCatching {
+            android.webkit.CookieManager.getInstance().getCookie(initialSource?.url)
+        }.getOrNull()?.isNotBlank() == true
+        if (initialSource != null && isCurrentItemLive() &&
+            (MediaSniffer.isSignedCdnUrl(initialSource.url) ||
+                    StreamLinkRenewal.signedExpiryMillis(initialSource.url) != null) &&
+            !jarHasCookies
+        ) {
+            ioSafe {
+                val warmed = OfflinePlaybackHelper.prefetchSignedMedia(initialSource)
+                    ?: initialSource
+                runOnMainThread {
+                    if (!isAdded || sourceLoadGeneration != generation) return@runOnMainThread
+                    loadLink(warmed to initialLink.second, false)
+                }
+            }
+        } else {
+            loadLink(initialLink, false)
+        }
         showPlayerMetadata()
     }
 

@@ -41,6 +41,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
@@ -50,6 +51,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPInputStream
 
 /**
  * Custom live-stream API, ported from the original generator script.
@@ -118,6 +120,20 @@ object CustomLiveStreamApi {
 
     private data class RawResult(val code: Int, val text: String, val headers: Headers)
 
+    /**
+     * Reads a response body as text. The BFF sends gzipped bodies even when the request
+     * asked for identity encoding, which used to surface as unreadable garbage in the logs.
+     */
+    private fun readBodyText(response: Response): String = runCatching {
+        val bytes = response.body?.bytes() ?: ByteArray(0)
+        val gzipped = bytes.size >= 2 &&
+            bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()
+        if (!gzipped) return@runCatching bytes.toString(Charsets.UTF_8)
+        runCatching {
+            GZIPInputStream(bytes.inputStream()).use { it.readBytes().toString(Charsets.UTF_8) }
+        }.getOrDefault("")
+    }.getOrDefault("")
+
     private data class CatalogBundle(
         val movies: List<MediaItem>,
         val series: List<MediaItem>,
@@ -147,7 +163,7 @@ object CustomLiveStreamApi {
                     ?.let { CustomLiveStreamSession.storeRotatedToken(it) }
                 RawResult(
                     code = response.code,
-                    text = response.body?.string().orEmpty(),
+                    text = readBodyText(response),
                     headers = response.headers,
                 )
             }
@@ -188,6 +204,8 @@ object CustomLiveStreamApi {
     private const val GUEST_FALLBACK_TTL_MS = 12 * 60 * 60 * 1000L
     /** Never run the one-time WebView bootstrap more often than this. Persisted across launches. */
     private const val GUEST_BOOTSTRAP_COOLDOWN_MS = 10 * 60 * 1000L
+    /** Retry delay for the bootstrap when there is no guest session at all to protect. */
+    private const val GUEST_RETRY_BOOTSTRAP_COOLDOWN_MS = 60 * 1000L
     /** Upper bound for one WebView bootstrap; polling usually finishes long before this. */
     private const val GUEST_BOOTSTRAP_TIMEOUT_MS = 30_000L
     private const val GUEST_BOOTSTRAP_POLL_MS = 500L
@@ -754,7 +772,15 @@ object CustomLiveStreamApi {
      */
     private suspend fun bootstrapGuestTokenFromWebView(): String {
         val now = System.currentTimeMillis()
-        if (now - CustomLiveStreamSession.guestBootstrapAt < GUEST_BOOTSTRAP_COOLDOWN_MS) {
+        // The long cooldown protects an existing session from WebView spam. With no
+        // session at all there is nothing to protect: retry every minute so a refused
+        // guest mint cannot leave the plugin without contents until the app restarts.
+        val hasSession = guestTokenCache.isNotBlank() ||
+            CustomLiveStreamSession.savedGuestToken().isNotBlank() ||
+            CustomLiveStreamSession.hasSavedCookies()
+        val cooldown =
+            if (hasSession) GUEST_BOOTSTRAP_COOLDOWN_MS else GUEST_RETRY_BOOTSTRAP_COOLDOWN_MS
+        if (now - CustomLiveStreamSession.guestBootstrapAt < cooldown) {
             Log.i(TAG, "guest auto-create skipped: cooldown")
             return ""
         }
@@ -863,6 +889,10 @@ object CustomLiveStreamApi {
                 "updated=${!updated.isNullOrBlank()} plain=${!plain.isNullOrBlank()} " +
                 "idLen=${deviceId.length}",
         )
+        if ((result?.code ?: 0) >= 400) {
+            // The refusal reason is the only clue when the site stops minting guests.
+            Log.i(TAG, "guest start refused: ${result?.text?.take(160)}")
+        }
         return updated?.takeIf { it.isNotBlank() }
             ?: plain?.takeIf { it.isNotBlank() }
             ?: ""
