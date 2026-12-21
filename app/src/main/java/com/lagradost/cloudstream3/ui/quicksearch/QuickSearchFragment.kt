@@ -268,15 +268,19 @@ class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
             }
 
             override fun onQueryTextChange(newText: String): Boolean {
-                if (isSingleProviderQuickSearch) {
-                    // Search once typing pauses instead of on every keystroke. Firing per
-                    // character cancelled the previous request (and the session it was
-                    // still creating), which made the first search after typing return
-                    // nothing until the plugin was reopened.
+                // Search once typing pauses instead of on every keystroke. Firing per
+                // character cancelled the previous request (and the session it was
+                // still creating), which made the first search after typing return
+                // nothing until the plugin was reopened.
+                // Only inside a plugin context: the global quick bar must not query
+                // every provider after each pause.
+                if (providers != null && newText.length > 1) {
                     autoSearchJob?.cancel()
                     autoSearchJob = ioSafe {
                         delay(300)
-                        search(context, newText, true)
+                        // Providers without quick-search support get the same full
+                        // search Enter would run.
+                        search(context, newText, isSingleProviderQuickSearch)
                     }
                 }
                 return true

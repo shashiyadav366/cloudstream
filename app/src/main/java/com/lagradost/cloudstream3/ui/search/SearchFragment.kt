@@ -3,6 +3,7 @@ package com.lagradost.cloudstream3.ui.search
 import android.app.Activity
 import android.content.Intent
 import android.content.DialogInterface
+import android.graphics.Rect
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.text.Editable
@@ -11,6 +12,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.AbsListView
 import android.widget.ArrayAdapter
@@ -20,6 +22,8 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.SearchView
 import androidx.core.view.isVisible
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.activityViewModels
 import androidx.preference.PreferenceManager
 import androidx.recyclerview.widget.GridLayoutManager
@@ -183,6 +187,17 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
     /** Mode being switched to, so searches typed while enabling NSFW are still allowed. */
     private var nsfwSwitchTargetEnabled = false
 
+    /** Query of the last search that actually ran, so it is never repeated needlessly. */
+    private var lastSearchedQuery: String? = null
+    /** Tracks the on-screen keyboard so closing it can start the search. */
+    private var imeWasVisible = false
+
+    /** Runs the typed query when the input field closes, unless it already ran. */
+    private fun searchWhenInputClosed() {
+        val query = binding?.mainSearch?.query?.toString()
+        if (shouldSearchOnClose(query, lastSearchedQuery)) search(query)
+    }
+
     /**
      * Will filter all providers by preferred media and selectedSearchTypes.
      * If that results in no available providers then only filter
@@ -190,6 +205,7 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
      **/
     fun search(query: String?) {
         if (query == null) return
+        lastSearchedQuery = query
         searchViewModel.clearSuggestions()
         // A new query must not keep showing the previous query's results under the loader.
         (binding?.searchAutofitResults?.adapter as? SearchAdapter)?.submitList(emptyList())
@@ -728,9 +744,37 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
             binding.mainSearch.setOnQueryTextFocusChangeListener { _, hasFocus ->
                 if (!hasFocus) {
                     searchViewModel.clearSuggestions()
+                    // Leaving the input field searches whatever was typed.
+                    searchWhenInputClosed()
                 }
             }
         }
+
+        // Dismissing the keyboard usually keeps focus in the input, so focus loss alone
+        // cannot catch "closed the input field". Search as soon as the keyboard goes away.
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (imeWasVisible && !imeVisible) searchWhenInputClosed()
+            imeWasVisible = imeVisible
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
+
+        // Android 5/5.1 do not dispatch IME insets; detect the keyboard through the
+        // reduced visible window height there. Harmless on newer versions, where the
+        // visible frame does not change with edge-to-edge windows.
+        binding.root.viewTreeObserver.addOnGlobalLayoutListener(
+            object : ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    val frame = Rect()
+                    binding.root.getWindowVisibleDisplayFrame(frame)
+                    val height = binding.root.rootView.height
+                    if (height <= 0) return
+                    val keyboardVisible = height - frame.bottom > height / 5
+                    if (imeWasVisible && !keyboardVisible) searchWhenInputClosed()
+                    imeWasVisible = keyboardVisible
+                }
+            }
+        )
 
 
         binding.mainSearch.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
@@ -1020,3 +1064,10 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
         searchViewModel.updateHistory(isNsfwMode())
     }
 }
+
+/**
+ * Whether closing the input field should run a search: a real query (more than one
+ * character) that has not already been searched.
+ */
+internal fun shouldSearchOnClose(query: String?, lastSearched: String?): Boolean =
+    query != null && query.length > 1 && query != lastSearched
