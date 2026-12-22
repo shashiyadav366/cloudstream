@@ -9,6 +9,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ImageView
 import androidx.appcompat.widget.SearchView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.lifecycle.ViewModelProvider
@@ -43,6 +45,7 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.isRecyclerScrollable
 import com.lagradost.cloudstream3.utils.AppContextUtils.ownShow
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
+import com.lagradost.cloudstream3.utils.UIHelper.getStatusBarHeight
 import com.lagradost.cloudstream3.utils.UIHelper.getSpanCount
 import com.lagradost.cloudstream3.utils.UIHelper.hideKeyboard
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
@@ -143,6 +146,45 @@ class QuickSearchFragment : BaseFragment<QuickSearchBinding>(
     }
 
     override fun onBindingCreated(binding: QuickSearchBinding) {
+        // Pull the search field below the status bar. Applied immediately (not
+        // only on insets dispatch, which may not reach this root) and refreshed
+        // with the real inset when it arrives: whichever is larger wins, so the
+        // field is guaranteed off the top edge (same goal as the other searches).
+        val minimumTopInset = if (isLayout(PHONE)) {
+            maxOf(
+                binding.root.context.getStatusBarHeight(),
+                (24 * binding.root.resources.displayMetrics.density).toInt(),
+            )
+        } else {
+            0
+        }
+        binding.root.setPadding(0, minimumTopInset, 0, 0)
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                bars.left,
+                maxOf(bars.top, minimumTopInset),
+                bars.right,
+                bars.bottom,
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(binding.root)
+        binding.root.post {
+            // Last-resort re-check after attach, in case the first dispatch was
+            // delivered before this listener was registered.
+            if (binding.root.paddingTop < minimumTopInset) {
+                binding.root.setPadding(
+                    binding.root.paddingLeft,
+                    minimumTopInset,
+                    binding.root.paddingRight,
+                    binding.root.paddingBottom,
+                )
+            }
+        }
+
         arguments?.getStringArray(PROVIDER_KEY)?.let {
             providers = it.toSet()
         }

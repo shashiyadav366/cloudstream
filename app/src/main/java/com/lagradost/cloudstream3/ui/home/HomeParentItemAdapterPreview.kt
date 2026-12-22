@@ -10,6 +10,8 @@ import android.widget.ImageView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.SearchView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.lifecycle.LifecycleOwner
@@ -50,13 +52,14 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.setDefaultFocus
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
 import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showOptionSelectStringRes
-import com.lagradost.cloudstream3.utils.UIHelper.fixPaddingStatusbarMargin
-import com.lagradost.cloudstream3.utils.UIHelper.fixPaddingStatusbarView
 import com.lagradost.cloudstream3.utils.UIHelper.populateChips
 import androidx.core.graphics.toColorInt
 import com.lagradost.cloudstream3.ui.setRecycledViewPool
 
 private const val SLIDER_AUTO_SLIDE_INTERVAL_MS = 8_000L
+
+/** Fixed distance from the screen top to the home search/profile row. */
+private const val SEARCH_ROW_TOP_MARGIN_DP = 35
 
 class HomeParentItemAdapterPreview(
     private val viewModel: HomeViewModel,
@@ -367,6 +370,9 @@ private val alternateHeadProfilePicCard: View? =
 private val topPadding: View? =
     itemView.findViewById(R.id.home_padding)
 
+/** Search-row top margin before any status-bar offset, captured at init. */
+private var searchRowInitialTopMargin: Int? = null
+
 private val alternativeAccountPadding: View? =
     itemView.findViewById(R.id.alternative_account_padding)
 
@@ -528,7 +534,31 @@ private val homeNonePadding: View =
                 nextRight = FOCUS_SELF
             )
 
-            fixPaddingStatusbarMargin(topPadding)
+            // Pull the search row below the status bar using the real inset. (The
+            // old status_bar_height dimen can be 0 on newer Android, which left
+            // the field touching the top edge of the screen.) The Home fragment
+            // consumes window insets at its root, so they never dispatch down to
+            // this row — onViewAttachedToWindow() reads them from the window
+            // directly; this listener covers any later dispatch that does arrive.
+            topPadding?.let { searchRow ->
+                // Margin, not padding: this row has a fixed height, so padding
+                // would squeeze and clip its contents instead of pushing the
+                // whole row down (the original fixPaddingStatusbarMargin did
+                // exactly this margin adjustment).
+                val initialTopMargin =
+                    (searchRow.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0
+                searchRowInitialTopMargin = initialTopMargin
+                ViewCompat.setOnApplyWindowInsetsListener(searchRow) { view, insets ->
+                    val topMargin = initialTopMargin +
+                        (SEARCH_ROW_TOP_MARGIN_DP * view.resources.displayMetrics.density).toInt()
+                    (view.layoutParams as? ViewGroup.MarginLayoutParams)?.let { params ->
+                        params.topMargin = topMargin
+                        view.layoutParams = params
+                    }
+                    insets
+                }
+                ViewCompat.requestApplyInsets(searchRow)
+            }
 
             headProfilePicCard?.isGone = isLayout(TV or EMULATOR)
             alternateHeadProfilePicCard?.isGone = isLayout(TV or EMULATOR)
@@ -817,6 +847,22 @@ private val homeNonePadding: View =
         }
 
         fun onViewAttachedToWindow() {
+            // Insets never dispatch down to the search row (the Home fragment
+            // consumes them at its root), so read the status-bar inset directly
+            // from the attached window and pull the row below it.
+            topPadding?.let { searchRow ->
+                fun applyTopMargin() {
+                    val top = (SEARCH_ROW_TOP_MARGIN_DP *
+                        searchRow.resources.displayMetrics.density).toInt()
+                    (searchRow.layoutParams as? ViewGroup.MarginLayoutParams)?.let { params ->
+                        params.topMargin =
+                            (searchRowInitialTopMargin ?: params.topMargin) + top
+                        searchRow.layoutParams = params
+                    }
+                }
+                applyTopMargin()
+                searchRow.post { applyTopMargin() }
+            }
             previewViewpager.registerOnPageChangeCallback(previewCallback)
             previewViewpager.registerOnPageChangeCallback(sliderScrollCallback)
             startAutoSlide()

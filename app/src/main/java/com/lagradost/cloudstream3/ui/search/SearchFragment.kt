@@ -753,6 +753,18 @@ class SearchFragment : BaseFragment<FragmentSearchBinding>(
         // Dismissing the keyboard usually keeps focus in the input, so focus loss alone
         // cannot catch "closed the input field". Search as soon as the keyboard goes away.
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            // This listener replaces the one fixLayout() installed via
+            // fixSystemBarsPadding(), so apply the same bar padding here —
+            // otherwise the search field touches the top edge of the screen.
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                if (isLayout(TV or EMULATOR)) bars.left else view.paddingLeft,
+                bars.top,
+                bars.right,
+                if (isLandscape()) bars.bottom else view.paddingBottom,
+            )
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
             if (imeWasVisible && !imeVisible) searchWhenInputClosed()
             imeWasVisible = imeVisible
