@@ -22,7 +22,6 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.setSourcePlugin
-import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.isLiveStream
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugAssert
@@ -189,19 +188,37 @@ class HomeViewModel : ViewModel() {
     private val _randomItems = MutableLiveData<List<SearchResponse>?>(null)
     val randomItems: LiveData<List<SearchResponse>?> = _randomItems
 
-    private var currentShuffledList: List<SearchResponse> = listOf()
+    /** Shuffled pool the hero preview paginates through. Guarded by [previewLock]. */
+    private var previewPool: List<SearchResponse> = listOf()
 
     private fun autoloadRepo(): APIRepository {
         return APIRepository(apis.withLock { apis.first { it.hasMainPage } })
     }
 
     private val _resumeWatching = MutableLiveData<List<SearchResponse>>()
-    private val _preview = MutableLiveData<Resource<Pair<Boolean, List<LoadResponse>>>>()
-    private val previewResponses = CopyOnWriteArrayList<LoadResponse>()
-    private val previewResponsesAdded = mutableSetOf<String>()
+    private val _previewUiState =
+        MutableLiveData(HomePreviewUiState(isLoading = true))
+    val previewUiState: LiveData<HomePreviewUiState> = _previewUiState
 
     val resumeWatching: LiveData<List<SearchResponse>> = _resumeWatching
-    val preview: LiveData<Resource<Pair<Boolean, List<LoadResponse>>>> = _preview
+
+    /**
+     * Hero-preview state. Every field below is guarded by [previewLock] and only ever
+     * replaced with immutable snapshots — never mutated after publishing — so the
+     * slider, upgrade jobs and pagination can never observe a half-updated list.
+     * [previewGeneration] is bumped whenever a page seeds the preview; upgrade jobs
+     * from an older generation discard their result instead of writing into a newer
+     * provider's slider.
+     */
+    private val previewLock = Any()
+    private var previewPluginItems: List<LoadResponse> = emptyList()
+    private val previewAddedUrls = mutableSetOf<String>()
+    private var previewGeneration = 0L
+    private var previewIsLoading = true
+    private var previewLoadMoreInFlight = false
+    private val previewJobs = mutableListOf<Job>()
+    private var previewLivePluginItems: List<LoadResponse> = emptyList()
+    private var previewCustomLiveItems: List<LoadResponse> = emptyList()
 
     private val _cricketLive = MutableLiveData<List<SearchResponse>>(emptyList())
     val cricketLive: LiveData<List<SearchResponse>> = _cricketLive
@@ -238,6 +255,11 @@ class HomeViewModel : ViewModel() {
         }
         if (_customCricketLive.value?.isNotEmpty() == true) {
             _customCricketLive.postValue(emptyList())
+        }
+        synchronized(previewLock) {
+            previewLivePluginItems = emptyList()
+            previewCustomLiveItems = emptyList()
+            publishPreviewStateLocked()
         }
     }
 
@@ -314,6 +336,14 @@ class HomeViewModel : ViewModel() {
 
                 cricketLiveCachedAt = System.currentTimeMillis()
                 _cricketLive.postValue(cards)
+                // Slider precedence is resolved in one place (buildHomePreviewState);
+                // only matches streaming right now may take over the hero slider.
+                synchronized(previewLock) {
+                    previewLivePluginItems = cards
+                        .filter { LiveEventNotifier.isCurrentlyLive(it) }
+                        .map { it.toHomePreviewLoadResponse() }
+                    publishPreviewStateLocked()
+                }
                 cleanupLiveCards(listOf(fetched.api to cards))
                 context?.let { ctx ->
                     withContext(Dispatchers.IO) {
@@ -348,6 +378,10 @@ class HomeViewModel : ViewModel() {
 
             customCricketCachedAt = System.currentTimeMillis()
             _customCricketLive.postValue(cards)
+            synchronized(previewLock) {
+                previewCustomLiveItems = cards.map { it.toHomePreviewLoadResponse() }
+                publishPreviewStateLocked()
+            }
             // The in-app provider serves every live row (cricket, public events, Live TV,
             // shows, sports) from one home page. This refresh only knows the cricket row,
             // so it must not replace that provider's full card set or prune Continue
@@ -827,38 +861,144 @@ class HomeViewModel : ViewModel() {
         expandAndReturn(name)
     }
 
-    // returns the amount of items added and modifies current
-    private suspend fun updatePreviewResponses(
-        current: MutableList<LoadResponse>,
-        alreadyAdded: MutableSet<String>,
-        shuffledList: List<SearchResponse>,
-        size: Int
-    ): Int {
-        var count = 0
-
-        val addItems = arrayListOf<SearchResponse>()
-        for (searchResponse in shuffledList) {
-            if (!alreadyAdded.contains(searchResponse.url)) {
-                addItems.add(searchResponse)
-                previewResponsesAdded.add(searchResponse.url)
-                if (++count >= size) {
-                    break
-                }
-            }
-        }
-
-        val add = addItems.amap { searchResponse ->
-            repo?.load(searchResponse.url)
-        }.mapNotNull { if (it != null && it is Resource.Success) it.value else null }
-        current.addAll(add)
-        return add.size
+    /** Must be called with [previewLock] held. Posts one immutable merged snapshot. */
+    private fun publishPreviewStateLocked() {
+        _previewUiState.postValue(
+            buildHomePreviewState(
+                pluginItems = previewPluginItems,
+                livePluginItems = previewLivePluginItems,
+                customLiveItems = previewCustomLiveItems,
+                hasMorePluginItems = previewAddedUrls.size < previewPool.size,
+                isLoading = previewIsLoading,
+            )
+        )
     }
 
-    private var addJob: Job? = null
+    private fun cancelPreviewJobsLocked() {
+        previewJobs.forEach { it.cancel() }
+        previewJobs.clear()
+    }
+
+    /**
+     * Replaces the plugin preview with instant items built from cards already on
+     * screen, so the slider paints with the rows instead of after detail requests.
+     * Returns the new generation and the URLs the caller should upgrade in place.
+     */
+    private fun seedInstantPreview(candidates: List<SearchResponse>): Pair<Long, List<String>> {
+        val pool = candidates.distinctBy { it.url }.shuffled()
+        synchronized(previewLock) {
+            previewGeneration++
+            cancelPreviewJobsLocked()
+            previewPool = pool
+            previewAddedUrls.clear()
+            val initial = pool.take(HOME_PREVIEW_INITIAL_COUNT)
+            previewAddedUrls.addAll(initial.map { it.url })
+            previewPluginItems = initial.map { it.toHomePreviewLoadResponse() }
+            previewIsLoading = false
+            previewLoadMoreInFlight = false
+            publishPreviewStateLocked()
+            _randomItems.postValue(pool)
+            return previewGeneration to initial.map { it.url }
+        }
+    }
+
+    /**
+     * Replaces instant items with full detail loads, publishing each completion as it
+     * lands so the first finished item upgrades first. Results from a superseded
+     * generation (new page or provider) are dropped; a failed load keeps the instant
+     * item instead of leaving a gap.
+     */
+    private fun upgradePreviewItems(generation: Long, urls: List<String>) {
+        val currentRepo = repo ?: return
+        urls.forEach { url ->
+            val job = viewModelScope.launchSafe(Dispatchers.IO) {
+                val loaded = (currentRepo.load(url) as? Resource.Success)?.value
+                if (loaded != null) {
+                    applyPreviewUpgrade(generation, url, loaded)
+                } else {
+                    synchronized(previewLock) {
+                        if (generation == previewGeneration) previewLoadMoreInFlight = false
+                    }
+                }
+            }
+            synchronized(previewLock) { previewJobs += job }
+        }
+    }
+
+    private fun applyPreviewUpgrade(
+        generation: Long,
+        requestedUrl: String,
+        loaded: LoadResponse,
+    ) {
+        synchronized(previewLock) {
+            if (generation != previewGeneration) return
+            val index = previewPluginItems.indexOfFirst { it.url == requestedUrl }
+            if (index >= 0) {
+                // Keep the instant poster if the detail load somehow has none.
+                if (loaded.posterUrl == null) {
+                    loaded.posterUrl = previewPluginItems[index].posterUrl
+                }
+                previewPluginItems = previewPluginItems.toMutableList().apply {
+                    this[index] = loaded
+                }
+            }
+            previewLoadMoreInFlight = false
+            publishPreviewStateLocked()
+        }
+    }
+
+    /**
+     * Appends the next pool card instantly, then upgrades it in the background. The
+     * URL is reserved under [previewLock] before any suspension point, so rapid calls
+     * can never request the same item twice.
+     */
     fun loadMoreHomeScrollResponses() {
-        addJob = ioSafe {
-            updatePreviewResponses(previewResponses, previewResponsesAdded, currentShuffledList, 1)
-            _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses))
+        val reserved = synchronized(previewLock) {
+            if (previewLoadMoreInFlight || previewPool.isEmpty()) {
+                null
+            } else {
+                val next = previewPool.firstOrNull { it.url !in previewAddedUrls }
+                if (next == null) {
+                    null
+                } else {
+                    previewAddedUrls += next.url
+                    previewPluginItems =
+                        previewPluginItems + next.toHomePreviewLoadResponse()
+                    previewIsLoading = false
+                    previewLoadMoreInFlight = true
+                    publishPreviewStateLocked()
+                    previewGeneration to next.url
+                }
+            }
+        } ?: return
+        upgradePreviewItems(reserved.first, listOf(reserved.second))
+    }
+
+    /** Shimmer for a load with no cached page to seed from; live cards still win. */
+    private fun setPreviewLoading() {
+        synchronized(previewLock) {
+            previewGeneration++
+            cancelPreviewJobsLocked()
+            previewPluginItems = emptyList()
+            previewPool = emptyList()
+            previewAddedUrls.clear()
+            previewLoadMoreInFlight = false
+            previewIsLoading = true
+            publishPreviewStateLocked()
+        }
+    }
+
+    /** Terminal empty state: no homepage, or a load failed with nothing cached. */
+    private fun publishPreviewFailure() {
+        synchronized(previewLock) {
+            previewGeneration++
+            cancelPreviewJobsLocked()
+            previewPluginItems = emptyList()
+            previewPool = emptyList()
+            previewAddedUrls.clear()
+            previewLoadMoreInFlight = false
+            previewIsLoading = false
+            publishPreviewStateLocked()
         }
     }
 
@@ -885,16 +1025,20 @@ class HomeViewModel : ViewModel() {
      * moment later, after the rows are already on screen.
      */
     /**
-     * Cached rows do not include hero preview pages, so when the refresh fails
-     * there is nothing to show in the slider. Clear the Loading state explicitly
-     * instead of leaving the shimmer running forever.
+     * The refresh failed, but the cached page already seeded instant preview items in
+     * [renderHome]. Keep showing those instead of hiding the slider; only a cache
+     * with no cards at all falls through to the empty state.
      */
     private fun publishCachedFallbackPreview() {
-        previewResponses.clear()
-        previewResponsesAdded.clear()
-        currentShuffledList = emptyList()
-        _randomItems.postValue(emptyList())
-        _preview.postValue(Resource.Failure(false, "Using saved homepage"))
+        synchronized(previewLock) {
+            if (previewPluginItems.isEmpty()) {
+                previewPool = emptyList()
+                previewAddedUrls.clear()
+                _randomItems.postValue(emptyList())
+            }
+            previewIsLoading = false
+            publishPreviewStateLocked()
+        }
     }
 
     private suspend fun renderHome(
@@ -952,45 +1096,18 @@ class HomeViewModel : ViewModel() {
             // screen look empty on a cold start.
             publishPageSnapshot()
 
+            // Seed the slider from the top cards of each row (the featured items a
+            // plugin puts first), so it paints immediately — from cache on a cold
+            // start, from the fresh page otherwise. Cached seeds are not upgraded:
+            // the fresh response that follows re-seeds and upgrades them in place.
+            val previewCandidates = rendered.values.flatMap {
+                it.list.list.take(HOME_PREVIEW_CANDIDATES_PER_ROW)
+            }
+            val (previewGeneration, initialUrls) = seedInstantPreview(previewCandidates)
+
             if (fromCache) return
 
-            val items = loadedValue.mapNotNull { it?.items }.flatten()
-
-            previewResponses.clear()
-            previewResponsesAdded.clear()
-
-            if (items.isNotEmpty()) {
-                val currentList =
-                    items.shuffled().filter { it.list.isNotEmpty() }
-                        .flatMap { it.list }
-                        .distinctBy { it.url }.toList()
-
-                if (currentList.isNotEmpty()) {
-                    val randomItems =
-                        ctx?.filterSearchResultByFilmQuality(currentList.shuffled())
-                            ?: currentList.shuffled()
-
-                    updatePreviewResponses(
-                        previewResponses,
-                        previewResponsesAdded,
-                        randomItems,
-                        3
-                    )
-
-                    _randomItems.postValue(randomItems)
-                    currentShuffledList = randomItems
-                }
-            }
-            if (previewResponses.isEmpty()) {
-                _preview.postValue(
-                    Resource.Failure(
-                        false,
-                        "No homepage responses"
-                    )
-                )
-            } else {
-                _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses))
-            }
+            upgradePreviewItems(previewGeneration, initialUrls)
             // The original cards are now known: prune live entries from this
             // plugin that it no longer serves.
             loadResumeWatching()
@@ -1020,13 +1137,10 @@ class HomeViewModel : ViewModel() {
         if (repo?.hasMainPage != true) {
             if (!silent) {
                 _page.postValue(Resource.Success(emptyMap()))
-                _preview.postValue(Resource.Failure(false, "No homepage"))
+                publishPreviewFailure()
             }
             return@ioSafe
         }
-
-        // cancel the current preview expand as that is no longer relevant
-        addJob?.cancel()
 
         // Hidden categories are skipped before the provider request when its
         // main page is declared as named entries. This saves both network
@@ -1065,12 +1179,12 @@ class HomeViewModel : ViewModel() {
             // looking at. Only the merged result is published below, so a retry
             // cannot blank the home screen or restart the shimmer.
         } else if (useCacheImmediately && cachedValue != null) {
-            // Rows appear immediately; the request below refreshes them behind.
+            // Rows (and the instant slider seeded from them) appear immediately; the
+            // request below refreshes them behind.
             renderHome(api, cachedValue, hiddenNormalized, fromCache = true)
-            _preview.postValue(Resource.Loading())
         } else {
             _page.postValue(Resource.Loading())
-            _preview.postValue(Resource.Loading())
+            setPreviewLoading()
         }
 
         when (val data = repo?.getMainPage(1, null, skipCategory)) {
@@ -1116,8 +1230,8 @@ class HomeViewModel : ViewModel() {
                 }
 
                 // A response with no cards but known cards on screen is a failed
-                // refresh: keep the current rows and do not load a hero preview
-                // from stale cards.
+                // refresh: keep the current rows (and their instant slider seed);
+                // publishCachedFallbackPreview below keeps that seed on screen.
                 val isCacheOnly = !freshHasCards && hasCards
                 renderHome(api, mergedValue, hiddenNormalized, fromCache = isCacheOnly)
                 if (isCacheOnly && !silent) publishCachedFallbackPreview()
@@ -1153,8 +1267,7 @@ class HomeViewModel : ViewModel() {
                     else -> {
                         @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
                         _page.postValue(data!!)
-                        @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                        _preview.postValue(data!!)
+                        publishPreviewFailure()
                     }
                 }
             }

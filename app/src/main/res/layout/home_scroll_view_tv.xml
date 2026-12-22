@@ -6,12 +6,34 @@
     android:background="?attr/primaryGrayBackground"
     android:layout_height="match_parent">
 
-    <com.lagradost.cloudstream3.utils.PercentageCropImageView
-        android:id="@+id/home_scroll_preview"
+    <!-- Flat ambient fill in this card's own dominant image color (set from the
+         adapter). Solid color: no shimmer while the page slides. -->
+    <View
+        android:id="@+id/home_scroll_preview_ambient"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:scaleType="matrix"
-        app:cropYCenterOffsetPct="0.20"
+        android:background="?attr/primaryGrayBackground" />
+
+    <!-- Blurred copy of the same image (GPU RenderEffect, set by the adapter). -->
+    <ImageView
+        android:id="@+id/home_scroll_preview_blur"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="centerCrop"
+        tools:src="@drawable/example_poster" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:alpha="0.25"
+        android:background="@android:color/black" />
+
+    <!-- The full card art, never cropped, whatever the TV slot aspect is. -->
+    <com.lagradost.cloudstream3.ui.home.SliderArtImageView
+        android:id="@+id/home_scroll_preview_foreground"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitCenter"
         tools:src="@drawable/example_poster" />
 
     <View

@@ -26,11 +26,8 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.SearchResponse
-import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.databinding.FragmentHomeHeadBinding
 import com.lagradost.cloudstream3.databinding.FragmentHomeHeadTvBinding
-import com.lagradost.cloudstream3.getSourcePlugin
-import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugException
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.observe
@@ -40,7 +37,6 @@ import com.lagradost.cloudstream3.ui.account.AccountHelper.showAccountSelectLine
 import com.lagradost.cloudstream3.ui.account.AccountViewModel
 import com.lagradost.cloudstream3.ui.result.FOCUS_SELF
 import com.lagradost.cloudstream3.ui.result.ResultFragment.bindLogo
-import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.START_ACTION_RESUME_LATEST
 import com.lagradost.cloudstream3.ui.result.setLinearListLayout
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
@@ -60,7 +56,7 @@ import com.lagradost.cloudstream3.utils.UIHelper.populateChips
 import androidx.core.graphics.toColorInt
 import com.lagradost.cloudstream3.ui.setRecycledViewPool
 
-private const val SLIDER_AUTO_SLIDE_INTERVAL_MS = 5_000L
+private const val SLIDER_AUTO_SLIDE_INTERVAL_MS = 8_000L
 
 class HomeParentItemAdapterPreview(
     private val viewModel: HomeViewModel,
@@ -142,9 +138,7 @@ class HomeParentItemAdapterPreview(
             )
         }
 
-        private var latestPreview: Resource<Pair<Boolean, List<LoadResponse>>>? = null
-        private var livePreviewItems: List<LoadResponse> = emptyList()
-        private var customLivePreviewItems: List<LoadResponse> = emptyList()
+        /** Whether the slider currently shows live cricket; switching resets to the first item. */
         private var showingLivePreview = false
 
         private fun moveSlider(offset: Int) {
@@ -152,15 +146,34 @@ class HomeParentItemAdapterPreview(
             if (count <= 1) return
             val next = (previewViewpager.currentItem + offset).coerceIn(0, count - 1)
             if (next != previewViewpager.currentItem) {
+                // Smooth swipe transition, full card to full card. Safe now that
+                // the peeking transformer is gone and slider updates are deferred
+                // until the pager settles, so it cannot freeze halfway.
                 previewViewpager.setCurrentItem(next, true)
             }
         }
 
+        /** The next page's art is loaded, so sliding to it shows a full image. */
+        private fun nextSlideIsReady(): Boolean {
+            val next = previewViewpager.currentItem + 1
+            val item = previewAdapter.getItemOrNull(next) ?: return true
+            return previewAdapter.isArtLoaded(item.backgroundPosterUrl ?: item.posterUrl)
+        }
+
         private val autoSlideRunnable = object : Runnable {
             override fun run() {
-                moveSlider(1)
+                // Never move the slider while the user is interacting with it
+                // (dragging or settling after a swipe/fling), and never slide to
+                // a page whose image is still loading: that shows half an image
+                // stuck at the side. Wait in short steps until it is ready.
+                val idle = sliderScrollState == ViewPager2.SCROLL_STATE_IDLE
+                val ready = idle && nextSlideIsReady()
+                if (ready) moveSlider(1)
                 if (itemView.isAttachedToWindow) {
-                    itemView.postDelayed(this, SLIDER_AUTO_SLIDE_INTERVAL_MS)
+                    itemView.postDelayed(
+                        this,
+                        if (ready) SLIDER_AUTO_SLIDE_INTERVAL_MS else 750L,
+                    )
                 }
             }
         }
@@ -319,6 +332,10 @@ private val previewViewpager: ViewPager2 =
 private val previewViewpagerText: ViewGroup =
     itemView.findViewById(R.id.home_preview_viewpager_text)
 
+/** Play/Info buttons row overlaid on the phone slider. Absent (null) on TV. */
+private val previewTitleHolder: View? =
+    itemView.findViewById(R.id.home_preview_title_holder)
+
 // private val previewHeader: FrameLayout = itemView.findViewById(R.id.home_preview)
 private val resumeHolder: View =
     itemView.findViewById(R.id.home_watch_holder)
@@ -401,7 +418,7 @@ private val homeNonePadding: View =
                     homePreviewCast.isVisible = false
                 }
 
-                homePreviewText.text = item.name.html()
+                homePreviewText.text = cleanSliderTitle(item.name).html()
                 populateChips(
                     homePreviewTags,
                     item.tags?.take(6) ?: emptyList(),
@@ -449,6 +466,33 @@ private val homeNonePadding: View =
             }
         }
 
+        private var sliderScrollState = ViewPager2.SCROLL_STATE_IDLE
+        private var pendingSliderState: HomePreviewUiState? = null
+
+        /**
+         * Defers slider list updates until the pager is idle. Applying a new list (or
+         * jumping to a centered position) mid-swipe/settle can freeze the pager with
+         * a card half on screen; the pending state applies as soon as it settles.
+         */
+        private val sliderScrollCallback: ViewPager2.OnPageChangeCallback =
+            object : ViewPager2.OnPageChangeCallback() {
+                override fun onPageScrollStateChanged(state: Int) {
+                    sliderScrollState = state
+                    // While the user is dragging, auto-slide pauses; once settled it
+                    // resumes with a full interval instead of firing mid-interaction.
+                    if (state == ViewPager2.SCROLL_STATE_DRAGGING) {
+                        stopAutoSlide()
+                    }
+                    if (state == ViewPager2.SCROLL_STATE_IDLE) {
+                        startAutoSlide()
+                        pendingSliderState?.let { pending ->
+                            pendingSliderState = null
+                            showSlider(pending)
+                        }
+                    }
+                }
+            }
+
         private val previewCallback: ViewPager2.OnPageChangeCallback =
             object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
@@ -465,11 +509,12 @@ private val homeNonePadding: View =
         fun onViewDetachedFromWindow() {
             stopAutoSlide()
             previewViewpager.unregisterOnPageChangeCallback(previewCallback)
+            previewViewpager.unregisterOnPageChangeCallback(sliderScrollCallback)
         }
 
         init {
-            previewViewpager.setPageTransformer(HomeScrollTransformer())
-
+            // No page transformer: the previous padding effect let the next card
+            // peek at half width while the current card was at rest.
             previewViewpager.adapter = previewAdapter
             resumeRecyclerView.adapter = resumeAdapter
             cricketRecyclerView.adapter = cricketAdapter
@@ -560,6 +605,7 @@ private val homeNonePadding: View =
                 homePreviewHiddenNextFocus.setOnFocusChangeListener { _, hasFocus ->
                     if (!hasFocus) return@setOnFocusChangeListener
                     moveSlider(1)
+                    startAutoSlide()
                     homePreviewInfoBtt.requestFocus()
                 }
 
@@ -593,59 +639,49 @@ private val homeNonePadding: View =
             }
         }
 
-        private fun SearchResponse.toSliderResponse(): LoadResponse =
-            ResultViewModel2.LoadResponseFromSearch(
-                name = name,
-                url = url,
-                apiName = apiName,
-                type = type ?: TvType.Live,
-                posterUrl = posterUrl,
-                score = score,
-                posterHeaders = posterHeaders,
-                id = id,
-                sourcePlugin = getSourcePlugin(),
-            )
-
-        private fun updatePreview(preview: Resource<Pair<Boolean, List<LoadResponse>>>) {
-            latestPreview = preview
-            renderSlider()
-        }
-
-        private fun renderSlider() {
-            val liveItems = (livePreviewItems + customLivePreviewItems)
-                .distinctBy { it.url }
-            if (liveItems.isNotEmpty()) {
-                showSlider(Resource.Success(false to liveItems), isLive = true)
-            } else {
-                latestPreview?.let { showSlider(it, isLive = false) }
+        /**
+         * Renders one already-merged snapshot from HomeViewModel: live cricket when
+         * present, otherwise the plugin preview. This holder only binds views and
+         * preserves the current page across in-place upgrades of the same list.
+         */
+        private fun showSlider(state: HomePreviewUiState) {
+            if (state.items.isNotEmpty() &&
+                sliderScrollState != ViewPager2.SCROLL_STATE_IDLE
+            ) {
+                // Pager is mid-swipe/settle: applying now could freeze a half card.
+                pendingSliderState = state
+                return
             }
-        }
-
-        private fun showSlider(
-            preview: Resource<Pair<Boolean, List<LoadResponse>>>,
-            isLive: Boolean,
-        ) {
-            val resetToFirst = showingLivePreview != isLive
-            if (resetToFirst) {
-                showingLivePreview = isLive
+            val resetToFirst = showingLivePreview != state.isLive
+            showingLivePreview = state.isLive
+            // The slider space is permanent: the phone 500dp frame and the TV 400dp
+            // card stay visible in every state — loading, empty or showing items —
+            // so the rows below never jump when the slider loads, fails or is empty.
+            // Only the contents change. The search/profile row inside the frame
+            // already carries the status-bar margin, and the alternate profile row
+            // below the frame is redundant while the frame exists.
+            homeNonePadding.apply {
+                val params = layoutParams
+                params.height = 0
+                layoutParams = params
             }
-            if (preview is Resource.Success) {
-                homeNonePadding.apply {
-                    val params = layoutParams
-                    params.height = 0
-                    layoutParams = params
-                }
-            } else fixPaddingStatusbarView(homeNonePadding)
+            if (binding is FragmentHomeHeadBinding) {
+                previewViewpagerText.isVisible = true
+            }
+            alternativeAccountPadding?.isVisible = false
+            (binding as? FragmentHomeHeadTvBinding)?.apply {
+                homePreviewInfoBtt.isVisible = true
+            }
 
-            when (preview) {
-                is Resource.Success -> {
+            when {
+                state.items.isNotEmpty() -> {
                     homePreviewShimmer?.stopShimmer()
                     homePreviewShimmer?.isGone = true
-                    val items = preview.value.second
+                    val items = state.items
                     val previousPosition =
                         previewAdapter.realPosition(previewViewpager.currentItem)
                     previewAdapter.submitList(items)
-                    previewAdapter.hasMoreItems = preview.value.first && !isLive
+                    previewAdapter.hasMoreItems = state.hasMore
                     /*if (!.setItems(
                             preview.value.second,
                             preview.value.first
@@ -663,6 +699,7 @@ private val homeNonePadding: View =
 
                     previewViewpager.isVisible = true
                     previewViewpagerText.isVisible = true
+                    previewTitleHolder?.isVisible = true
                     alternativeAccountPadding?.isVisible = false
                     (binding as? FragmentHomeHeadTvBinding)?.apply {
                         homePreviewInfoBtt.isVisible = true
@@ -682,25 +719,36 @@ private val homeNonePadding: View =
                     }
                 }
 
-                is Resource.Loading -> {
+                state.isLoading -> {
                     previewViewpager.isGone = true
-                    previewViewpagerText.isGone = true
+                    // Phone: home_preview_viewpager_text is the outer 500dp frame and
+                    // stays visible around the shimmer. TV: it is the text overlay
+                    // inside the always-visible 400dp card, so only that hides.
+                    if (binding is FragmentHomeHeadTvBinding) {
+                        previewViewpagerText.isGone = true
+                        binding.homePreviewInfoBtt.setOnClickListener(null)
+                    }
+                    previewTitleHolder?.isGone = true
                     homePreviewShimmer?.isVisible = true
                     homePreviewShimmer?.startShimmer()
                 }
 
                 else -> {
+                    // No items (yet): keep the blank slider space reserved instead of
+                    // collapsing it and shifting every row below it up.
                     homePreviewShimmer?.stopShimmer()
                     homePreviewShimmer?.isGone = true
                     previewAdapter.submitList(listOf())
                     previewViewpager.setCurrentItem(0, false)
                     previewViewpager.isVisible = false
-                    previewViewpagerText.isVisible = false
-                    alternativeAccountPadding?.isVisible = true
-                    (binding as? FragmentHomeHeadTvBinding)?.apply {
-                        homePreviewInfoBtt.isVisible = false
+                    if (binding is FragmentHomeHeadTvBinding) {
+                        previewViewpagerText.isGone = true
+                        binding.homePreviewInfoBtt.setOnClickListener(null)
                     }
-                    //previewHeader.isVisible = false
+                    previewTitleHolder?.isGone = true
+                    (binding as? FragmentHomeHeadTvBinding)?.apply {
+                        homePreviewInfoBtt.isVisible = true
+                    }
                 }
             }
         }
@@ -710,13 +758,8 @@ private val homeNonePadding: View =
             cricketHolder.isVisible = show
             cricketAdapter.submitList(matches)
 
-            // Only matches that are streaming right now go in the hero slider. The row
-            // keeps today's scheduled events too. Clearing the live list falls back to
-            // the provider preview that is kept in latestPreview.
-            livePreviewItems = matches
-                .filter { LiveEventNotifier.isCurrentlyLive(it) }
-                .map { it.toSliderResponse() }
-            renderSlider()
+            // The row keeps today's scheduled events; only matches streaming right
+            // now enter the slider, which HomeViewModel merges via previewUiState.
 
             val cricketTitle =
                 (binding as? FragmentHomeHeadBinding)?.homeCricketParentItemTitle
@@ -742,16 +785,6 @@ private val homeNonePadding: View =
                     R.id.home_child_recyclerview
                 }
             }
-        }
-
-        /**
-         * Custom Live Stream cards are already live-only, so they join the slider
-         * without the PlayFy/Cricify live schedule check. The Cricket Live row stays
-         * unchanged; this only feeds the hero preview.
-         */
-        private fun updateCustomCricketLive(matches: List<SearchResponse>) {
-            customLivePreviewItems = matches.map { it.toSliderResponse() }
-            renderSlider()
         }
 
         private fun updateResume(resumeWatching: List<SearchResponse>) {
@@ -785,11 +818,12 @@ private val homeNonePadding: View =
 
         fun onViewAttachedToWindow() {
             previewViewpager.registerOnPageChangeCallback(previewCallback)
+            previewViewpager.registerOnPageChangeCallback(sliderScrollCallback)
             startAutoSlide()
 
             previewViewpager.apply {
-                observe(viewModel.preview) {
-                    updatePreview(it)
+                observe(viewModel.previewUiState) {
+                    showSlider(it)
                 }
                 /*if (binding is FragmentHomeHeadTvBinding) {
                     observe(viewModel.apiName) { name ->
@@ -802,9 +836,6 @@ private val homeNonePadding: View =
                 }
                 observe(viewModel.cricketLive) {
                     updateCricketLive(it)
-                }
-                observe(viewModel.customCricketLive) {
-                    updateCustomCricketLive(it)
                 }
             }
         }

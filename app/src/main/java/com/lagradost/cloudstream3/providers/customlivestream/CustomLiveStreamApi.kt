@@ -212,7 +212,9 @@ object CustomLiveStreamApi {
     private const val GUEST_BOOTSTRAP_POLL_ATTEMPTS = 60
 
     private const val MAIN = "https://www.hotstar.com"
-    private const val IMAGE_BASE = "https://img10.hotstar.com/image/upload/f_auto,q_auto,w_640"
+    // w_1920 instead of w_640: the same images feed the full-size home slider,
+    // where a 640px cap looked blurry on tablet/TV screens.
+    private const val IMAGE_BASE = "https://img10.hotstar.com/image/upload/f_auto,q_auto,w_1920"
     private const val SPORTS_PAGE_API =
         "$MAIN/api/internal/bff/v2/slugs/in/sports"
     private const val SPORTS_SLUGS_API =
