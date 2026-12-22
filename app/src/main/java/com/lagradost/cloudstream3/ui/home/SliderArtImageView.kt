@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.home
 
 import android.content.Context
 import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.util.AttributeSet
 import androidx.appcompat.widget.AppCompatImageView
@@ -33,6 +34,19 @@ class SliderArtImageView @JvmOverloads constructor(
     /** Fraction of the slot height kept clear at the bottom when filling. */
     var bottomReserveFraction: Float = 0f
 
+    /**
+     * When set, decides "wide slot" from the device instead of the view bounds:
+     * the result hero is wider than tall on phones in dp, but the slider on the
+     * same device treats vertical art as the matching orientation.
+     */
+    var forceSlotWide: Boolean? = null
+
+    /** Visible part of the artwork in view coordinates (empty until laid out). */
+    val visibleArtRect: RectF = RectF()
+
+    /** Invoked whenever the art rect changes (size change/rotation), never animated. */
+    var onArtRectChanged: (() -> Unit)? = null
+
     private fun computeMatrix() {
         val d: Drawable = drawable ?: return
         val vw = width.toFloat()
@@ -41,10 +55,20 @@ class SliderArtImageView @JvmOverloads constructor(
         val dh = d.intrinsicHeight.toFloat()
         if (vw <= 0f || vh <= 0f || dw <= 0f || dh <= 0f) return
 
-        val slotWide = vw >= vh
+        val slotWide = forceSlotWide ?: (vw >= vh)
         val imageWide = dw >= dh
         if (slotWide != imageWide) {
             if (scaleType != ScaleType.FIT_CENTER) scaleType = ScaleType.FIT_CENTER
+            val fit = minOf(vw / dw, vh / dh)
+            val fdx = (vw - dw * fit) / 2f
+            val fdy = (vh - dh * fit) / 2f
+            visibleArtRect.set(
+                fdx.coerceAtLeast(0f),
+                fdy.coerceAtLeast(0f),
+                (fdx + dw * fit).coerceAtMost(vw),
+                (fdy + dh * fit).coerceAtMost(vh),
+            )
+            onArtRectChanged?.invoke()
             return
         }
 
@@ -63,6 +87,13 @@ class SliderArtImageView @JvmOverloads constructor(
             setScale(scale, scale)
             postTranslate(dx, dy)
         }
+        visibleArtRect.set(
+            dx.coerceAtLeast(0f),
+            dy.coerceAtLeast(0f),
+            (dx + dw * scale).coerceAtMost(vw),
+            (dy + dh * scale).coerceAtMost(vh),
+        )
+        onArtRectChanged?.invoke()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

@@ -5,6 +5,9 @@ import android.app.Dialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Rect
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -910,6 +913,11 @@ open class ResultFragmentPhone : BaseFragment<FragmentResultSwipeBinding>(
                             )
                         }
                     }
+                    // Same orientation rule as the home slider: on phones
+                    // vertical art fills (horizontal is centered with blur),
+                    // while tablets (600dp+) count as wide like TV.
+                    resultPosterBackground.forceSlotWide =
+                        resources.configuration.screenWidthDp >= 600
                     resultPosterBackground.loadImage(
                         d.posterBackgroundImage,
                         headers = d.posterHeaders
@@ -919,6 +927,21 @@ open class ResultFragmentPhone : BaseFragment<FragmentResultSwipeBinding>(
                                 context ?: return@error null,
                                 R.drawable.default_cover
                             )
+                        }
+                    }
+                    resultPosterBackgroundBlur.apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            isVisible = true
+                            setRenderEffect(
+                                RenderEffect.createBlurEffect(
+                                    24f * resources.displayMetrics.density,
+                                    24f * resources.displayMetrics.density,
+                                    Shader.TileMode.CLAMP,
+                                )
+                            )
+                            loadImage(d.posterBackgroundImage, headers = d.posterHeaders)
+                        } else {
+                            isVisible = false
                         }
                     }
 

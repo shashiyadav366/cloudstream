@@ -33,4 +33,8 @@
     <dimen name="continue_watching_progress_size">25dp</dimen>
     <dimen name="circular_progress_thickness">2dp</dimen>
     <dimen name="download_header_progress_size">35dp</dimen>
+    <dimen name="result_hero_height">350dp</dimen>
+    <dimen name="live_dot_size">8dp</dimen>
+    <dimen name="live_dot_gap">4dp</dimen>
+    <dimen name="live_dot_text">12sp</dimen>
 </resources>

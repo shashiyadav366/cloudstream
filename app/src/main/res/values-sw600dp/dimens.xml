@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tablets get a taller hero so horizontal artwork shows properly. -->
+    <dimen name="result_hero_height">400dp</dimen>
+    <dimen name="live_dot_size">14dp</dimen>
+    <dimen name="live_dot_gap">8dp</dimen>
+    <dimen name="live_dot_text">22sp</dimen>
+</resources>

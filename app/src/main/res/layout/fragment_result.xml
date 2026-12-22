@@ -269,7 +269,7 @@
                 <FrameLayout
                     android:id="@+id/result_top_holder"
                     android:layout_width="match_parent"
-                    android:layout_height="200dp">
+                    android:layout_height="@dimen/result_hero_height">
 
                     <FrameLayout
                         android:id="@+id/result_smallscreen_holder"
@@ -287,11 +287,21 @@
                         android:layout_width="match_parent"
                         android:layout_height="match_parent">
 
+                        <!-- Blurred copy behind the uncropped art when the card
+                             orientation does not match the slot (slider logic). -->
                         <ImageView
-                            android:id="@+id/result_poster_background"
+                            android:id="@+id/result_poster_background_blur"
                             android:layout_width="match_parent"
                             android:layout_height="match_parent"
                             android:scaleType="centerCrop" />
+
+                        <!-- Same orientation handling as the home slider: fills the
+                             hero when the image matches, otherwise shows it whole. -->
+                        <com.lagradost.cloudstream3.ui.home.SliderArtImageView
+                            android:id="@+id/result_poster_background"
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:scaleType="fitCenter" />
 
                         <View
                             android:layout_width="match_parent"

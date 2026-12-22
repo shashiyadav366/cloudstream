@@ -1,11 +1,14 @@
 package com.lagradost.cloudstream3.ui.home
 
+import android.widget.TextView
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.getSourcePlugin
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 
 /** Number of hero items shown as soon as a home page (cached or fresh) is known. */
@@ -60,6 +63,25 @@ fun buildHomePreviewState(
         hasMore = liveItems.isEmpty() && hasMorePluginItems && items.isNotEmpty(),
         isLoading = isLoading && items.isEmpty(),
     )
+}
+
+/** Shows or clears the small red live dot in front of a slider title. */
+fun TextView.setLiveDotIndicator(show: Boolean) {
+    setCompoundDrawablesWithIntrinsicBounds(
+        if (show) R.drawable.bg_live_dot_red else 0, 0, 0, 0
+    )
+    // One alphabet (space) gap between the dot and the title.
+    compoundDrawablePadding = paint.measureText(" ").toInt().coerceAtLeast(1)
+}
+
+/**
+ * True for the in-app live provider's cricket and sports cards, which are shown
+ * with a red live dot in front of their title (matching their row cards).
+ */
+fun LoadResponse.isLiveDotCard(): Boolean {
+    if (apiName != CustomLiveStreamApi.SOURCE) return false
+    val path = url.lowercase()
+    return "/cricket/" in path || "/sports/" in path
 }
 
 /**

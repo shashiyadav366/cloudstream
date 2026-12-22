@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same 6dp oval as bg_card_status_dot, pre-tinted with the live red used by
+     the PlayFy/Cricify cards (#FFFF4438), for slider and card titles. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="#FFFF4438" />
+    <size
+        android:width="6dp"
+        android:height="6dp" />
+</shape>

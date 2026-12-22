@@ -4,10 +4,17 @@ import android.content.Context
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ImageSpan
 import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.preference.PreferenceManager
 import androidx.viewbinding.ViewBinding
 import com.lagradost.cloudstream3.CardBadgeSearchResponse
+import com.lagradost.cloudstream3.LiveSearchResponse
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.databinding.HomeRemoveGridBinding
@@ -260,12 +267,33 @@ open class HomeChildItemAdapter(
             nextFocusUp,
             nextFocusDown
         )
-        if (item is CardBadgeSearchResponse) {
+        // Badge cards and the in-app live provider's cricket/sports cards share
+        // the same in-card overlay (● LIVE), so they share the same scaling.
+        val isLiveDotCard = item is LiveSearchResponse &&
+            item.apiName == CustomLiveStreamApi.SOURCE &&
+            (item.url.contains("/cricket/", true) || item.url.contains("/sports/", true))
+        if (item is CardBadgeSearchResponse || isLiveDotCard) {
             val density = holder.itemView.resources.displayMetrics.density
-            SearchResultBuilder.scalePublicCard(
-                holder.itemView,
-                SearchResultBuilder.getPublicCardScale(setWidth, setHeight, density),
-            )
+            val scale = SearchResultBuilder.getPublicCardScale(setWidth, setHeight, density)
+            SearchResultBuilder.scalePublicCard(holder.itemView, scale)
+            if (isLiveDotCard) {
+                // Inline dot before the name (like the slider title). The title
+                // TextView is centered and match_parent, so an ImageSpan keeps
+                // dot and name together instead of pinning the dot to the edge.
+                val title = holder.itemView.findViewById<TextView>(R.id.imageText)
+                val dot = ContextCompat.getDrawable(
+                    holder.itemView.context,
+                    R.drawable.bg_live_dot_red,
+                )?.mutate()
+                if (title != null && dot != null) {
+                    val size = (6f * scale * density).roundToInt().coerceAtLeast(1)
+                    dot.setBounds(0, 0, size, size)
+                    title.text = SpannableStringBuilder()
+                        .append(" ", ImageSpan(dot, ImageSpan.ALIGN_CENTER), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        .append(" ")
+                        .append(item.name)
+                }
+            }
         }
 
         holder.itemView.tag = position

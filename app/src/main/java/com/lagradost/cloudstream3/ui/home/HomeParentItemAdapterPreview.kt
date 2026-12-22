@@ -425,6 +425,7 @@ private val homeNonePadding: View =
                 }
 
                 homePreviewText.text = cleanSliderTitle(item.name).html()
+                homePreviewText.setLiveDotIndicator(item.isLiveDotCard())
                 populateChips(
                     homePreviewTags,
                     item.tags?.take(6) ?: emptyList(),

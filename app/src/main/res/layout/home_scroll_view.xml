@@ -39,6 +39,40 @@
         android:scaleType="fitCenter"
         tools:src="@drawable/example_poster" />
 
+    <!-- ● LIVE badge for live cricket/sports cards, same look as the row thumbnails.
+         Sits below the search/profile row that overlays the top of the slider. -->
+    <LinearLayout
+        android:id="@+id/home_scroll_preview_live"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="0dp"
+        android:layout_marginTop="0dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone"
+        tools:visibility="visible">
+
+        <View
+            android:layout_width="@dimen/live_dot_size"
+            android:layout_height="@dimen/live_dot_size"
+            android:background="@drawable/bg_live_dot_red" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="0dp"
+            android:shadowColor="#CC000000"
+            android:shadowDx="0.5"
+            android:shadowDy="0.5"
+            android:shadowRadius="2"
+            android:text="LIVE"
+            android:textAllCaps="true"
+            android:textColor="@color/white"
+            android:textSize="@dimen/live_dot_text"
+            android:textStyle="bold" />
+    </LinearLayout>
+
     <View
         android:id="@+id/title_shadow_top"
         android:layout_width="match_parent"
