@@ -967,10 +967,109 @@ object DataStoreHelper {
         }
     }
 
+    /** Title identity used to recognize the same card saved under a rotating provider URL. */
+    fun normalizedResumeTitle(name: String?): String =
+        name?.trim()?.lowercase()?.replace(Regex("\\s+"), " ") ?: ""
+
+    private fun resumeHeaderFor(
+        parentId: Int?,
+        sourcePlugin: String?,
+    ): DownloadObjects.DownloadHeaderCached? {
+        val key = headerCacheKey(parentId, sourcePlugin)
+        return getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE, key)
+            ?: getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE_BACKUP, key)
+            ?: parentId?.toString()?.let { plainId ->
+                getKey<DownloadObjects.DownloadHeaderCached>(
+                    DOWNLOAD_HEADER_CACHE_BACKUP, plainId
+                )
+            }
+    }
+
+    private fun isSameResumeTitle(
+        first: DownloadObjects.DownloadHeaderCached,
+        second: DownloadObjects.DownloadHeaderCached,
+    ): Boolean {
+        if (first.apiName != second.apiName) return false
+        val firstTitle = normalizedResumeTitle(first.name)
+        if (firstTitle.isBlank() || firstTitle != normalizedResumeTitle(second.name)) return false
+        // Same title + provider + poster is the same card; a different poster means a
+        // different edition/remake, unless one side has no poster to compare.
+        val firstPoster = first.poster?.takeIf { it.isNotBlank() }
+        val secondPoster = second.poster?.takeIf { it.isNotBlank() }
+        return firstPoster == null || secondPoster == null || firstPoster == secondPoster
+    }
+
+    /**
+     * Replaces a saved entry with a freshly resolved one under its new id: some
+     * providers rotate the mirror host and page/stream token (e.g. MovieLinkBD), so
+     * the same title ends up saved under a new parent id with a new playable link
+     * while the old entry's link is dead. The watch position is carried over to the
+     * new id, the old entry/header are removed, and any other saved copy of the
+     * same title from the same plugin is dropped so no duplicate card remains.
+     */
+    fun migrateResumeWatchingToFreshEntry(
+        oldParentId: Int?,
+        oldEpisodeId: Int?,
+        newHeader: DownloadObjects.DownloadHeaderCached,
+        newEpisodeId: Int?,
+        episode: Int?,
+        season: Int?,
+        isFromDownload: Boolean,
+        sourcePlugin: String?,
+        episodeData: String?,
+    ) {
+        if (isNsfwSession()) return
+        val newParentId = newHeader.id
+        val oldPos = oldEpisodeId?.let { getViewPos(it, sourcePlugin) }
+        setKey(
+            DOWNLOAD_HEADER_CACHE,
+            headerCacheKey(newParentId, sourcePlugin),
+            newHeader
+        )
+        setLastWatched(
+            newParentId,
+            newEpisodeId,
+            episode,
+            season,
+            isFromDownload,
+            sourcePlugin = sourcePlugin,
+            episodeData = episodeData,
+        )
+        if (oldPos != null && newEpisodeId != null && newEpisodeId != oldEpisodeId) {
+            setViewPos(newEpisodeId, oldPos.position, oldPos.duration, sourcePlugin)
+        }
+        if (oldParentId != newParentId) {
+            removeLastWatched(oldParentId, sourcePlugin)
+            removeViewPos(oldEpisodeId, sourcePlugin)
+            removeKey(
+                DOWNLOAD_HEADER_CACHE,
+                headerCacheKey(oldParentId, sourcePlugin)
+            )
+        }
+        getAllResumeStates()?.forEach { entry ->
+            if (entry.parentId == newParentId) return@forEach
+            // Only drop entries of the same plugin: another plugin playing the same
+            // movie is a separate card and must not be removed with this one.
+            if (entry.sourcePlugin != sourcePlugin) return@forEach
+            val header = resumeHeaderFor(entry.parentId, entry.sourcePlugin) ?: return@forEach
+            if (isSameResumeTitle(header, newHeader)) {
+                removeLastWatched(entry.parentId, entry.sourcePlugin)
+                removeViewPos(entry.episodeId, entry.sourcePlugin)
+                removeKey(
+                    DOWNLOAD_HEADER_CACHE,
+                    headerCacheKey(entry.parentId, entry.sourcePlugin)
+                )
+            }
+        }
+    }
+
     /**
      * Removes a Continue watching entry together with its saved watch progress.
      * Any duplicate entry that points to the same title under a different id is
      * removed as well, so hidden duplicates cannot resurface after removal.
+     * Matching is by title as well as URL: providers that rotate their page/stream
+     * token save the same title under a different URL, so an exact-URL match alone
+     * would leave the duplicate behind.
      */
     fun removeResumeWatching(
         parentId: Int?,
@@ -980,17 +1079,17 @@ object DataStoreHelper {
     ) {
         removeLastWatched(parentId, sourcePlugin)
         removeViewPos(episodeId, sourcePlugin)
-        if (url.isNullOrBlank()) return
+        val targetHeader = resumeHeaderFor(parentId, sourcePlugin)
+        if (url.isNullOrBlank() && targetHeader == null) return
         getAllResumeStates()?.forEach { entry ->
             if (entry.parentId == parentId) return@forEach
             // Only drop entries of the same plugin: another plugin playing the same
             // movie is a separate card and must not be removed with this one.
             if (entry.sourcePlugin != sourcePlugin) return@forEach
-            val headerKey = headerCacheKey(entry.parentId, entry.sourcePlugin)
-            val header = getKey<DownloadObjects.DownloadHeaderCached>(
-                DOWNLOAD_HEADER_CACHE, headerKey
-            ) ?: getKey(DOWNLOAD_HEADER_CACHE_BACKUP, headerKey) ?: return@forEach
-            if (header.url == url) {
+            val header = resumeHeaderFor(entry.parentId, entry.sourcePlugin) ?: return@forEach
+            val sameUrl = !url.isNullOrBlank() && header.url == url
+            val sameTitle = targetHeader != null && isSameResumeTitle(header, targetHeader)
+            if (sameUrl || sameTitle) {
                 removeLastWatched(entry.parentId, entry.sourcePlugin)
                 removeViewPos(entry.episodeId, entry.sourcePlugin)
             }

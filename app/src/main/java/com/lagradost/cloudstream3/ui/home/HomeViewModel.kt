@@ -10,6 +10,7 @@ import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
+import com.lagradost.cloudstream3.APIHolder.getApiFromSourceAndNameNull
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
@@ -38,9 +39,11 @@ import com.lagradost.cloudstream3.ui.APIRepository.Companion.randomApi
 import com.lagradost.cloudstream3.ui.player.OfflinePlaybackHelper
 import com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
+import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_FOCUSED
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
 import com.lagradost.cloudstream3.ui.search.SearchHelper
+import com.lagradost.cloudstream3.ui.search.ResumeLinkRefresher
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils.addProgramsToContinueWatching
@@ -60,7 +63,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class HomeViewModel : ViewModel() {
@@ -151,23 +156,42 @@ class HomeViewModel : ViewModel() {
             // Collapse duplicates: the same movie/show can end up saved under multiple ids
             // (e.g. provider id changes). Entries of different plugins are never merged:
             // each plugin's play stays its own card, so it never redirects to another one.
+            // Some providers rotate the mirror host and page token, so the same title is
+            // saved under a new URL and id; identity is therefore plugin + provider +
+            // normalized title (+ poster when present), not the exact URL. Entries are
+            // sorted newest first, so the freshest copy wins.
+            fun titleKey(card: DataStoreHelper.ResumeWatchingResult): String =
+                "${card.apiName}|${DataStoreHelper.normalizedResumeTitle(card.name)}" +
+                    "|${card.posterUrl.orEmpty()}"
             val scopedParentIds = resumeWatchingResult
                 ?.filter { it.sourcePlugin != null }
                 ?.mapNotNull { it.parentId }
                 ?.toSet()
                 .orEmpty()
+            val scopedTitleKeys = resumeWatchingResult
+                ?.filter { it.sourcePlugin != null }
+                ?.map { titleKey(it) }
+                ?.toSet()
+                .orEmpty()
             return resumeWatchingResult
                 // Once a title has a per-plugin card, hide the legacy shared card for the
                 // same title so it does not linger as a duplicate.
-                ?.filterNot { it.sourcePlugin == null && it.parentId in scopedParentIds }
+                ?.filterNot {
+                    it.sourcePlugin == null &&
+                        (it.parentId in scopedParentIds || titleKey(it) in scopedTitleKeys)
+                }
                 // Browser videos and pasted browser links must never appear in the app-wide row.
                 ?.filterNot {
                     it.apiName == STANDALONE_MEDIA_API_NAME &&
                             OfflinePlaybackHelper.isBrowserMediaUrl(it.url)
                 }
-                ?.distinctBy {
-                    "${it.sourcePlugin.orEmpty()}|" +
-                        it.url.ifBlank { "${it.apiName}|${it.name}" }
+                ?.distinctBy { card ->
+                    if (card.apiName == STANDALONE_MEDIA_API_NAME) {
+                        // Standalone files/links have their identity in the URL itself.
+                        "standalone|${card.url}"
+                    } else {
+                        "${card.sourcePlugin.orEmpty()}|${titleKey(card)}"
+                    }
                 }
         }
     }
@@ -413,6 +437,9 @@ class HomeViewModel : ViewModel() {
 
     private var loadedHomeCards: Map<String, LoadedHomeCards> = emptyMap()
 
+    /** Guards against overlapping background verifications when reloads happen rapidly. */
+    private val staleResumeCleanupRunning = AtomicBoolean(false)
+
     private fun homeCardsKey(api: MainAPI): String =
         "${api.sourcePlugin.orEmpty()}|${api.name}"
 
@@ -614,9 +641,189 @@ class HomeViewModel : ViewModel() {
         // Nothing is requested here: the entry is compared with the original home cards
         // that are already loaded, so Continue Watching is never held up.
         val cleaned = applyLiveCardCleanup(resumeWatchingResult)
-        publishResumeWatching(
-            withContext(Dispatchers.IO) { refreshLiveCardUrls(cleaned) }
-        )
+        val published = withContext(Dispatchers.IO) { refreshLiveCardUrls(cleaned) }
+        publishResumeWatching(published)
+        // Stale movie cards and live match cards are the exception: they are
+        // verified against their plugin in the background so a card whose
+        // title the plugin no longer serves disappears on its own instead of
+        // lingering as a dead card.
+        cleanupStaleResumeCards(published)
+    }
+
+    /**
+     * Verifies saved entries against their original plugin in the background:
+     * - stale movie entries are re-resolved (fresh link migrates the card,
+     *   a title the plugin no longer serves removes it);
+     * - live entries (e.g. a match card) are checked against the plugin's
+     *   current listing — fetched here directly, so the user no longer has to
+     *   open that plugin once for its cleanup to run. A match the plugin still
+     *   lists keeps its card (moved to the current URL when it rotated); a
+     *   match that is gone is removed.
+     * Anything inconclusive (plugin missing, network/search failure, listing
+     * without live cards) keeps the card untouched. Runs after publishing on
+     * every Continue Watching load (first load and reloads alike), so Continue
+     * Watching is never held up by these requests. A reload is only triggered
+     * when the saved data actually changed, so this cannot loop: a refreshed
+     * movie entry is no longer stale, a removed entry is gone, an inconclusive
+     * check changes nothing.
+     */
+    private fun cleanupStaleResumeCards(
+        entries: List<DataStoreHelper.ResumeWatchingResult>,
+    ) {
+        val movieCandidates = entries.filter { ResumeLinkRefresher.isStaleResumeMovie(it) }
+        val liveCandidates = entries.filter { entry ->
+            !entry.isFromDownload &&
+                entry.apiName != STANDALONE_MEDIA_API_NAME &&
+                entry.type?.isLiveStream() == true
+        }
+        if (movieCandidates.isEmpty() && liveCandidates.isEmpty()) return
+        if (!staleResumeCleanupRunning.compareAndSet(false, true)) return
+        viewModelScope.launchSafe(Dispatchers.IO) {
+            try {
+                var changed = false
+                for (entry in movieCandidates) {
+                    val refreshResult: Pair<
+                        ResumeLinkRefresher.ResumeLinkRefreshOutcome,
+                        DataStoreHelper.ResumeWatchingResult?,
+                        > = try {
+                        withTimeoutOrNull(45_000L) {
+                            ResumeLinkRefresher.refreshResumeEntry(entry)
+                        } ?: Pair(
+                            ResumeLinkRefresher.ResumeLinkRefreshOutcome.UNKNOWN, null
+                        )
+                    } catch (e: Exception) {
+                        Pair(ResumeLinkRefresher.ResumeLinkRefreshOutcome.UNKNOWN, null)
+                    }
+                    when (refreshResult.first) {
+                        ResumeLinkRefresher.ResumeLinkRefreshOutcome.GONE -> {
+                            DataStoreHelper.removeResumeWatching(
+                                entry.parentId,
+                                entry.id,
+                                entry.url,
+                                entry.sourcePlugin,
+                            )
+                            changed = true
+                        }
+                        ResumeLinkRefresher.ResumeLinkRefreshOutcome.FRESH -> {
+                            // Only reload when the migration actually persisted (it
+                            // is skipped in an NSFW session); otherwise the same
+                            // stale entry would be refreshed again on the reload
+                            // this triggers, looping forever.
+                            val fresh = refreshResult.second
+                            if (fresh != null &&
+                                DataStoreHelper.getLastWatched(
+                                    fresh.parentId,
+                                    fresh.sourcePlugin
+                                ) != null
+                            ) {
+                                changed = true
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                if (liveCandidates.isNotEmpty()) {
+                    changed = cleanupLiveResumeCards(liveCandidates) || changed
+                }
+                if (changed) loadResumeWatching()
+            } finally {
+                staleResumeCleanupRunning.set(false)
+            }
+        }
+    }
+
+    /**
+     * Checks live entries against their plugin's current listing (fetched here,
+     * without the user opening the plugin). Returns true if any card was
+     * removed or moved to a fresh URL. Same evidence rules as
+     * [applyLiveCardCleanup]: only a listing that actually contains live cards
+     * can condemn an entry, and a still-listed match keeps its card.
+     */
+    private suspend fun cleanupLiveResumeCards(
+        entries: List<DataStoreHelper.ResumeWatchingResult>,
+    ): Boolean {
+        var changed = false
+        val byPlugin = entries.groupBy { it.sourcePlugin.orEmpty() + "|" + it.apiName }
+        for ((_, group) in byPlugin) {
+            val due = group
+            val first = due.first()
+            val api = getApiFromSourceAndNameNull(first.apiName, first.sourcePlugin)
+                ?: getApiFromNameNull(first.apiName)
+                ?: continue
+            val pages = try {
+                withTimeoutOrNull(45_000L) {
+                    APIRepository(api).getMainPage(1)
+                } as? Resource.Success<List<HomePageResponse?>>
+            } catch (e: Exception) {
+                null
+            } ?: continue
+            val cards = pages.value.flatMap { it?.items.orEmpty() }.flatMap { it.list }
+            if (cards.isEmpty()) continue
+            val loaded = toLoadedHomeCards(cards)
+            // Remember the listing like a normal plugin open would, so the
+            // existing live cleanup/URL refresh below can use it too.
+            rememberCards(api, cards)
+            if (!loaded.hasLiveCards) continue
+            val kept = mutableListOf<DataStoreHelper.ResumeWatchingResult>()
+            for (entry in due) {
+                if (loaded.contains(entry) || loaded.namesContain(entry)) {
+                    kept.add(entry)
+                } else {
+                    // Not in the listing: one last check via the plugin's own
+                    // search, in case the match is served there but not on the
+                    // fetched listing page. Only a plausible hit keeps it.
+                    val searchResult = try {
+                        withTimeoutOrNull(45_000L) {
+                            APIRepository(api).search(entry.name, 1)
+                        }
+                    } catch (e: Exception) {
+                        null
+                    }
+                    val stillSearchable = (searchResult as? Resource.Success<SearchResponseList>)
+                        ?.value?.items?.any {
+                            ResumeLinkRefresher.mightBeSameTitle(it, entry)
+                        } == true
+                    if (stillSearchable) {
+                        kept.add(entry)
+                    } else {
+                        DataStoreHelper.removeResumeWatching(
+                            entry.parentId,
+                            entry.id,
+                            entry.url,
+                            entry.sourcePlugin,
+                        )
+                        changed = true
+                    }
+                }
+            }
+            if (kept.isNotEmpty()) {
+                val refreshed = refreshLiveCardUrls(kept)
+                // refreshLiveCardUrls reports a change whenever the plugin
+                // serves a URL for the entry, even the one already saved;
+                // count only real URL changes so the reload this triggers
+                // does not loop.
+                if (refreshed.zip(kept).any { (newEntry, oldEntry) ->
+                        newEntry.url != oldEntry.url
+                    }
+                ) {
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    /**
+     * Loose keep-check for live titles: providers append scores/status to the
+     * same match's card name, so an exact name match is too strict. Keeping a
+     * card that is actually gone is recoverable; removing a live one is not.
+     */
+    private fun LoadedHomeCards.namesContain(
+        entry: DataStoreHelper.ResumeWatchingResult,
+    ): Boolean {
+        val saved = normalizeCardName(entry.name)
+        if (saved.isBlank()) return false
+        return names.any { it.contains(saved) || saved.contains(it) }
     }
 
     private var onGoingLoad: Job? = null
