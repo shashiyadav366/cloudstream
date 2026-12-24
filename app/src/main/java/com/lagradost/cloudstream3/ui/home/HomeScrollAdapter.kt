@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.ui.home
 
 import android.animation.ValueAnimator
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.RenderEffect
@@ -15,6 +16,10 @@ import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.RecyclerView
 import coil3.BitmapImage
+import coil3.SingletonImageLoader
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
+import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.size.Precision
 import java.util.concurrent.ConcurrentHashMap
@@ -80,6 +85,31 @@ class HomeScrollAdapter(
             }
         } else {
             notifyDataSetChanged()
+        }
+    }
+
+    /**
+     * Warms the artwork of every current item up front. Without this the first
+     * manual swipe to each card pays its decode on the spot (and auto-slide
+     * waits for it), so the slider only feels smooth after the user has
+     * visited every card once. Successful preloads also mark the URL loaded,
+     * which is what the auto-slide readiness check looks at.
+     */
+    fun preloadArt(context: Context) {
+        if (items.isEmpty()) return
+        val loader = SingletonImageLoader.get(context)
+        val seen = HashSet<String>()
+        for (item in items) {
+            val url = item.backgroundPosterUrl ?: item.posterUrl ?: continue
+            if (!seen.add(url) || loadedArtUrls.contains(url)) continue
+            val request = ImageRequest.Builder(context)
+                .data(url)
+                .httpHeaders(NetworkHeaders.Builder().also { headerBuilder ->
+                    item.posterHeaders?.forEach { (name, value) -> headerBuilder[name] = value }
+                }.build())
+                .listener(onSuccess = { _, _ -> loadedArtUrls.add(url) })
+                .build()
+            loader.enqueue(request)
         }
     }
 

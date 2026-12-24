@@ -25,8 +25,10 @@ import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.services.CustomLiveStreamRenewalWorker
 import com.lagradost.cloudstream3.ui.browser.BrowserSessionBackup
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -43,7 +45,7 @@ class CustomLiveStreamProvider : MainAPI() {
     companion object {
         private const val TAG = "CustomLiveStream"
         private const val TOKEN_TTL_MS = 60_000L
-        private const val CHANNEL_TTL_MS = 60_000L
+        private const val CHANNEL_TTL_MS = 20_000L
         private const val COOKIE_REFRESH_MS = 24 * 60 * 60 * 1000L
         private const val SESSION_REFRESH_MARGIN_MS = 10 * 60_000L
 
@@ -369,12 +371,18 @@ class CustomLiveStreamProvider : MainAPI() {
                 .onFailure { Log.i(TAG, "additional discovery failed: ${it.javaClass.simpleName}") }
                 .getOrDefault(emptyList())
         }
-        var events = CustomLiveStreamApi.fetchLiveEvents(sessionToken())
-        if (events.isEmpty()) {
+        val token = sessionToken()
+        var events = CustomLiveStreamApi.fetchLiveEvents(token)
+        // A guest/blank token has no better session to fall back to: retrying with a
+        // freshly minted guest token just repeats the same discovery chain several
+        // times over and makes the rows look frozen. Only an account session earns
+        // the fresh-import retry and the guest fallback below.
+        val accountToken = token.isNotBlank() && !CustomLiveStreamApi.isGuestToken(token)
+        if (events.isEmpty() && accountToken) {
             Log.i(TAG, "discovery returned 0; retrying with a fresh cookie import")
             events = CustomLiveStreamApi.fetchLiveEvents(sessionToken(retry = true))
         }
-        if (events.isEmpty()) {
+        if (events.isEmpty() && accountToken) {
             // Account cookies missing/expired: the guest session can still list channels.
             val guest = CustomLiveStreamApi.guestToken()
             if (guest.isNotBlank()) events = CustomLiveStreamApi.fetchLiveEvents(guest)
@@ -449,7 +457,17 @@ class CustomLiveStreamProvider : MainAPI() {
         return coroutineScope {
             val mediaCall = async { mediaCatalogWithGuestFallback() }
             val (first, public) = loadLiveRows()
-            val media = mediaCall.await()
+            // Live rows must never wait on the (cold) media catalog: a slow Hotstar
+            // catalog round-trip otherwise delays or fails the whole home page and
+            // the screen keeps showing the previous session's cards. The catalog is
+            // cached for hours once fetched, so it fills in on the next load.
+            val media = try {
+                withTimeout(8_000L) { mediaCall.await() }
+            } catch (_: TimeoutCancellationException) {
+                mediaCall.cancel()
+                Log.i(TAG, "media catalog timed out; serving live rows without it")
+                emptyList()
+            }
             val rows = buildList {
                 fun addRow(
                     name: String,

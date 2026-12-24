@@ -523,6 +523,9 @@ private val homeNonePadding: View =
             // No page transformer: the previous padding effect let the next card
             // peek at half width while the current card was at rest.
             previewViewpager.adapter = previewAdapter
+            // Bind neighbouring pages ahead of the swipe so their artwork is
+            // already loading when the user lands on them.
+            previewViewpager.offscreenPageLimit = 2
             resumeRecyclerView.adapter = resumeAdapter
             cricketRecyclerView.adapter = cricketAdapter
             cricketRecyclerView.setLinearListLayout(
@@ -712,6 +715,9 @@ private val homeNonePadding: View =
                     val previousPosition =
                         previewAdapter.realPosition(previewViewpager.currentItem)
                     previewAdapter.submitList(items)
+                    // Warm every card's artwork now so the first swipe to each
+                    // page (and auto-slide) does not wait on its decode.
+                    previewAdapter.preloadArt(previewViewpager.context)
                     previewAdapter.hasMoreItems = state.hasMore
                     /*if (!.setItems(
                             preview.value.second,
@@ -743,7 +749,23 @@ private val homeNonePadding: View =
                             previousPosition.coerceIn(0, items.lastIndex)
                         }
                         val target = previewAdapter.centeredPosition(currentPos)
-                        if (previewViewpager.currentItem != target) {
+                        // Only teleport when the visible card actually changes. Jumping
+                        // to the re-centered virtual index on every state emission
+                        // (image upgrades, live items arriving) snaps the pager back
+                        // while the user is swiping, which reads as a frozen slider.
+                        // Exception: the very first load leaves currentItem at virtual
+                        // 0, where swiping backwards (right swipe) has nowhere to go
+                        // and never wraps to the last card. Re-center whenever the
+                        // pager is anywhere near a virtual edge, not just on a
+                        // card change.
+                        val itemCount = previewAdapter.itemCount
+                        val nearVirtualEdge = itemCount > 0 &&
+                            (previewViewpager.currentItem < itemCount / 4 ||
+                                previewViewpager.currentItem > itemCount * 3 / 4)
+                        if ((nearVirtualEdge ||
+                                previewAdapter.realPosition(previewViewpager.currentItem) != currentPos) &&
+                            previewViewpager.currentItem != target
+                        ) {
                             previewViewpager.setCurrentItem(target, false)
                         }
                         onSelect(items[currentPos], currentPos)
@@ -864,6 +886,12 @@ private val homeNonePadding: View =
                 applyTopMargin()
                 searchRow.post { applyTopMargin() }
             }
+            // The scroll state may be stale (DRAGGING/SETTLING) if this holder was
+            // detached mid-swipe: callbacks were unregistered then, so no IDLE ever
+            // arrived. Resetting here keeps showSlider from deferring forever after
+            // the header scrolls off-screen and back.
+            sliderScrollState = ViewPager2.SCROLL_STATE_IDLE
+            pendingSliderState = null
             previewViewpager.registerOnPageChangeCallback(previewCallback)
             previewViewpager.registerOnPageChangeCallback(sliderScrollCallback)
             startAutoSlide()
