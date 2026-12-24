@@ -298,7 +298,9 @@ class PlayerView @JvmOverloads constructor(
             ),
         )
 
-        if (player is CS3IPlayer) {
+        // Unwrap external wrappers (e.g. StreamBoost) so preview bar, subtitle
+        // init and cache settings below still run against the real CS3IPlayer.
+        if (player.asCS3IPlayer() != null) {
             // Preview bar
             val progressBar: PreviewTimeBar? = exoPlayerView?.findViewById(R.id.exo_progress)
             exoProgress = progressBar as? LivePreviewTimeBar
@@ -316,7 +318,7 @@ class PlayerView @JvmOverloads constructor(
                 var resume = false
                 progressBar.addOnScrubListener(object : PreviewBar.OnScrubListener {
                     override fun onScrubStart(previewBar: PreviewBar?) {
-                        val cs3 = player as? CS3IPlayer ?: return
+                        val cs3 = player.asCS3IPlayer() ?: return
                         val hasPreview = cs3.hasPreview()
                         progressBar.isPreviewEnabled = hasPreview
                         resume = cs3.getIsPlaying()
@@ -328,7 +330,7 @@ class PlayerView @JvmOverloads constructor(
                     override fun onScrubMove(previewBar: PreviewBar?, progress: Int, fromUser: Boolean) {}
 
                     override fun onScrubStop(previewBar: PreviewBar?) {
-                        val cs3 = player as? CS3IPlayer ?: return
+                        val cs3 = player.asCS3IPlayer() ?: return
                         if (resume) cs3.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Player)
                         // Delay to prevent the small flicker of subtitle before seeking.
                         subView?.postDelayed({
@@ -341,7 +343,7 @@ class PlayerView @JvmOverloads constructor(
                 })
                 progressBar.attachPreviewView(previewFrameLayout)
                 progressBar.setPreviewLoader { currentPosition, max ->
-                    val cs3 = player as? CS3IPlayer ?: return@setPreviewLoader
+                    val cs3 = player.asCS3IPlayer() ?: return@setPreviewLoader
                     val bitmap = cs3.getPreview(currentPosition.toFloat().div(max.toFloat()))
                     previewImageView.isGone = bitmap == null
                     previewImageView.setImageBitmap(bitmap)
@@ -349,13 +351,13 @@ class PlayerView @JvmOverloads constructor(
             }
 
             subView = exoPlayerView?.findViewById(androidx.media3.ui.R.id.exo_subtitles)
-            (player as? CS3IPlayer)?.initSubtitles(
+            (player.asCS3IPlayer())?.initSubtitles(
                 subView,
                 subtitleHolder,
                 CustomDecoder.style,
                 exoPlayerView
             )
-            (player as? CS3IPlayer)?.let {
+            (player.asCS3IPlayer())?.let {
                 (it.imageGenerator as? PreviewGenerator)?.params =
                     ImageParams.new16by9(screenWidth)
             }
@@ -423,7 +425,7 @@ class PlayerView @JvmOverloads constructor(
             try {
                 val ctx = context
                 val settingsManager = PreferenceManager.getDefaultSharedPreferences(ctx)
-                val cs3 = player as? CS3IPlayer ?: return
+                val cs3 = player.asCS3IPlayer() ?: return
                 cs3.cacheSize =
                     settingsManager.getInt(context.getString(R.string.video_buffer_size_key), 0) * 1024L * 1024L
                 cs3.simpleCacheSize =

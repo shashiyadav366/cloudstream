@@ -319,7 +319,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
             // Apply the compressor toggle to the already-running player instead of waiting for
             // it to be rebuilt. The compressor always lives in the audio pipeline now, so this
             // takes effect immediately (and its dialog stays reachable while playing).
-            (player as? CS3IPlayer)?.compressor?.let { c ->
+            player.asCS3IPlayer()?.compressor?.let { c ->
                 if (playBackCompressorEnabled) {
                     restoreCompressorSettings()
                 } else {
@@ -869,7 +869,13 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
     private fun showCompressorDialog() {
         onPlayerInteraction()
         val act = activity ?: return
-        val compressor = (player as? CS3IPlayer)?.compressor ?: return
+        // Unwrap first: external players (e.g. StreamBoost) replace `player` with a
+        // wrapper that is not a CS3IPlayer, so a direct cast fails and this dialog
+        // silently never appears once the wrapper hooks the player.
+        val compressor = player.asCS3IPlayer()?.compressor ?: run {
+            logError(IllegalStateException("Compressor unavailable: player=${player.javaClass.name}"))
+            return
+        }
         hideControlsForDialog()
 
         // Always restore — CS3IPlayer is recreated between videos
@@ -1122,7 +1128,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
     }
 
     protected fun restoreCompressorSettings() {
-        val c = (player as? CS3IPlayer)?.compressor ?: return
+        val c = player.asCS3IPlayer()?.compressor ?: return
         c.restoreSavedSettings()
     }
 

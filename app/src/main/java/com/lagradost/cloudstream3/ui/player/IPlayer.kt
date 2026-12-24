@@ -390,6 +390,19 @@ private fun IPlayer.delegatedPlayer(): IPlayer? {
             }
     }.getOrNull()?.let { return it }
 
+    // Declared-type scan missed it (e.g. the delegate field is typed as the
+    // IPlayer interface): fall back to matching field values by runtime type.
+    runCatching {
+        generateSequence(cls) { it.superclass }
+            .flatMap { it.declaredFields.asSequence() }
+            .firstNotNullOfOrNull { field ->
+                runCatching {
+                    field.isAccessible = true
+                    field.get(this) as? CS3IPlayer
+                }.getOrNull()
+            }
+    }.getOrNull()?.let { return it }
+
     // Otherwise a getter such as getDelegate$StreamBoost().
     return runCatching {
         cls.methods.firstOrNull { method ->
@@ -399,6 +412,16 @@ private fun IPlayer.delegatedPlayer(): IPlayer? {
         }?.invoke(this) as? IPlayer
     }.getOrNull()
 }
+
+/**
+ * The real [CS3IPlayer] behind this player: this player itself, or the wrapped
+ * delegate when an external wrapper (e.g. StreamBoost's BoostedIPlayer) replaced
+ * it. Such wrappers implement [IPlayer] without extending [CS3IPlayer], so a
+ * plain `as? CS3IPlayer` cast fails and features that need the concrete player
+ * (like the audio compressor) silently do nothing.
+ */
+fun IPlayer.asCS3IPlayer(): CS3IPlayer? =
+    this as? CS3IPlayer ?: delegatedPlayer() as? CS3IPlayer
 
 /**
  * Runs [block] on this player and, when it throws a linkage error because an external
