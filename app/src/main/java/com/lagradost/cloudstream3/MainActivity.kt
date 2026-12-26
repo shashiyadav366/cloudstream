@@ -1618,7 +1618,52 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
             deferredPluginsPending.set(true)
             PluginManager.markPluginsLoaded()
         } else if (lastError == null) {
-            loadStartupPlugins()
+            ioSafe {
+                DataStoreHelper.currentHomePage?.let { homeApi ->
+                    mainPluginsLoadedEvent.invoke(loadSinglePlugin(this@MainActivity, homeApi))
+                } ?: run {
+                    mainPluginsLoadedEvent.invoke(false)
+                }
+
+                ioSafe {
+                    if (settingsManager.getBoolean(
+                            getString(R.string.auto_update_plugins_key),
+                            true
+                        )
+                    ) {
+                        PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(
+                            this@MainActivity
+                        )
+                    } else {
+                        ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
+                        // What the update above does when it is done. Home, Search and the
+                        // download queue wait for these.
+                        PluginManager.loadedOnlinePlugins = true
+                        afterPluginsLoadedEvent.invoke(false)
+                    }
+
+                    //Automatically download not existing plugins, using mode specified.
+                    /*val autoDownloadPlugin = AutoDownloadMode.getEnum(
+                        settingsManager.getInt(
+                            getString(R.string.auto_download_plugins_key),
+                            0
+                        )
+                    ) ?: AutoDownloadMode.Disable
+                    if (autoDownloadPlugin != AutoDownloadMode.Disable) {
+                        PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_downloadNotExistingPluginsAndLoad(
+                            this@MainActivity,
+                            autoDownloadPlugin
+                        )
+                    }*/
+                }
+
+                ioSafe {
+                    PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(
+                        this@MainActivity,
+                        false
+                    )
+                }
+            }
 
 // Add your channel creation here
 

@@ -351,7 +351,7 @@ object PluginManager {
         private set
 
     var loadedOnlinePlugins = false
-        private set
+        internal set
 
     /** Called when startup deliberately skips plugin work so waiting consumers can continue. */
     fun markPluginsLoaded() {
