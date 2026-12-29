@@ -3,7 +3,6 @@ package com.lagradost.cloudstream3.providers.customlivestream
 import android.content.Context
 import android.util.Log
 import com.lagradost.cloudstream3.CommonActivity
-import com.lagradost.cloudstream3.CardBadgeSearchResponse
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -76,7 +75,6 @@ class CustomLiveStreamProvider : MainAPI() {
          */
         fun markManualPlay(data: String? = null) {
             if (data.isNullOrBlank()) return
-            if (CustomExtraLiveApi.isExtra(data)) return
             val key = CustomLiveStreamApi.extractSlugPath(data) ?: return
             val now = System.currentTimeMillis()
             // Bounded: entries older than the window are meaningless, so they are dropped
@@ -157,9 +155,7 @@ class CustomLiveStreamProvider : MainAPI() {
 
     override var name = CustomLiveStreamApi.SOURCE
     override var mainUrl = "https://www.hotstar.com"
-    override val dataSources: List<Pair<String, String>> = listOf(
-        CustomExtraLiveApi.DATA_LABEL to CustomExtraLiveApi.DATA_URL,
-    )
+    override val dataSources: List<Pair<String, String>> = emptyList()
     override val supportedTypes = setOf(TvType.Live)
     override var lang = "en"
     override val hasMainPage = true
@@ -366,11 +362,6 @@ class CustomLiveStreamProvider : MainAPI() {
         if (cachedChannels.isNotEmpty() && now - cachedChannelsAt < CHANNEL_TTL_MS) {
             return@coroutineScope cachedChannels
         }
-        val extraCall = async {
-            runCatching { CustomExtraLiveApi.fetchLiveEvents() }
-                .onFailure { Log.i(TAG, "additional discovery failed: ${it.javaClass.simpleName}") }
-                .getOrDefault(emptyList())
-        }
         val token = sessionToken()
         var events = CustomLiveStreamApi.fetchLiveEvents(token)
         // A guest/blank token has no better session to fall back to: retrying with a
@@ -387,26 +378,18 @@ class CustomLiveStreamProvider : MainAPI() {
             val guest = CustomLiveStreamApi.guestToken()
             if (guest.isNotBlank()) events = CustomLiveStreamApi.fetchLiveEvents(guest)
         }
-        // The cookie-free public feed is always merged in; its links are long-lived.
-        val extra = extraCall.await()
-        if (extra.isNotEmpty()) events = events + extra
         CustomLiveStreamApi.rememberEvents(events)
         cachedChannels = events
         cachedChannelsAt = System.currentTimeMillis()
-        Log.i(TAG, "channels ready: ${events.size} extra=${extra.size}")
+        Log.i(TAG, "channels ready: ${events.size}")
         events
     }
-
-    private data class LiveRows(
-        val first: List<CustomLiveStreamApi.LiveEvent>,
-        val public: List<CustomLiveStreamApi.LiveEvent>,
-    )
 
     /**
      * Fetches the live-event lists without the media catalog. The Home header only
      * needs the live cricket cards, so skipping the catalog keeps its refresh light.
      */
-    private suspend fun loadLiveRows(): LiveRows = coroutineScope {
+    private suspend fun loadLiveRows(): List<CustomLiveStreamApi.LiveEvent> = coroutineScope {
         // Guest cricket is fetched here, not only through the account channel path. This
         // keeps the live match cards visible even when an account token returns no cricket
         // cards or the channel list is cached.
@@ -428,20 +411,16 @@ class CustomLiveStreamProvider : MainAPI() {
         val cricket = cricketCall.await()
         val combined = (all + cricket).distinctBy { it.url.substringBefore("?").trim() }
         Log.i(TAG, "live cricket cards=${combined.count { it.row() == "cricket" }}")
-        // First-source cards keep their category rows; public feed cards stay in their own row.
-        val first = combined.filterNot { CustomExtraLiveApi.isExtra(it.url) }
-        val public = combined.filter { CustomExtraLiveApi.isExtra(it.url) }
-        LiveRows(first, public)
+        combined
     }
 
     /**
-     * Hotstar's own live cricket cards for the Home hero slider. Only the provider's
-     * live cricket row is included; the separate public feed is intentionally excluded.
+     * Hotstar's own live cricket cards for the Home hero slider.
      * The row already contains only currently live events, so no schedule filtering is
      * needed here.
      */
     suspend fun getLiveCricketCards(): List<SearchResponse> {
-        val (first, _) = loadLiveRows()
+        val first = loadLiveRows()
         return first.filter { it.row() == "cricket" }
             .distinctBy { it.url.substringBefore("?").trim() }
             .map { it.toSearchResponse() }
@@ -456,7 +435,7 @@ class CustomLiveStreamProvider : MainAPI() {
         // available from provider setup for users who want an account session.
         return coroutineScope {
             val mediaCall = async { mediaCatalogWithGuestFallback() }
-            val (first, public) = loadLiveRows()
+            val first = loadLiveRows()
             // Live rows must never wait on the (cold) media catalog: a slow Hotstar
             // catalog round-trip otherwise delays or fails the whole home page and
             // the screen keeps showing the previous session's cards. The catalog is
@@ -472,24 +451,14 @@ class CustomLiveStreamProvider : MainAPI() {
                 fun addRow(
                     name: String,
                     events: List<CustomLiveStreamApi.LiveEvent>,
-                    badge: String = "",
                 ) {
                     if (events.isNotEmpty()) {
-                        val cards = events.map { event ->
-                            if (badge.isBlank()) {
-                                event.toSearchResponse()
-                            } else {
-                                event.toBadgeSearchResponse(badge)
-                            }
-                        }
+                        val cards = events.map { event -> event.toSearchResponse() }
                         // This provider only exposes landscape cards; keep every row horizontal.
                         add(HomePageList(name, cards, true))
                     }
                 }
                 addRow("Live Cricket", first.filter { it.row() == "cricket" })
-                // Public feed cards use the team matchup badge design. Their URLs still identify
-                // them so live cards can start playback.
-                addRow("Public Live Events", public, badge = "LIVE")
                 addRow("Live Shows", first.filter { it.row() == "shows" })
                 addRow("Live TV", first.filter { it.row() == "tv" })
                 addRow("Live Sports", first.filter { it.row() == "sports" })
@@ -604,24 +573,6 @@ class CustomLiveStreamProvider : MainAPI() {
             }
         }
         if (CustomLiveStreamApi.isUpcoming(url)) {
-            // A public card can stay on Home after its event goes live. Refresh the public
-            // feed once so the old upcoming card opens the real stream instead of a
-            // "coming soon" page when streams are available.
-            val id = url.substringAfterLast('/').trim()
-            val live = if (id.isNotBlank()) {
-                CustomExtraLiveApi.fetchLiveEvents(forceRefresh = true)
-                CustomExtraLiveApi.liveDetailsForId(id)
-            } else {
-                null
-            }
-            if (live != null) {
-                val dataUrl = "${CustomExtraLiveApi.PREFIX}${live.id}"
-                return newLiveStreamLoadResponse(live.title, url, dataUrl) {
-                    posterUrl = live.poster
-                    posterHeaders = CustomLiveStreamApi.imageHeaders()
-                    plot = live.subtitle
-                }
-            }
             val event = CustomLiveStreamApi.upcomingFor(url)
             val title = event?.line2?.ifBlank { event.line1 } ?: "Upcoming Cricket"
             // Blank data marks the detail page as coming soon, so no play link is exposed.
@@ -629,16 +580,6 @@ class CustomLiveStreamProvider : MainAPI() {
                 posterUrl = event?.logo
                 posterHeaders = CustomLiveStreamApi.imageHeaders()
                 plot = event?.line1?.takeIf { it.isNotBlank() && it != "UPCOMING CRICKET" }
-            }
-        }
-        if (CustomExtraLiveApi.isExtra(url)) {
-            val event = CustomExtraLiveApi.detailsFor(url)
-            val title = event?.title ?: "Live Event"
-            val dataUrl = if (event != null) "${CustomExtraLiveApi.PREFIX}${event.id}" else url
-            return newLiveStreamLoadResponse(title, url, dataUrl) {
-                posterUrl = event?.poster
-                posterHeaders = CustomLiveStreamApi.imageHeaders()
-                plot = event?.subtitle
             }
         }
         // The home can be restored from cache before the live feed has been fetched, so
@@ -679,9 +620,6 @@ class CustomLiveStreamProvider : MainAPI() {
         if (data.isBlank() || CustomLiveStreamApi.isUpcoming(data)) {
             Log.i(TAG, "upcoming card is display-only")
             return false
-        }
-        if (CustomExtraLiveApi.isExtra(data)) {
-            return CustomExtraLiveApi.loadLinks(data, callback)
         }
         val renewed = CustomLiveStreamApi.consumeFreshResolution()
         val manual = isManualPlay(data)
@@ -727,28 +665,6 @@ class CustomLiveStreamProvider : MainAPI() {
         }
         links.forEach(callback)
         return links.isNotEmpty()
-    }
-
-    private fun CustomLiveStreamApi.LiveEvent.toBadgeSearchResponse(
-        badge: String,
-    ): CardBadgeSearchResponse {
-        val title = line2.ifBlank { line1 }
-        return CardBadgeSearchResponse(
-            name = title,
-            url = url,
-            apiName = this@CustomLiveStreamProvider.name,
-            type = TvType.Live,
-            posterUrl = logo,
-            posterHeaders = CustomLiveStreamApi.imageHeaders(),
-            badge = badge,
-            teamLeftLogo = teamLeftLogo,
-            teamRightLogo = teamRightLogo,
-            teamLeftName = this.teamLeftName,
-            teamRightName = this.teamRightName,
-            tournamentName = line1,
-        ).apply {
-            sourcePlugin = this@CustomLiveStreamProvider.sourcePlugin
-        }
     }
 
     private fun CustomLiveStreamApi.LiveEvent.toSearchResponse(): SearchResponse {

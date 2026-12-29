@@ -208,7 +208,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         /**
          * A real play of a bundled custom live item gets one cache-bypassing session read.
-         * Public/extra live feeds and every other provider keep their existing link path.
+         * Every other provider keeps its existing link path.
          */
         private fun markCustomLiveManualPlay(generator: VideoGenerator<*>, index: Int) {
             val repo = generator as? RepoLinkGenerator ?: return
