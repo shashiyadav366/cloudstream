@@ -104,12 +104,17 @@ internal class OpenEndedRangeDataSource(private val delegate: DataSource) : Data
         /** CDNs that reject open-ended ranges and require the playlist's exact byte range. */
         val EXACT_RANGE_HOSTS = setOf("watch.movielink.tv", "fsl.movielink.tv")
 
-        /** MovieLinkBD changes its site TLD, but its worker keeps `mlbd` in the hostname. */
+        /**
+         * MovieLinkBD changes its site TLD and worker subdomain, but the worker keeps `mlbd`
+         * in the hostname (`mlbd-hls-nbd.edge-*.workers.dev`). Its `/s/` byte-range slices
+         * reject range-less requests with 416, and an open-ended range returns the rest of
+         * the multi-GB file instead of the playlist's exact slice.
+         */
         fun requiresExactRange(host: String): Boolean =
             host in EXACT_RANGE_HOSTS ||
                 host == "mlbd-hls.fsldownload-worker.workers.dev" ||
                 (host.contains("mlbd", ignoreCase = true) &&
-                    host.endsWith(".fsldownload-worker.workers.dev"))
+                    host.endsWith(".workers.dev"))
 
         /** [C.LENGTH_UNSET] is an Int in Media3, while DataSpec.length is a Long. */
         val LENGTH_UNSET = C.LENGTH_UNSET.toLong()

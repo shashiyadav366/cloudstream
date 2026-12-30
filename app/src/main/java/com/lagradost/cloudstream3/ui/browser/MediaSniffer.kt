@@ -187,13 +187,24 @@ object MediaSniffer {
                 item.pageUrl?.takeIf(::isMovieLinkBdPage)
             }
 
-    /** MovieLinkBD's worker serves extensionless HLS manifests under `/hls/`. */
+    /**
+     * MovieLinkBD's worker serves extensionless HLS manifests. It moved from
+     * `mlbd-hls.fsldownload-worker.workers.dev/hls/…` to
+     * `mlbd-hls-nbd.edge-*.workers.dev/m/…` (master) and `/hly/…` (variants),
+     * with segment-slice files under `/s/`. Manifests are served
+     * as `image/jpeg`, so the host/path pair — not the Content-Type — is the
+     * only reliable identity. Only playlist paths qualify: `/s/` segments are
+     * slices, never standalone media.
+     */
     fun isMovieLinkBdHlsUrl(url: String): Boolean {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
         val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
         val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
-        return host == "mlbd-hls.fsldownload-worker.workers.dev" ||
-            (host.endsWith(".fsldownload-worker.workers.dev") && path.startsWith("/hls/"))
+        if (host == "mlbd-hls.fsldownload-worker.workers.dev") return true
+        val isMlbdWorker = host.endsWith(".workers.dev") &&
+            (host.contains("mlbd") || host.endsWith(".fsldownload-worker.workers.dev"))
+        return isMlbdWorker &&
+            (path.startsWith("/hls/") || path.startsWith("/m/") || path.startsWith("/hly/"))
     }
 
     /**
@@ -293,6 +304,9 @@ object MediaSniffer {
             // Some players expose extensionless manifests. Recognise the ones we can actually
             // hand to CloudStream's player instead of silently dropping them.
             host == "watch.movielink.tv" && path.startsWith("/m/") -> MediaKind.HLS
+            // The new MovieLinkBD worker serves its manifest as image/jpeg under an
+            // extensionless /m/ or /hly/ token, so neither MIME nor extension reveals HLS.
+            isMovieLinkBdHlsUrl(url) -> MediaKind.HLS
             host == "fsl.movielink.tv" && path.startsWith("/p/") -> MediaKind.MP4
             // Xiaoshenke (used by fullporner and similar tube sites) serves progressive
             // MP4s from extensionless /vid/<id>/<quality> URLs. The iframe's <source> tag

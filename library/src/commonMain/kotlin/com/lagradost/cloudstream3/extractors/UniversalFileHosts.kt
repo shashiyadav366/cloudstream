@@ -93,9 +93,15 @@ open class UniversalFileHostExtractor(
 
         // MovieLinkBD serves extensionless HLS manifests from this worker. The CDN rejects a bare
         // request, so attach the page that exposed it. The site changes TLD, so only trust a page
-        // whose host still contains `movielinkbd`; never invent a domain.
+        // whose host still contains `movielinkbd`; never invent a domain. The worker moved from
+        // `mlbd-hls.fsldownload-worker.workers.dev/hls/…` to `mlbd-hls-nbd.edge-*.workers.dev`
+        // with `/m/…` masters and `/hly/…` variants (served as `image/jpeg`); `/s/*.jpg` are
+        // byte-range segment slices of one MP4 and must never be emitted as playlists.
+        val path = runCatching { Url(url).encodedPath.lowercase() }.getOrDefault("")
         if (host == "mlbd-hls.fsldownload-worker.workers.dev" ||
-            (host.endsWith(".fsldownload-worker.workers.dev") && url.contains("/hls/", ignoreCase = true))
+            (host.endsWith(".fsldownload-worker.workers.dev") && path.startsWith("/hls/")) ||
+            (host.endsWith(".workers.dev") && host.contains("mlbd") &&
+                (path.startsWith("/m/") || path.startsWith("/hly/")))
         ) {
             val sitePage = pageReferer?.takeIf { hostOf(it).contains("movielinkbd", ignoreCase = true) }
                 ?: ""

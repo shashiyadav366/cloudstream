@@ -531,8 +531,28 @@ private fun inferTypeFromUrl(url: String): ExtractorLinkType {
         path?.endsWith(".mpd") == true -> ExtractorLinkType.DASH
         path?.endsWith(".torrent") == true -> ExtractorLinkType.TORRENT
         url.startsWith("magnet:") -> ExtractorLinkType.MAGNET
+        isMovieLinkBdHlsManifest(url, path) -> ExtractorLinkType.M3U8
         else -> ExtractorLinkType.VIDEO
     }
+}
+
+/**
+ * MovieLinkBD's HLS worker moved to `mlbd-hls-nbd.edge-*.workers.dev`, serving extensionless
+ * `/m/…` masters and `/hly/…` variants as `image/jpeg`. Without this, links built without an
+ * explicit type infer VIDEO and ExoPlayer tries to parse the manifest as progressive MP4.
+ * Segment-slice paths deliberately do not match.
+ */
+private fun isMovieLinkBdHlsManifest(url: String, path: String?): Boolean {
+    val host = try {
+        Url(url).host.lowercase()
+    } catch (_: Throwable) {
+        return false
+    }
+    val lowerPath = path?.lowercase() ?: return false
+    if (host == "mlbd-hls.fsldownload-worker.workers.dev") return true
+    if (host.endsWith(".fsldownload-worker.workers.dev")) return lowerPath.startsWith("/hls/")
+    return host.endsWith(".workers.dev") && host.contains("mlbd") &&
+        (lowerPath.startsWith("/m/") || lowerPath.startsWith("/hly/"))
 }
 
 val INFER_TYPE: ExtractorLinkType? = null

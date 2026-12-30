@@ -562,7 +562,12 @@ object BrowserScreen : Screen {
                             val probeType = response.headers["Content-Type"].orEmpty()
                             // A poster/JPEG can share the same extensionless CDN path as the
                             // real video (Xiaoshenke's /i variant). Never send it to the player.
-                            if (probeType.startsWith("image/", ignoreCase = true)) {
+                            // Exception: MovieLinkBD's current HLS worker serves its manifests
+                            // (as image/jpeg) disguised as images, so its body is read and
+                            // classified as HLS below instead of being rejected here.
+                            if (probeType.startsWith("image/", ignoreCase = true) &&
+                                !MediaSniffer.isMovieLinkBdHlsUrl(candidate.url)
+                            ) {
                                 return Triple(false, "", ByteArray(0))
                             }
                             headContentType = probeType
@@ -582,7 +587,8 @@ object BrowserScreen : Screen {
                         val headType = headResponse.headers["Content-Type"].orEmpty()
                         if (headType.startsWith("text/html", ignoreCase = true) ||
                             headType.startsWith("application/json", ignoreCase = true) ||
-                            headType.startsWith("image/", ignoreCase = true)
+                            (headType.startsWith("image/", ignoreCase = true) &&
+                                !MediaSniffer.isMovieLinkBdHlsUrl(candidate.url))
                         ) {
                             return Triple(false, "", ByteArray(0))
                         }
