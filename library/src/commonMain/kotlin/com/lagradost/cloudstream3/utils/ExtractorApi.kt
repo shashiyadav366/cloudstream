@@ -333,6 +333,7 @@ import com.lagradost.cloudstream3.extractors.Vidaraw
 import com.lagradost.cloudstream3.extractors.Vidarax
 import com.lagradost.cloudstream3.extractors.Vidavaca
 import com.lagradost.cloudstream3.extractors.Vide0Net
+import com.lagradost.cloudstream3.extractors.Vidlago
 import com.lagradost.cloudstream3.extractors.Vidmatrixa
 import com.lagradost.cloudstream3.extractors.Vids
 import com.lagradost.cloudstream3.extractors.Vidsonic
@@ -1541,6 +1542,7 @@ val extractorApis: AtomicMutableList<ExtractorApi> = atomicListOf(
     MovieLinkBdHost(),
     FreshLinksHost(),
     SeenSt(),
+    Vidlago(),
 )
 
 
