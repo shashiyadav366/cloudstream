@@ -2486,6 +2486,9 @@ private fun LinkListSheetContent(
     onOpen: (String) -> Unit,
     onClear: () -> Unit,
 ) {
+    // The URL is the LazyColumn key below; never let a duplicated entry (e.g. from
+    // an older stored history) crash composition with a duplicate-key error.
+    val uniqueItems = items.distinctBy { it.first }
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
         if (isTv) runCatching { firstFocus.requestFocus() }
@@ -2495,10 +2498,10 @@ private fun LinkListSheetContent(
         SheetHeader(
             title = title,
             onDismiss = onDismiss,
-            closeFocus = if (items.isEmpty()) firstFocus else null,
+            closeFocus = if (uniqueItems.isEmpty()) firstFocus else null,
         )
         Spacer(Modifier.height(8.dp))
-        if (items.isEmpty()) {
+        if (uniqueItems.isEmpty()) {
             Text(
                 text = emptyText,
                 style = MaterialTheme.typography.bodyMedium,
@@ -2512,7 +2515,7 @@ private fun LinkListSheetContent(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                itemsIndexed(items, key = { _, item -> item.first }) { index, item ->
+                itemsIndexed(uniqueItems, key = { _, item -> item.first }) { index, item ->
                     var rowModifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedShape())

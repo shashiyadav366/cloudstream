@@ -38,6 +38,11 @@ object BrowserHistory {
     private const val LIMIT = 200
 
     fun getAll(): List<BrowserVisit> = getKey<List<BrowserVisit>>(KEY).orEmpty()
+        // Stored lists can still contain duplicates (older builds, backup restores,
+        // concurrent read-modify-write in add()). The history sheet uses the URL as
+        // its LazyColumn key, so a duplicate crashes composition while scrolling.
+        // The list is newest-first, so the first occurrence wins.
+        .distinctBy { it.url.lowercase().trimEnd('/') }
 
     fun add(url: String, title: String) {
         val clean = BrowserUrls.cleanNavigationUrl(url) ?: return
