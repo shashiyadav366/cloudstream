@@ -7,7 +7,6 @@ import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
-import com.lagradost.cloudstream3.MainActivity.Companion.afterPluginsLoadedEvent
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
@@ -24,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlin.time.Duration.Companion.milliseconds
 
 class APIRepository(val api: MainAPI) {
     companion object {
@@ -47,7 +47,7 @@ class APIRepository(val api: MainAPI) {
         }
 
         fun isInvalidData(data: String): Boolean {
-            return data.isEmpty() || data == "[]" || data == "about:blank"
+            return data.isBlank() || data == "[]" || data == "about:blank"
         }
 
         data class SavedLoadResponse(
@@ -58,10 +58,8 @@ class APIRepository(val api: MainAPI) {
 
         private val cache = atomicListOf<SavedLoadResponse>()
 
-        init {
-            afterPluginsLoadedEvent += { forceReload ->
-                if (forceReload) cache.clear()
-            }
+        fun reloaded(forceReload: Boolean) {
+            if (forceReload) cache.clear()
         }
 
         /** Targeted invalidation for a single provider being added or removed. */
@@ -75,6 +73,43 @@ class APIRepository(val api: MainAPI) {
         fun getTimeout(desired: Long?): Long {
             return (desired ?: DEFAULT_TIMEOUT).coerceIn(MIN_TIMEOUT, MAX_TIMEOUT)
         }
+
+        fun findCache(name: String, url: String) = cache.withLock {
+            var found: LoadResponse? = null
+            for ((cacheTime, response, hash) in cache) {
+                // 10 min save
+                if (hash == (name to url) && (unixTime - cacheTime) < 60 * 10) {
+                    // A live page carries the session/player URL the provider made
+                    // for that moment. Playing it again from the cache is what makes
+                    // a live replay wait and then end in "No links found", so live
+                    // cards are always asked for again — exactly like opening a
+                    // fresh card from the provider.
+                    if (response.type.isLiveStream()) continue
+                    found = response
+                    break
+                }
+            }
+            found
+        }
+
+        fun insertCache(name: String, url: String, response: LoadResponse) {
+            val add = SavedLoadResponse(unixTime, response, name to url)
+
+            cache.withLock {
+                // Replace the entry of the same page instead of appending a
+                // duplicate: live pages are re-fetched on every open and would
+                // otherwise push the other cached pages out.
+                val existing = cache.indexOfFirst { it.hash == add.hash }
+                if (existing >= 0) {
+                    cache[existing] = add
+                } else if (cache.size > CACHE_SIZE) {
+                    cache[cacheIndex] = add // rolling cache
+                    cacheIndex = (cacheIndex + 1) % CACHE_SIZE
+                } else {
+                    cache.add(add)
+                }
+            }
+        }
     }
 
     val hasMainPage = api.hasMainPage
@@ -87,50 +122,18 @@ class APIRepository(val api: MainAPI) {
 
     suspend fun load(url: String): Resource<LoadResponse> {
         return safeApiCall {
-            withTimeout(getTimeout(api.loadTimeoutMs)) {
+            withTimeout(getTimeout(api.loadTimeoutMs).milliseconds) {
                 if (isInvalidData(url)) throw ErrorLoadingException()
                 val fixedUrl = api.fixUrl(url)
-                val lookingForHash = Pair(api.name, fixedUrl)
 
-                val cached = cache.withLock {
-                    var found: LoadResponse? = null
-                    for (item in cache) {
-                        // 10 min save
-                        if (item.hash == lookingForHash && (unixTime - item.unixTime) < 60 * 10) {
-                            // A live page carries the session/player URL the provider made
-                            // for that moment. Playing it again from the cache is what makes
-                            // a live replay wait and then end in "No links found", so live
-                            // cards are always asked for again — exactly like opening a
-                            // fresh card from the provider.
-                            if (item.response.type.isLiveStream()) continue
-                            found = item.response
-                            break
-                        }
-                    }
-                    found
-                }
+                val cached = findCache(api.name, fixedUrl)
 
                 if (cached != null) return@withTimeout cached
-                api.load(fixedUrl)?.also { response ->
-                    // Remove all blank tags as early as possible
-                    response.tags = response.tags?.filter { it.isNotBlank() }
-                    val add = SavedLoadResponse(unixTime, response, lookingForHash)
-
-                    cache.withLock {
-                        // Replace the entry of the same page instead of appending a
-                        // duplicate: live pages are re-fetched on every open and would
-                        // otherwise push the other cached pages out.
-                        val existing = cache.indexOfFirst { it.hash == lookingForHash }
-                        if (existing >= 0) {
-                            cache[existing] = add
-                        } else if (cache.size > CACHE_SIZE) {
-                            cache[cacheIndex] = add // rolling cache
-                            cacheIndex = (cacheIndex + 1) % CACHE_SIZE
-                        } else {
-                            cache.add(add)
-                        }
-                    }
-                } ?: throw ErrorLoadingException()
+                val response = api.load(fixedUrl) ?: throw ErrorLoadingException()
+                // Remove all blank tags as early as possible
+                response.tags = response.tags?.filter { it.isNotBlank() }
+                insertCache(api.name, fixedUrl, response)
+                response
             }
         }
     }
@@ -140,7 +143,7 @@ class APIRepository(val api: MainAPI) {
             return Resource.Success(newSearchResponseList(emptyList()))
 
         return safeApiCall {
-            withTimeout(getTimeout(api.searchTimeoutMs)) {
+            withTimeout(getTimeout(api.searchTimeoutMs).milliseconds) {
                 (api.search(query, page)
                     ?: throw ErrorLoadingException())
                 //                .filter { typesActive.contains(it.type) }
@@ -153,7 +156,7 @@ class APIRepository(val api: MainAPI) {
             return Resource.Success(newSearchResponseList(emptyList()))
 
         return safeApiCall {
-            withTimeout(getTimeout(api.quickSearchTimeoutMs)) {
+            withTimeout(getTimeout(api.quickSearchTimeoutMs).milliseconds) {
                 newSearchResponseList(
                     api.quickSearch(query) ?: throw ErrorLoadingException(),
                     false
@@ -165,7 +168,7 @@ class APIRepository(val api: MainAPI) {
     suspend fun waitForHomeDelay() {
         val delta = api.sequentialMainPageScrollDelay + api.lastHomepageRequest - unixTimeMS
         if (delta < 0) return
-        delay(delta)
+        delay(delta.milliseconds)
     }
 
     suspend fun getMainPage(
@@ -174,7 +177,7 @@ class APIRepository(val api: MainAPI) {
         skipCategory: ((String) -> Boolean)? = null
     ): Resource<List<HomePageResponse?>> {
         return safeApiCall {
-            withTimeout(getTimeout(api.getMainPageTimeoutMs)) {
+            withTimeout(getTimeout(api.getMainPageTimeoutMs).milliseconds) {
                 api.lastHomepageRequest = unixTimeMS
 
                 nameIndex?.let { api.mainPage.getOrNull(it) }?.let { data ->
@@ -198,7 +201,7 @@ class APIRepository(val api: MainAPI) {
                         var first = true
                         pages.map { data ->
                             if (!first) // dont want to sleep on first request
-                                delay(api.sequentialMainPageDelay)
+                                delay(api.sequentialMainPageDelay.milliseconds)
                             first = false
 
                             api.getMainPage(
@@ -235,14 +238,13 @@ class APIRepository(val api: MainAPI) {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (isInvalidData(data)) return false // this makes providers cleaner
-        return try {
-            withTimeout(getTimeout(api.loadLinksTimeoutMs)) {
+        return !isInvalidData(data) && try {
+            withTimeout(getTimeout(api.loadLinksTimeoutMs).milliseconds) {
                 api.loadLinks(data, isCasting, subtitleCallback, callback)
             }
         } catch (throwable: Throwable) {
             logError(throwable)
             return false
-        }
+        } // this makes providers cleaner
     }
 }

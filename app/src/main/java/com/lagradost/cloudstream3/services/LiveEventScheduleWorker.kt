@@ -98,7 +98,7 @@ class LiveEventScheduleWorker(
             }
             if (LiveEventSchedule.findApis().isEmpty()) {
                 PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(
-                    applicationContext
+                    applicationContext, false
                 )
                 PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(
                     applicationContext,

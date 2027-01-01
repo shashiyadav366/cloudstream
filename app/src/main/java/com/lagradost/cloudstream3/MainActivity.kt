@@ -619,7 +619,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         val hideForBrowserFullscreen = BrowserFullscreenChrome.isActive
         binding?.apply {
             navRailView.isVisible =
-                isNavVisible && isLandscape() && !hideForBrowserFullscreen
+                isNavVisible && isLandscape() && !isLayout(TV or EMULATOR) && !hideForBrowserFullscreen
             navView.isVisible =
                 isNavVisible && !isLandscape() && !hideForBrowserFullscreen
             navHostFragment.apply {
@@ -1048,11 +1048,11 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                         true
                     )
                 ) {
-                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
-                    afterPluginsLoadedEvent.invoke(false)
+                    // finish=false: the callee itself invokes afterPluginsLoadedEvent(false)
+                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity, false)
                     PluginHardRefresh.runIfNeeded(this@MainActivity)
                 } else {
-                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
+                    ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity, false)
                 }
 
                 // 4. Local plugins last.
@@ -1635,11 +1635,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                             this@MainActivity
                         )
                     } else {
-                        ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
-                        // What the update above does when it is done. Home, Search and the
-                        // download queue wait for these.
-                        PluginManager.loadedOnlinePlugins = true
-                        afterPluginsLoadedEvent.invoke(false)
+                        ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity, true)
                     }
 
                     //Automatically download not existing plugins, using mode specified.

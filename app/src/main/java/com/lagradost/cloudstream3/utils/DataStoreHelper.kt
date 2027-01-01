@@ -26,6 +26,9 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.syncproviders.AccountManager
 import com.lagradost.cloudstream3.syncproviders.SyncAPI
+import com.lagradost.cloudstream3.ui.WatchType
+import com.lagradost.cloudstream3.ui.home.AndroidRepository
+import com.lagradost.cloudstream3.ui.home.ContinueWatching
 import com.lagradost.cloudstream3.ui.library.ListSorting
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.NEXT_WATCH_EPISODE_PERCENTAGE
@@ -36,6 +39,8 @@ import com.lagradost.cloudstream3.isLiveStream
 import com.lagradost.cloudstream3.utils.AppContextUtils.filterProviderByPreferredMedia
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.serializers.WriteOnlySerializer
+import com.mihon.common.preference.AndroidAccountPreferenceStore
+import com.mihon.common.preference.DataPreferenceStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -51,6 +56,8 @@ import kotlin.reflect.KProperty
 
 const val VIDEO_POS_DUR = "video_pos_dur"
 const val VIDEO_WATCH_STATE = "video_watch_state"
+const val RESULT_WATCH_STATE = "result_watch_state"
+const val RESULT_WATCH_STATE_DATA = "result_watch_state_data"
 const val RESULT_FAVORITES_STATE_DATA = "result_favorites_state_data"
 const val RESULT_RESUME_WATCHING = "result_resume_watching_2" // Changed due to id changes
 const val RESULT_RESUME_WATCHING_OLD = "result_resume_watching"
@@ -290,6 +297,10 @@ object DataStoreHelper {
             MainActivity.reloadHomeEvent(true)
         }
         _selectedAccountNumberFlow.value += 1
+
+        // Notify that the associated keys have changed to make the view models update them
+        AndroidAccountPreferenceStore.setAccount(account.keyIndex)
+        DataPreferenceStore.keyFlow.tryEmit("data_store_helper/account_key_index")
     }
 
     fun getDefaultAccount(context: Context): Account {
@@ -385,6 +396,67 @@ object DataStoreHelper {
                     score = Score.fromOld(value)
                 }
             }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class) // KeepGeneratedSerializer is an experimental annotation for now
+    @KeepGeneratedSerializer
+    @Serializable(with = BookmarkedData.Serializer::class)
+    data class BookmarkedData(
+        @JsonProperty("bookmarkedTime") @SerialName("bookmarkedTime") val bookmarkedTime: Long,
+        @JsonProperty("id") @SerialName("id") override var id: Int?,
+        @JsonProperty("latestUpdatedTime") @SerialName("latestUpdatedTime") override val latestUpdatedTime: Long,
+        @JsonProperty("name") @SerialName("name") override val name: String,
+        @JsonProperty("url") @SerialName("url") override val url: String,
+        @JsonProperty("apiName") @SerialName("apiName") override val apiName: String,
+        @JsonProperty("type") @SerialName("type") override var type: TvType?,
+        @JsonProperty("posterUrl") @SerialName("posterUrl") override var posterUrl: String?,
+        @JsonProperty("year") @SerialName("year") override val year: Int?,
+        @JsonProperty("syncData") @SerialName("syncData") override val syncData: Map<String, String>? = null,
+        @JsonProperty("quality") @SerialName("quality") override var quality: SearchQuality? = null,
+        @JsonProperty("posterHeaders") @SerialName("posterHeaders") override var posterHeaders: Map<String, String>? = null,
+        @JsonProperty("plot") @SerialName("plot") override val plot: String? = null,
+        @JsonProperty("score") @SerialName("score") override var score: Score? = null,
+        @JsonProperty("tags") @SerialName("tags") override val tags: List<String>? = null,
+    ) : LibrarySearchResponse(
+        id,
+        latestUpdatedTime,
+        name,
+        url,
+        apiName,
+        type,
+        posterUrl,
+        year,
+        syncData,
+        quality,
+        posterHeaders,
+        plot,
+    ) {
+        object Serializer : WriteOnlySerializer<BookmarkedData>(
+            BookmarkedData.generatedSerializer(),
+            setOf("rating"),
+        )
+
+        fun toLibraryItem(id: String): SyncAPI.LibraryItem {
+            return SyncAPI.LibraryItem(
+                name,
+                url,
+                id,
+                null,
+                null,
+                null,
+                latestUpdatedTime,
+                apiName,
+                type,
+                posterUrl,
+                posterHeaders,
+                quality,
+                year?.toYear(),
+                this.id,
+                plot = this.plot,
+                score = this.score,
+                tags = this.tags,
+            )
+        }
     }
 
     @OptIn(ExperimentalSerializationApi::class) // KeepGeneratedSerializer is an experimental annotation for now
@@ -492,6 +564,15 @@ object DataStoreHelper {
         removeKeys("$currentAccount/$VIDEO_POS_DUR")
     }
 
+    fun deleteBookmarkedData(id: Int?) {
+        if (id == null) return
+        AndroidRepository.bookmarks.set(selectedKeyIndex, id, null)
+        /*
+        AccountManager.localListApi.requireLibraryRefresh = true
+        removeKey("$currentAccount/$RESULT_WATCH_STATE", id.toString())
+        removeKey("$currentAccount/$RESULT_WATCH_STATE_DATA", id.toString())*/
+    }
+
     fun getAllResumeStateIds(): List<Int>? {
         val folder = "$currentAccount/$RESULT_RESUME_WATCHING"
         return getKeys(folder)?.mapNotNull {
@@ -578,8 +659,9 @@ object DataStoreHelper {
         if (isNsfwSession()) return
         if (parentId == null) return
         val scope = pluginProgressScope(sourcePlugin)
+        val account = selectedKeyIndex
         setKey(
-            "$currentAccount/$RESULT_RESUME_WATCHING",
+            "$account/$RESULT_RESUME_WATCHING",
             resumeWatchingKey(parentId.toString(), scope),
             DownloadObjects.ResumeWatching(
                 parentId,
@@ -595,6 +677,7 @@ object DataStoreHelper {
                 episodeData,
             )
         )
+        ContinueWatching.notifyChanged(account, parentId)
     }
 
     private fun removeLastWatchedOld(parentId: Int?) {
@@ -605,10 +688,12 @@ object DataStoreHelper {
     fun removeLastWatched(parentId: Int?, sourcePlugin: String? = null) {
         if (parentId == null) return
         val scope = pluginProgressScope(sourcePlugin)
+        val account = selectedKeyIndex
         removeKey(
-            "$currentAccount/$RESULT_RESUME_WATCHING",
+            "$account/$RESULT_RESUME_WATCHING",
             resumeWatchingKey(parentId.toString(), scope),
         )
+        ContinueWatching.notifyChanged(account, parentId)
     }
 
     fun getLastWatched(id: Int?, sourcePlugin: String? = null): DownloadObjects.ResumeWatching? {
