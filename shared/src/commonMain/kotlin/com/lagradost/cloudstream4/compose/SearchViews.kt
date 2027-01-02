@@ -38,6 +38,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.remember
@@ -53,6 +56,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.PreviewLightDark
@@ -103,13 +111,20 @@ const val HORIZONTAL_ASPECT_RATIO: Float = 1.0f / 0.63f
 const val VERTICAL_ASPECT_RATIO: Float = 0.63f
 val VERTICAL_POSTER_WIDTH = 120.dp
 val HORIZONTAL_POSTER_WIDTH = 240.dp
+
+/**
+ * Global poster scale from the poster_size_key setting (+10% per step, as in
+ * fe69 HomeChildItemAdapter.updatePosterSize). Set by the app/desktop shells
+ * from the collected setting; layout widths in [posterWidth] follow it.
+ */
+var POSTER_SCALE: Float by mutableStateOf(1f)
 val FOCUS_EXTRA_WIDTH = 20.dp
 val TINY_SIZE = 14.dp
 
 fun posterWidth(isHorizontal: Boolean) = if (isHorizontal) {
-    HORIZONTAL_POSTER_WIDTH
+    HORIZONTAL_POSTER_WIDTH * POSTER_SCALE
 } else {
-    VERTICAL_POSTER_WIDTH
+    VERTICAL_POSTER_WIDTH * POSTER_SCALE
 }
 
 fun posterAspectRatio(isHorizontal: Boolean) = if (isHorizontal) {
@@ -280,9 +295,9 @@ fun DubSubLabel(
  * */
 @Composable
 @ReadOnlyComposable
-fun calculateImageSize(isHorizontal: Boolean): coil3.size.Size {
+fun calculateImageSize(isHorizontal: Boolean, scale: Float = 1f): coil3.size.Size {
     val aspectRatio = posterAspectRatio(isHorizontal)
-    val widthInDp = posterWidth(isHorizontal)
+    val widthInDp = posterWidth(isHorizontal) * scale
 
     return with(LocalDensity.current) {
         val width = widthInDp.toPx()
@@ -313,6 +328,18 @@ fun SearchResponseItem(
     imageSize: coil3.size.Size? = null,
 ) {
     val settings = LocalItemConfiguration.current
+    // fe69: custom-live cricket/sports cards carry a red dot before the title.
+    val isCustomLiveCard = response.apiName == "Custom Live Stream" &&
+        (response.url.contains("/cricket/", ignoreCase = true) ||
+            response.url.contains("/sports/", ignoreCase = true))
+    val displayName = if (isCustomLiveCard) {
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = Color(0xFFFF4438), fontSize = 10.sp)) { append("● ") }
+            append(response.name)
+        }
+    } else {
+        AnnotatedString(response.name)
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val imageRequest = response.imageRequest(imageSize)
 
@@ -447,7 +474,7 @@ fun SearchResponseItem(
                         } else if (showText) {
                             Text(
                                 modifier = Modifier.fillMaxWidth(),
-                                text = response.name,
+                                text = displayName,
                                 style = MaterialTheme.typography.bodyMediumEmphasized,
                                 color = whiteColor,
                                 maxLines = 2,
@@ -534,7 +561,7 @@ fun SearchResponseItem(
                     customText()
                 } else if (showText) {
                     Text(
-                        text = response.name,
+                        text = displayName,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                         maxLines = 2,

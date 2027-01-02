@@ -83,6 +83,9 @@ fun buildDefaultClient(context: Context, ignoreSSL: Boolean = false): OkHttpClie
                 13 -> addDnsSbDnsTls()
                 14 -> addDNSWatchDnsTls()
                 15 -> addCanadianShieldDnsTls()
+                16 -> addGoogleDnsIp()
+                17 -> addCloudFlareDnsIp()
+
             }
         }
         // Needs to be build as otherwise the other builders will change this object

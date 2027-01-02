@@ -618,16 +618,21 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
         val hideForBrowserFullscreen = BrowserFullscreenChrome.isActive
         binding?.apply {
+            // TV uses the labeled top toolbar instead of the left rail
+            // (top bar lives only in activity_main_tv); rail remains for
+            // phone/tablet landscape. Browser is in the shared menu for both.
             navRailView.isVisible =
                 isNavVisible && isLandscape() && !isLayout(TV or EMULATOR) && !hideForBrowserFullscreen
             navView.isVisible =
                 isNavVisible && !isLandscape() && !hideForBrowserFullscreen
+            root.findViewById<View>(R.id.nav_top_view)?.isVisible =
+                isNavVisible && isLandscape() && !hideForBrowserFullscreen
             navHostFragment.apply {
                 val marginPx = resources.getDimensionPixelSize(R.dimen.nav_rail_view_width)
                 layoutParams =
                     (navHostFragment.layoutParams as ViewGroup.MarginLayoutParams).apply {
                         marginStart =
-                            if (isNavVisible && isLandscape() && isLayout(TV or EMULATOR) &&
+                            if (isNavVisible && isLandscape() && !isLayout(TV or EMULATOR) &&
                                 !hideForBrowserFullscreen
                             ) marginPx else 0
                     }
@@ -1537,6 +1542,15 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                 padTop = false
             )
 
+            root.findViewById<View>(R.id.nav_top_view)?.let { topView ->
+                fixSystemBarsPadding(
+                    topView,
+                    heightResId = R.dimen.nav_view_height,
+                    padTop = true,
+                    overlayCutout = false
+                )
+            }
+
             composeView.apply {
                 setContent {
                     CloudStreamThemeAppSettings {
@@ -1926,6 +1940,21 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
         }
 
+        // TV top toolbar: same destinations/menu as rail + bottom nav.
+        binding?.root?.findViewById<com.google.android.material.bottomnavigation.BottomNavigationView>(
+            R.id.nav_top_view
+        )?.apply {
+            itemRippleColor = rippleColor
+            itemActiveIndicatorColor = rippleColor
+            setupWithNavController(navController)
+            setOnItemSelectedListener { item ->
+                onNavDestinationSelected(
+                    item,
+                    navController
+                )
+            }
+        }
+
         binding?.navRailView?.apply {
             if (isLayout(PHONE)) {
                 itemRippleColor = rippleColor
@@ -1992,7 +2021,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         }
 
         val rail = binding?.navRailView
-        if (rail != null) {
+        if (rail != null && !isLayout(TV or EMULATOR)) {
             binding?.navRailView?.labelVisibilityMode =
                 NavigationRailView.LABEL_VISIBILITY_UNLABELED
             //val focus = mutableSetOf<Int>()

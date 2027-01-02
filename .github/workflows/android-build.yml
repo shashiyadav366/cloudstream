@@ -80,7 +80,20 @@ jobs:
       - name: Cleanup previous automatic release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release delete pre-release --yes --cleanup-tag || true
+        run: |
+          gh release delete pre-release --yes --cleanup-tag || true
+          # Tag deletion propagates asynchronously: creating the replacement
+          # release in that window makes POST /releases fail with HTTP 500.
+          # Wait until the tag is actually gone (404) before recreating it.
+          for i in $(seq 1 30); do
+            if ! gh api "repos/${{ github.repository }}/git/ref/tags/pre-release" >/dev/null 2>&1; then
+              echo "pre-release tag confirmed deleted"
+              break
+            fi
+            echo "waiting for pre-release tag deletion... ($i)"
+            gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/pre-release" >/dev/null 2>&1 || true
+            sleep 10
+          done
 
       - name: Create GitHub Release
         env:
@@ -92,12 +105,30 @@ jobs:
           # repository's workflow token cannot do ("Resource not accessible by
           # integration"). That left every release a draft, and a draft is invisible to
           # GET /releases/tags/<tag>, so the in-app updater failed with a 404.
-          gh release create pre-release \
-            --target "$GITHUB_SHA" \
-            --title "CloudStream v$VERSION" \
-            --notes "Automatic build of the latest code. App version: $VERSION" \
-            "dist/app-prerelease-release.apk" \
-            "dist/$VERSION.apk"
+          # The create POST can also return a transient HTTP 500, so retry a few times;
+          # if the release was actually created, just (re)upload the assets instead.
+          set +e
+          for attempt in 1 2 3 4 5; do
+            if gh release create pre-release \
+              --target "$GITHUB_SHA" \
+              --title "CloudStream v$VERSION" \
+              --notes "Automatic build of the latest code. App version: $VERSION" \
+              "dist/app-prerelease-release.apk" \
+              "dist/$VERSION.apk"; then
+              echo "release created on attempt $attempt"
+              exit 0
+            fi
+            echo "create attempt $attempt failed"
+            if gh release view pre-release >/dev/null 2>&1; then
+              echo "release exists; (re)uploading assets"
+              gh release upload pre-release \
+                "dist/app-prerelease-release.apk" \
+                "dist/$VERSION.apk" --clobber && exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::failed to create the pre-release after 5 attempts"
+          exit 1
 
       - name: Verify the release is published
         env:

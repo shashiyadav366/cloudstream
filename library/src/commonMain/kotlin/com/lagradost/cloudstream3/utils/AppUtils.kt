@@ -55,6 +55,16 @@ object AppUtils {
         return mapper.readValue(value, kClass.java)
     }
 
+    /**
+     * Compat shim for extensions compiled against builds that expose
+     * tryParseJsonHelper(String, Class): parse or return null on failure,
+     * mirroring parseJson above. Static so dex callers can reach it.
+     */
+    @JvmStatic
+    fun tryParseJsonHelper(value: String, clazz: Class<*>): Any? {
+        return runCatching { parseJson(value, clazz.kotlin) }.getOrNull()
+    }
+
     // This is inlined code and can easily cause breakage in extensions!
     // Watch out when editing this to make sure stable also supports all inlined code!
     inline fun <reified T : Any> parseJson(value: String): T {

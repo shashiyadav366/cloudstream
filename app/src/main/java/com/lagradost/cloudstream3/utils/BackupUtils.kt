@@ -243,6 +243,12 @@ object BackupUtils {
         // backups made before this field existed still restore.
         @JsonProperty("m3u_playlists") @SerialName("m3u_playlists")
         val m3uPlaylists: List<M3uPlaylist>? = null,
+        // New-UI shared account/general settings live in the separate
+        // "rebuild_preference" file (selectedApi, home toggles, pinned
+        // providers, ...), which the sections above never covered. Nullable
+        // so backups made before this field existed still restore.
+        @JsonProperty("rebuild_prefs") @SerialName("rebuild_prefs")
+        val rebuildPrefs: BackupVars? = null,
     )
 
     /** Keys of the cached card details that Continue Watching needs to show an entry. */
@@ -420,6 +426,18 @@ object BackupUtils {
             allData.filter { it.value as? Set<String> != null } as? Map<String, Set<String>>,
         )
 
+        val rebuildAll = context.getSharedPreferences("rebuild_preference", Context.MODE_PRIVATE)
+            .all
+            .filter { it.key.isTransferable() }
+        val rebuildSorted = BackupVars(
+            rebuildAll.filter { it.value is Boolean } as? Map<String, Boolean>,
+            rebuildAll.filter { it.value is Int } as? Map<String, Int>,
+            rebuildAll.filter { it.value is String } as? Map<String, String>,
+            rebuildAll.filter { it.value is Float } as? Map<String, Float>,
+            rebuildAll.filter { it.value is Long } as? Map<String, Long>,
+            rebuildAll.filter { it.value as? Set<String> != null } as? Map<String, Set<String>>,
+        )
+
         val allSettingsSorted = BackupVars(
             allSettings.filter { it.value is Boolean } as? Map<String, Boolean>,
             allSettings.filter { it.value is Int } as? Map<String, Int>,
@@ -434,6 +452,7 @@ object BackupUtils {
             allSettingsSorted,
             ChildProviderSettings.backup(context),
             M3uPlaylistSettings.backup(context),
+            rebuildSorted,
         )
     }
 
@@ -487,6 +506,33 @@ object BackupUtils {
             context.restoreMap(backupFile.datastore.float)
             context.restoreMap(backupFile.datastore.long)
             context.restoreMap(backupFile.datastore.stringSet)
+
+            // New-UI account/general settings (rebuild_preference file):
+            // selected home provider, home toggles, pinned providers, ...
+            backupFile.rebuildPrefs?.let { vars ->
+                val editor = context.getSharedPreferences(
+                    "rebuild_preference", Context.MODE_PRIVATE
+                ).edit()
+                vars.bool?.forEach { (key, value) ->
+                    if (key.isTransferable()) editor.putBoolean(key, value)
+                }
+                vars.int?.forEach { (key, value) ->
+                    if (key.isTransferable()) editor.putInt(key, value)
+                }
+                vars.string?.forEach { (key, value) ->
+                    if (key.isTransferable()) editor.putString(key, value)
+                }
+                vars.float?.forEach { (key, value) ->
+                    if (key.isTransferable()) editor.putFloat(key, value)
+                }
+                vars.long?.forEach { (key, value) ->
+                    if (key.isTransferable()) editor.putLong(key, value)
+                }
+                vars.stringSet?.forEach { (key, value) ->
+                    if (key.isTransferable()) editor.putStringSet(key, value)
+                }
+                editor.commit()
+            }
 
             // Put the saved browser cookies back into WebView so the source page can also refresh
             // signed links. Direct playback from Recently played works from the saved headers even

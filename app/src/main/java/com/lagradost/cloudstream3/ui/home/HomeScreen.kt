@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.res.Configuration
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -17,6 +18,7 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -60,6 +63,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SheetValue
@@ -70,7 +74,10 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
@@ -88,6 +95,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -95,7 +103,11 @@ import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.ColorPainter
@@ -103,6 +115,7 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.preference.PreferenceManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -114,16 +127,23 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
+import com.lagradost.cloudstream3.plugins.RepositoryManager.getProviderLabel
 import com.lagradost.cloudstream3.APIHolder.unixTimeMS
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKeys
@@ -140,8 +160,9 @@ import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.throwAbleToResource
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamApi
+import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
 import com.lagradost.cloudstream3.syncproviders.AccountManager
-import com.lagradost.cloudstream3.ui.WatchType
 import com.lagradost.cloudstream3.ui.download.DOWNLOAD_ACTION_PLAY_FILE
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup.handleDownloadClick
 import com.lagradost.cloudstream3.ui.download.DownloadClickEvent
@@ -156,11 +177,8 @@ import com.lagradost.cloudstream3.ui.settings.extensions.ExtensionsScreen.conten
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE_BACKUP
-import com.lagradost.cloudstream3.utils.DataStoreHelper.BookmarkedData
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getViewPos
 import com.lagradost.cloudstream3.utils.RESULT_RESUME_WATCHING
-import com.lagradost.cloudstream3.utils.RESULT_WATCH_STATE
-import com.lagradost.cloudstream3.utils.RESULT_WATCH_STATE_DATA
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream4.compose.BlackButton
@@ -225,6 +243,7 @@ import com.lagradost.cloudstream4.viewmodels.HomeAction
 import com.lagradost.cloudstream4.viewmodels.HomeEffect
 import com.lagradost.cloudstream4.viewmodels.HomeState
 import com.lagradost.cloudstream4.viewmodels.HomeViewModel
+import com.lagradost.cloudstream4.Database
 import com.lagradost.cloudstream4.viewmodels.ImmutableAPI
 import com.lagradost.cloudstream4.viewmodels.ImmutableBookmarkSet
 import com.lagradost.cloudstream4.viewmodels.ImmutableHero
@@ -251,6 +270,8 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
@@ -276,12 +297,27 @@ object ContinueWatching : PlatformAccountRepository {
     fun get(account: Int, id: Int): ImmutableSearchResponse? {
         val folder = "$account/$RESULT_RESUME_WATCHING"
 
+        // Local entries may be plugin-scoped ("<id>|<scope>", see
+        // DataStoreHelper.resumeWatchingKey). Prefer the flat entry, then the
+        // newest scoped entry for this id.
         val resume = getKey<DownloadObjects.ResumeWatching>(
             folder,
             id.toString(),
-        ) ?: return null
+        ) ?: getKeys(folder)?.mapNotNull { key ->
+            val entryKey = key.removePrefix("$folder/")
+            if (!entryKey.startsWith("$id|")) return@mapNotNull null
+            getKey<DownloadObjects.ResumeWatching>(folder, entryKey)
+        }?.maxByOrNull { it.updateTime } ?: return null
 
+        // Headers are scoped the same way (DataStoreHelper.headerCacheKey);
+        // fall back to the legacy flat key for unscoped entries.
+        val headerKey =
+            com.lagradost.cloudstream3.utils.DataStoreHelper.headerCacheKey(
+                resume.parentId, resume.sourcePlugin
+            )
         val headerCache = getKey<DownloadObjects.DownloadHeaderCached>(
+            DOWNLOAD_HEADER_CACHE, headerKey
+        ) ?: getKey<DownloadObjects.DownloadHeaderCached>(
             DOWNLOAD_HEADER_CACHE, resume.parentId.toString()
         )
 
@@ -290,10 +326,12 @@ object ContinueWatching : PlatformAccountRepository {
             // Because downloads automatically pruned outdated download headers we
             // removed resume watching data. We should restore the data for affected users.
             val oldData = getKey<DownloadObjects.DownloadHeaderCached>(
+                DOWNLOAD_HEADER_CACHE_BACKUP, headerKey
+            ) ?: getKey<DownloadObjects.DownloadHeaderCached>(
                 DOWNLOAD_HEADER_CACHE_BACKUP, resume.parentId.toString()
             ) ?: return null
             // Restore data
-            setKey(DOWNLOAD_HEADER_CACHE, resume.parentId.toString(), oldData)
+            setKey(DOWNLOAD_HEADER_CACHE, headerKey, oldData)
             oldData
         } else {
             headerCache
@@ -329,6 +367,13 @@ object ContinueWatching : PlatformAccountRepository {
         val folder = "$account/$RESULT_RESUME_WATCHING"
         if (value == null) {
             removeKey(folder, id.toString())
+            // Also drop plugin-scoped variants, otherwise sync() would
+            // resurrect the entry from a scoped key.
+            getKeys(folder)?.forEach { key ->
+                if (key.removePrefix("$folder/").startsWith("$id|")) {
+                    removeKey(folder, key.removePrefix("$folder/"))
+                }
+            }
             flow.update { flowValue ->
                 flowValue.edit(account) {
                     removing(id)
@@ -371,131 +416,66 @@ object ContinueWatching : PlatformAccountRepository {
         val folder = "$account/$RESULT_RESUME_WATCHING/"
         val keys = getKeys(folder) ?: return persistentMapOf()
         return keys.mapNotNull { key ->
-            val id = key.removePrefix(folder).toIntOrNull() ?: return@mapNotNull null
+            val id = key.removePrefix(folder).substringBefore('|').toIntOrNull()
+                ?: return@mapNotNull null
             id to (get(account, id) ?: return@mapNotNull null)
         }.toMap().toPersistentMap()
     }
 }
 
 object Bookmarks : PlatformAccountRepository {
-    fun get(account: Int, id: Int): ImmutableSearchResponse? {
-        val watchState = WatchType.fromInternalId(
-            getKey<Int>(
-                "$account/$RESULT_WATCH_STATE",
-                id.toString(),
-                null,
-            )
-        )
-        if (watchState == WatchType.NONE) {
-            return null
-        }
-        val response =
-            getKey<BookmarkedData>("$account/$RESULT_WATCH_STATE_DATA", id.toString())
-                ?: return null
-        return ImmutableSearchResponse(
-            name = response.name,
-            url = response.url,
-            apiName = response.apiName,
-            type = response.type,
-            year = response.year,
-            posterUrl = response.posterUrl,
-            posterHeaders = response.posterHeaders?.toPersistentMap()
-                ?: persistentMapOf(),
-            id = id,
-            quality = response.quality,
-            score = response.score,
-            addedTime = response.bookmarkedTime,
-            updateTime = response.latestUpdatedTime,
-            tags = response.tags?.toPersistentList() ?: persistentListOf(),
-            plot = response.plot,
-            syncData = response.syncData?.toPersistentMap() ?: persistentMapOf(),
-            bookmark = watchState.internalId
-        )
-    }
+    // Watch-status/bookmarks logic removed (fe69 local decision): the shared
+    // VM still expects a repository, so this intentionally stores nothing.
+    override fun set(account: Int, id: Int, value: ImmutableSearchResponse?) = Unit
 
-    fun sync(account: Int): PersistentMap<Int, ImmutableSearchResponse> {
-        val folder = "$account/$RESULT_WATCH_STATE/"
-        val keys = getKeys(folder) ?: return persistentMapOf()
-        return keys.mapNotNull { key ->
-            val id = key.removePrefix(folder).toIntOrNull() ?: return@mapNotNull null
-            id to (get(account, id) ?: return@mapNotNull null)
-        }.toMap().toPersistentMap()
-    }
+    override suspend fun notifyLoadAccount(account: Int) = Unit
 
     override val flow: MutableStateFlow<PersistentMap<Int, PersistentMap<Int, ImmutableSearchResponse>>> =
         MutableStateFlow(persistentMapOf())
-
-    override fun set(
-        account: Int,
-        id: Int,
-        value: ImmutableSearchResponse?
-    ) {
-        val folder = "$account/$RESULT_WATCH_STATE_DATA"
-        val stateFolder = "$account/$RESULT_WATCH_STATE"
-        if (value?.bookmark == null || value.bookmark == WatchType.NONE.internalId) {
-            removeKey(folder, id.toString())
-            removeKey(stateFolder, id.toString())
-            flow.update { flowValue ->
-                flowValue.edit(account) {
-                    removing(id)
-                }
-            }
-        } else {
-            setKey(
-                stateFolder,
-                id.toString(),
-                value.bookmark!!,
-            )
-            val latestUpdatedTime = unixTimeMS
-            val bookmarkedTime = value.addedTime ?: unixTimeMS
-            setKey(
-                folder, id.toString(),
-                BookmarkedData(
-                    bookmarkedTime = bookmarkedTime,
-                    id = id,
-                    latestUpdatedTime = latestUpdatedTime,
-                    name = value.name,
-                    url = value.url,
-                    apiName = value.apiName,
-                    type = value.type,
-                    posterUrl = value.posterUrl,
-                    posterHeaders = value.posterHeaders,
-                    year = value.year,
-                    syncData = value.syncData,
-                    plot = value.plot,
-                    tags = value.tags,
-                    score = value.score
-                )
-            )
-
-            flow.update { flowValue ->
-                flowValue.edit(account) {
-                    putting(
-                        id,
-                        value.copy(addedTime = bookmarkedTime, updateTime = latestUpdatedTime)
-                    )
-                }
-            }
-        }
-
-        AccountManager.localListApi.requireLibraryRefresh = true
-    }
-
-    override suspend fun notifyLoadAccount(account: Int) {
-        val newData = sync(account)
-        flow.update { value ->
-            val oldItems = value[account] ?: persistentMapOf()
-
-            /** Keep old Uuid's */
-            val newItems = newData.mutate { edit ->
-                for ((key, response) in edit) {
-                    edit[key] = response.copy(uuid = oldItems[key]?.uuid ?: response.uuid)
-                }
-            }
-            value.putting(account, newItems)
-        }
-    }
 }
+
+/** Average artwork colour darkened for ambient fill, ported from fe69 (24x24 sample). */
+private fun averageColorOf(source: android.graphics.Bitmap): Int? = runCatching {
+    val software = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+        source.config == android.graphics.Bitmap.Config.HARDWARE
+    ) {
+        source.copy(android.graphics.Bitmap.Config.ARGB_8888, false) ?: source
+    } else {
+        source
+    }
+    val scaled = android.graphics.Bitmap.createScaledBitmap(software, 24, 24, true)
+    try {
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        var n = 0
+        for (y in 0 until scaled.height) {
+            for (x in 0 until scaled.width) {
+                val px = scaled.getPixel(x, y)
+                r += android.graphics.Color.red(px)
+                g += android.graphics.Color.green(px)
+                b += android.graphics.Color.blue(px)
+                n++
+            }
+        }
+        if (n == 0) {
+            null
+        } else {
+            val darkening = 0.78f
+            android.graphics.Color.rgb(
+                ((r / n) * darkening).toInt().coerceIn(0, 255),
+                ((g / n) * darkening).toInt().coerceIn(0, 255),
+                ((b / n) * darkening).toInt().coerceIn(0, 255),
+            )
+        }
+    } finally {
+        if (scaled !== software) scaled.recycle()
+        if (software !== source) software.recycle()
+    }
+}.getOrNull()
+
+/** Per-URL average artwork colours for hero ambient fills (fe69 behaviour). */
+private val ambientColors = mutableStateMapOf<String, Color>()
 
 object AndroidRepository : PlatformRepository {
     private val waitForLoad = Channel<Unit>(
@@ -510,6 +490,7 @@ object AndroidRepository : PlatformRepository {
 
     init {
         MainActivity.afterPluginsLoadedEvent += { forceReload ->
+            BridgedMainApi.clearServedCache()
             waitForLoad.trySend(Unit)
             if (forceReload) {
                 reloadHomepage.trySend(Unit)
@@ -523,10 +504,21 @@ object AndroidRepository : PlatformRepository {
         noPluginsFound.value = APIHolder.apis.isEmpty()
     }
 
+    // One bridged wrapper per provider: the shared VM keyes state by api
+    // instance identity (uuid map), so proxies must be stable per provider.
+    private val bridgedApis = ConcurrentHashMap<String, MainAPI>()
+
+    private fun bridged(api: MainAPI): MainAPI =
+        bridgedApis.getOrPut(HomeCategorySettings.providerKey(api)) {
+            BridgedMainApi(api) { reloadHomepage.trySend(Unit) }
+        }
+
+    private val customSourceApis = ConcurrentHashMap<String, MainAPI>()
+
     override suspend fun getApi(name: String): MainAPI? {
         val api = getApiFromNameNull(name)
         if (api != null) {
-            return api
+            return bridged(api)
         }
 
         /** Use the waitForLoad channel as a condition variable, to check when loadedOnlinePlugins */
@@ -534,15 +526,91 @@ object AndroidRepository : PlatformRepository {
             waitForLoad.receive()
             val api = getApiFromNameNull(name)
             if (api != null) {
-                return api
+                return bridged(api)
             }
         }
 
-        return getApiFromNameNull(name)
+        val resolved = getApiFromNameNull(name)
+        if (resolved != null) return bridged(resolved)
+
+        // fe69 custom home sources: virtual providers created on the fly,
+        // resolved exactly like the old home resolved them.
+        val ctx = CloudStreamApp.context ?: return null
+        val source = CustomHomeSources.findByName(ctx, name) ?: return null
+        customSourceApis[source.id]?.let { return it }
+        val created = CustomHomeSourceApi.create(source, ctx) ?: return null
+        customSourceApis[source.id] = created
+        return created
     }
 
     override val continueWatching = ContinueWatching
     override val bookmarks = Bookmarks
+
+    override fun getAllApis(database: Database): List<ImmutableAPI> {
+        // The custom-live builtin lives in its own registry and is mirrored
+        // into apis only while enabled; re-assert registration so the new
+        // home enumerates exactly the same providers as the local home.
+        CustomLiveStreamVisibility.ensureRegistered()
+        // Seed the saved fe69 home provider into the new home's selectedApi
+        // once, so the upgrade starts on the provider the user had selected.
+        if (database.account.home.selectedApi.get().isBlank()) {
+            com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage
+                ?.takeIf { it.isNotBlank() }
+                ?.let { database.account.home.selectedApi.set(it) }
+        }
+        val superApis = super<PlatformRepository>.getAllApis(database)
+        // fe69: fully-hidden plugins are excluded from the home provider
+        // list entirely (hide-entire-plugin in Home Categories).
+        val ctxForHidden = CloudStreamApp.context
+        val base = if (ctxForHidden == null) {
+            superApis
+        } else {
+            val hiddenPairs = APIHolder.apis.withLock {
+                APIHolder.apis.filter { HomeCategorySettings.isProviderFullyHidden(ctxForHidden, it) }
+                    .mapTo(HashSet()) { it.name to it.sourcePlugin }
+            }
+            if (hiddenPairs.isEmpty()) {
+                superApis
+            } else {
+                superApis.filterNot { (it.name to it.sourcePlugin) in hiddenPairs }
+            }
+        }
+        val ctx = CloudStreamApp.context ?: return base
+        val realNames = base.mapTo(HashSet(base.size)) { it.name }
+        // fe69 custom home sources appear as providers in the selector,
+        // exactly like the old home's provider list.
+        val customs = CustomHomeSources.all(ctx).mapNotNull { source ->
+            if (source.name in realNames) return@mapNotNull null
+            val api = CustomHomeSourceApi.create(source, ctx) ?: return@mapNotNull null
+            ImmutableAPI(
+                name = source.name,
+                sourcePlugin = null,
+                language = api.lang,
+                supportedTypes = api.supportedTypes.toPersistentSet(),
+                isPinned = database.general.pinnedProviders.get().contains(source.name),
+                hasMainPage = true,
+                uuid = runCatching { Uuid.parse(source.id) }.getOrDefault(Uuid.random()),
+            )
+        }
+        // Author (from the fe69 "Name - Author" label) so the home plugin
+        // selector search matches authors as well as names, e.g. searching
+        // "phisher" lists every plugin by that author.
+        return (base + customs).map { api ->
+            api.copy(author = providerLabelFor(api.name).substringAfter(" - ", "").trim())
+        }
+    }
+
+    // Plugin name + author ("Name - Author") via the existing fe69
+    // RepositoryManager.getProviderLabel(), cached per apiName.
+    private val providerLabelCache = ConcurrentHashMap<String, String>()
+
+    fun providerLabelFor(apiName: String?): String {
+        if (apiName.isNullOrBlank()) return ""
+        return providerLabelCache.getOrPut(apiName) {
+            runCatching { getApiFromNameNull(apiName)?.getProviderLabel() }
+                .getOrNull().orEmpty()
+        }
+    }
 }
 
 @Suppress("unused")
@@ -1120,57 +1188,6 @@ object HomeScreen : Screen {
                 )
             }
 
-            val bookmark = state.response.bookmark
-            if (bookmark != null) {
-                var isBookmarkShown by remember { mutableStateOf(false) }
-
-                val isNone = bookmark !in 0..4
-                IconTextButton(
-                    modifier = modifier,
-                    onClick = {
-                        isBookmarkShown = true
-                        /*onAction(
-                            HomeAction.ResultAction(
-                                SearchResponseAction(
-                                    response = state.response,
-                                    operation = SearchResponseOperation.Open
-                                )
-                            )
-                        )*/
-                    },
-                    icon = painterResource(if (isNone) R.drawable.bookmark_add else R.drawable.bookmark_added),
-                    text = stringResource(
-                        if (isNone) R.string.action_add_to_bookmarks else bookmarkString(
-                            bookmark
-                        )
-                    ),
-                )
-                if (isBookmarkShown) {
-                    SingleSelectDialog(
-                        dismiss = { isBookmarkShown = false },
-                        title = stringResource(R.string.action_add_to_bookmarks),
-                        entries =
-                            listOf(
-                                WatchType.WATCHING,
-                                WatchType.COMPLETED,
-                                WatchType.ONHOLD,
-                                WatchType.DROPPED,
-                                WatchType.PLANTOWATCH,
-                                WatchType.NONE
-                            ).associate {
-                                it.internalId to stringResource(bookmarkString(it.internalId))
-                            },
-                        selectedKey = bookmark,
-                        confirm = { key ->
-                            onAction(HomeAction.SetBookmark(response = response.copy(bookmark = key)))
-                            isBookmarkShown = false
-                        },
-                        confirmText = stringResource(R.string.ok),
-                        dismissText = stringResource(R.string.cancel),
-                    )
-                }
-            }
-
             /*if (!response.synopsis.isNullOrBlank()) {
                 IconTextButton2(
                     modifier = modifier,
@@ -1388,6 +1405,32 @@ object HomeScreen : Screen {
                 }
 
                 val settings = rememberAccountData()
+
+                // fe69 cricket-today row: toggle-gated, provider-independent.
+                val cricketScope = rememberCoroutineScope()
+                val composeContext = LocalContext.current
+                var cricketEnabled by remember { mutableStateOf(CricketLiveState.isEnabled()) }
+                val cricketCards by CricketLiveState.cards.collectAsState()
+                val cricketApiName by CricketLiveState.apiName.collectAsState()
+                DisposableEffect(Unit) {
+                    val prefs = PreferenceManager.getDefaultSharedPreferences(composeContext)
+                    val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                        if (key == LIVE_CRICKET_EVENTS_PREF_KEY) {
+                            cricketEnabled = CricketLiveState.isEnabled()
+                            if (cricketEnabled) {
+                                CricketLiveState.refresh(cricketScope, force = true)
+                            } else {
+                                CricketLiveState.clear(composeContext)
+                            }
+                        }
+                    }
+                    prefs.registerOnSharedPreferenceChangeListener(listener)
+                    onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+                }
+                LaunchedEffect(cricketEnabled) {
+                    if (cricketEnabled) CricketLiveState.refresh(cricketScope)
+                }
+
                 val lazyListState = rememberLazyListState()
                 lazyListState.IsScrolling(up = {
                     fabExpanded.value = true
@@ -1440,7 +1483,22 @@ object HomeScreen : Screen {
                     )
                 }
 
-                LazyColumn(contentPadding = contentPadding, state = lazyListState) {
+                // Swipe-down-to-refresh (fe69 local home behaviour): pulling
+                // reloads through the same Reload action as the error dialog.
+                PullToRefreshBox(
+                    isRefreshing = state.isLoading,
+                    onRefresh = {
+                        onAction(HomeAction.Reload)
+                        CricketLiveState.refresh(cricketScope, force = true)
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                LazyColumn(
+                    contentPadding = contentPadding,
+                    state = lazyListState,
+                    // fe69 home_section_spacing between row blocks
+                    verticalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
                     item("header") {
                         if (isLayout(PHONE)) {
                             PhoneHeader(state, onAction = onAction)
@@ -1493,9 +1551,12 @@ object HomeScreen : Screen {
                     }
                     if (!state.isLoading) {
                         item("continue watching") {
-                            val continueWatchingEnabled by settings.home.continueWatchingEnabled.collectAsState()
                             val continueWatching = state.continueWatching[state.accountIndex]
-                            if (continueWatchingEnabled && continueWatching != null && continueWatching.data.isNotEmpty()) {
+                            // Watch-history is the single control for this row (fe69);
+                            // its toggle lives in Player settings, hero banner below it.
+                            if (com.lagradost.cloudstream3.utils.DataStoreHelper.isWatchHistoryEnabled() &&
+                                continueWatching != null && continueWatching.data.isNotEmpty()
+                            ) {
                                 if (isLayout(PHONE or EMULATOR)) {
                                     PhoneResumeRow(
                                         showTitle = true,
@@ -1513,28 +1574,34 @@ object HomeScreen : Screen {
                                 }
                             }
                         }
-                        item("bookmarks") {
-                            val bookmarksEnabled by settings.home.bookmarksEnabled.collectAsState()
-                            val bookmarks = state.bookmarks[state.accountIndex]
-
-                            if (bookmarksEnabled && bookmarks != null && bookmarks.state.visibleOrder.isNotEmpty()) {
-                                Spacer(Modifier.height(MaterialTheme.padding.small))
-                                val activeInternalId = state.bookmarksActive.firstOrNull() ?: 0
+                        item("cricket live") {
+                        if (cricketEnabled && cricketCards.isNotEmpty()) {
+                            val cricketTitle = stringResource(R.string.live_cricket_events)
+                            val cricketRow = remember(cricketCards, cricketApiName) {
+                                ImmutableHomePageList(
+                                    order = -1,
+                                    name = cricketTitle,
+                                    page = 1,
+                                    hasNext = false,
+                                    isHorizontalImages = true,
+                                    isLoading = false,
+                                    items = cricketCards.map(ImmutableSearchResponse::from).toPersistentList(),
+                                    apiName = cricketApiName.orEmpty(),
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.primary)
+                            ) {
                                 if (isLayout(PHONE or EMULATOR)) {
-                                    PhoneBookmarkRow(
-                                        activeInternalId = activeInternalId,
-                                        data = bookmarks,
-                                        onAction = onAction
-                                    )
+                                    PhoneSearchRow(row = cricketRow, onAction = onAction, posterScale = 0.8f)
                                 } else {
-                                    TvBookmarkRow(
-                                        activeInternalId = activeInternalId,
-                                        data = bookmarks,
-                                        onAction = onAction
-                                    )
+                                    TvSearchRow(row = cricketRow, onAction = onAction, posterScale = 0.8f)
                                 }
                             }
                         }
+                    }
                         items(state.rows.sorted, key = { name -> name }) { name ->
                             val row = state.rows[name]!!
                             if (isLayout(PHONE or EMULATOR)) {
@@ -1548,6 +1615,7 @@ object HomeScreen : Screen {
                             TvLoadingRow()
                         }
                     }
+                }
                 }
 
                 state.popup?.let { popup ->
@@ -1569,7 +1637,7 @@ object HomeScreen : Screen {
         ) {
             Box(
                 modifier = Modifier
-                    .height(200.dp)
+                    .height(400.dp)
                     .fillMaxWidth()
                     .loading()
                     .fadedOutline()
@@ -1593,6 +1661,7 @@ object HomeScreen : Screen {
             Box(
                 modifier = Modifier
                     .aspectRatio(aspectRatioPhoneHero(isHorizontal))
+                    .heightIn(max = 500.dp)
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.background)
                     .loading()
@@ -1614,43 +1683,162 @@ object HomeScreen : Screen {
 
     @Composable
     fun PhoneHeroRow(row: SearchableData<Uuid, ImmutableHero>, onAction: (HomeAction) -> Unit) {
-        if (row.sorted.isEmpty()) {
+        // fe69 slider priority: currently-live cricket cards first.
+        val liveHeroCards by CricketLiveState.liveHeroCards.collectAsState()
+        val displayHeroes = remember(row.sorted, liveHeroCards) {
+            // fe69 buildHomePreviewState: live cricket cards win over plugin
+            // preview cards entirely; plugin cards show only when nothing is live.
+            if (liveHeroCards.isNotEmpty()) {
+                liveHeroCards.map { card ->
+                    ImmutableHero(
+                        response = ImmutableSearchResponse.from(card),
+                        isLoading = false,
+                        hasLoaded = true,
+                    )
+                }
+            } else {
+                row.sorted.mapNotNull { row[it] }
+            }
+        }
+
+        val liveHeroCardUrls = remember(liveHeroCards) {
+            liveHeroCards.mapTo(HashSet()) { it.url }
+        }
+
+        if (displayHeroes.isEmpty()) {
+            // fe69: slider space is permanent — reserve the hero slot (capped
+            // height) even with nothing to show, so rows below never jump.
+            val heroIsHorizontal =
+                LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = MaterialTheme.padding.medium)
+            ) {
+                val heroHeightPlaceholder = if (heroIsHorizontal) {
+                    minOf(maxWidth / aspectRatioPhoneHero(true), 450.dp)
+                } else {
+                    minOf(maxWidth / aspectRatioPhoneHero(false), 500.dp)
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(heroHeightPlaceholder)
+                        .background(grayColor)
+                        .loading()
+                )
+            }
             return
         }
 
-        val pagerState = rememberPagerState(initialPage = 0) { row.sorted.size }
+        val realCount = displayHeroes.size
+        // Virtual infinite pager like fe69: pages repeat every realCount so
+        // swiping/auto-sliding wraps seamlessly in both directions.
+        // Single card: show it once only, no virtual repetition.
+        val virtualCount = if (realCount <= 1) realCount else realCount * 1000
+        val pagerState = rememberPagerState(
+            initialPage = if (realCount <= 1) 0 else virtualCount / 2 - (virtualCount / 2 % realCount)
+        ) { virtualCount }
 
         /** Preload prev and next */
         SideEffect(pagerState.currentPage) {
-            for (index in pagerState.currentPage - 1..pagerState.currentPage + 1) {
-                val uuid = row.sorted.getOrNull(index) ?: continue
-                onAction(HomeAction.SelectHero(uuid))
+            if (realCount > 0) {
+                val realCurrent = pagerState.currentPage % realCount
+                for (delta in -1..1) {
+                    val heroItem = displayHeroes.getOrNull((realCurrent + delta).mod(realCount)) ?: continue
+                    onAction(HomeAction.SelectHero(heroItem.uuid))
+                }
+            }
+        }
+
+        // fe69 auto-slide: advance through all cards every 8s, pausing while
+        // dragging/settling or while the next card's art is still loading.
+        // Always reads the latest list (rememberUpdatedState): the old loop
+        // captured a stale list whose isLoading never cleared, so it never
+        // advanced.
+        val currentHeroes by rememberUpdatedState(displayHeroes)
+        LaunchedEffect(pagerState) {
+            while (true) {
+                delay(6_000)
+                while (true) {
+                    val heroes = currentHeroes
+                    if (heroes.size <= 1) break
+                    val nextReal = (pagerState.currentPage + 1) % heroes.size
+                    if (!pagerState.isScrollInProgress && !heroes[nextReal].isLoading) break
+                    delay(750)
+                }
+                if (currentHeroes.size > 1) {
+                    pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                }
             }
         }
 
         Column(
             verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
         ) {
-            Box(
-                contentAlignment = Alignment.BottomCenter,
-                modifier = Modifier.padding(horizontal = MaterialTheme.padding.medium)
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = MaterialTheme.padding.medium)
             ) {
+                // fe69 phone hero frame is a fixed 500dp tall; upstream's
+                // portrait aspect makes it taller than the screen on tablets.
+                val heroIsHorizontal =
+                    LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val heroHeight = if (heroIsHorizontal) {
+                    minOf(maxWidth / aspectRatioPhoneHero(true), 450.dp)
+                } else {
+                    minOf(maxWidth / aspectRatioPhoneHero(false), 500.dp)
+                }
+                val slotWideHero = maxWidth > heroHeight
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier
                         .semantics { role = Role.Carousel }
                         .fillMaxWidth()
+                        .height(heroHeight)
                         .rounded()
                         .fadedOutline()
                         .focusOutline(),
                 ) { page ->
-                    val uuid = row.sorted[page]
-                    val hero = row[uuid]!!
+                    val hero = displayHeroes.getOrNull(page % realCount) ?: return@HorizontalPager
+                    // fe69: red dot + LIVE at top-left for live cards (Hotstar/custom
+                    // cricket & sports, plus currently-live cricket matches).
+                    val isLiveHero = hero.response.url in liveHeroCardUrls ||
+                        (hero.response.apiName == CustomLiveStreamApi.SOURCE &&
+                            (hero.response.url.contains("/cricket/", ignoreCase = true) ||
+                                hero.response.url.contains("/sports/", ignoreCase = true)))
                     val interactionSource = remember { MutableInteractionSource() }
                     val isHorizontal =
                         LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-                    Box(contentAlignment = Alignment.BottomCenter) {
+                    Box(
+                        contentAlignment = Alignment.BottomCenter,
+                        modifier = Modifier.background(
+                            animateColorAsState(
+                                ambientColors[hero.response.url]
+                                    ?: MaterialTheme.colorScheme.background,
+                                animationSpec = tween(300),
+                                label = "heroAmbient",
+                            ).value
+                        ),
+                    ) {
                         val errorPainter = ColorPainter(Color.Transparent)
+                        // fe69 SliderArtImageView behaviour: art opposing the slot
+                        // orientation is shown whole over a blurred ambient copy.
+                        var fitMode by remember(page) { mutableStateOf(false) }
+                        if (!hero.isLoading &&
+                            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+                        ) {
+                            AsyncImage(
+                                model = hero.response.backgroundImageRequest(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(heroHeight)
+                                    .blur(18.dp),
+                            )
+                        }
                         AsyncImage(
                             model = when {
                                 hero.isLoading -> {
@@ -1665,17 +1853,22 @@ object HomeScreen : Screen {
                             error = errorPainter,
                             fallback = errorPainter,
                             contentDescription = hero.response.name,
-                            contentScale = ContentScale.Crop,
+                            contentScale = if (fitMode) ContentScale.Fit else ContentScale.Crop,
                             clipToBounds = true,
-                            alignment = Alignment.TopCenter,// BiasAlignment(0f, -0.5f),
+                            alignment = if (fitMode) Alignment.Center else Alignment.TopCenter,
+                            onSuccess = { state ->
+                                val intrinsic = state.painter.intrinsicSize
+                                if (intrinsic.width > 0f && intrinsic.height > 0f) {
+                                    val imageWide = intrinsic.width >= intrinsic.height
+                                    fitMode = imageWide != slotWideHero
+                                }
+                                (state.result.image as? coil3.BitmapImage)?.bitmap
+                                    ?.let { averageColorOf(it) }
+                                    ?.let { ambientColors[hero.response.url] = Color(it) }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(aspectRatioPhoneHero(isHorizontal))
-                                .background(MaterialTheme.colorScheme.background)
-                                /** This is semi transparent,
-                                 * so we actually cant remove
-                                 * MaterialTheme.colorScheme.background here */
-                                .background(grayColor)
+                                .height(heroHeight)
                                 .let { modifier ->
                                     if (hero.isLoading) {
                                         modifier.gradientEffect(shimmerColor)
@@ -1723,6 +1916,34 @@ object HomeScreen : Screen {
                                     this.translationX = maxOf(offset, 0.0f) * 300.dp.toPx()
                                 }*/
                         )
+
+                        if (isLiveHero) {
+                            Row(
+                                Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(start = 12.dp, top = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .background(Color(0xFFFF4438), CircleShape)
+                                )
+                                Text(
+                                    text = "LIVE",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = androidx.compose.ui.text.TextStyle(
+                                        shadow = Shadow(
+                                            Color.Black.copy(alpha = 0.8f),
+                                            Offset(0.5f, 0.5f),
+                                            2f
+                                        )
+                                    ),
+                                )
+                            }
+                        }
 
                         Box(
                             Modifier
@@ -1783,7 +2004,14 @@ object HomeScreen : Screen {
                             }
                             if ((!imageVisible || request == null) && !hero.isLoading) {
                                 Text(
-                                    text = hero.response.name,
+                                    text = if (isLiveHero) {
+                                        buildAnnotatedString {
+                                            withStyle(SpanStyle(color = Color(0xFFFF4438), fontSize = 14.sp)) { append("● ") }
+                                            append(hero.response.name)
+                                        }
+                                    } else {
+                                        AnnotatedString(hero.response.name)
+                                    },
                                     /** Hardcode the color as we always want white on black
                                      * no matter the theme */
                                     color = whiteColor,
@@ -1799,13 +2027,12 @@ object HomeScreen : Screen {
                         }
                     }
                 }
-                DotsIndicator(pagerState.currentPage, pagerState.settledPage, pagerState.pageCount)
+                DotsIndicator(pagerState.currentPage % realCount, pagerState.settledPage % realCount, realCount)
             }
 
             Spacer(Modifier.height(MaterialTheme.padding.extraSmall))
 
-            val uuid = row.sorted[pagerState.currentPage]
-            val hero = row[uuid]!!
+            val hero = displayHeroes[pagerState.currentPage % realCount]
 
             if (hero.isLoading) {
                 Column(
@@ -1829,6 +2056,10 @@ object HomeScreen : Screen {
                     modifier = Modifier.padding(horizontal = MaterialTheme.padding.medium)
                 ) {
                     ProvideTextStyle(MaterialTheme.typography.bodyMedium) {
+                        val providerLabel = AndroidRepository.providerLabelFor(hero.response.apiName)
+                        if (providerLabel.isNotBlank()) {
+                            Text(text = providerLabel, fontWeight = FontWeight.SemiBold)
+                        }
                         val tvType = hero.response.type
                         val contentRating = hero.response.contentRating
                         if (contentRating != null) {
@@ -1963,17 +2194,74 @@ object HomeScreen : Screen {
 
     @Composable
     fun TvHeroRow(row: SearchableData<Uuid, ImmutableHero>, onAction: (HomeAction) -> Unit) {
-        if (row.sorted.isEmpty()) {
+        // fe69 slider priority: currently-live cricket cards first.
+        val liveHeroCards by CricketLiveState.liveHeroCards.collectAsState()
+        val displayHeroes = remember(row.sorted, liveHeroCards) {
+            // fe69 buildHomePreviewState: live cricket cards win over plugin
+            // preview cards entirely; plugin cards show only when nothing is live.
+            if (liveHeroCards.isNotEmpty()) {
+                liveHeroCards.map { card ->
+                    ImmutableHero(
+                        response = ImmutableSearchResponse.from(card),
+                        isLoading = false,
+                        hasLoaded = true,
+                    )
+                }
+            } else {
+                row.sorted.mapNotNull { row[it] }
+            }
+        }
+
+        val liveHeroCardUrls = remember(liveHeroCards) {
+            liveHeroCards.mapTo(HashSet()) { it.url }
+        }
+
+        if (displayHeroes.isEmpty()) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(400.dp)
+                    .background(grayColor)
+                    .loading()
+            )
             return
         }
 
-        val pagerState = rememberPagerState(initialPage = 0) { row.sorted.size }
+        val realCount = displayHeroes.size
+        // Virtual infinite pager like fe69: pages repeat every realCount so
+        // swiping/auto-sliding wraps seamlessly in both directions.
+        // Single card: show it once only, no virtual repetition.
+        val virtualCount = if (realCount <= 1) realCount else realCount * 1000
+        val pagerState = rememberPagerState(
+            initialPage = if (realCount <= 1) 0 else virtualCount / 2 - (virtualCount / 2 % realCount)
+        ) { virtualCount }
 
         /** Preload prev and next */
         SideEffect(pagerState.currentPage) {
-            for (index in pagerState.currentPage - 1..pagerState.currentPage + 1) {
-                val uuid = row.sorted.getOrNull(index) ?: continue
-                onAction(HomeAction.SelectHero(uuid))
+            if (realCount > 0) {
+                val realCurrent = pagerState.currentPage % realCount
+                for (delta in -1..1) {
+                    val heroItem = displayHeroes.getOrNull((realCurrent + delta).mod(realCount)) ?: continue
+                    onAction(HomeAction.SelectHero(heroItem.uuid))
+                }
+            }
+        }
+
+        // fe69 auto-slide through all cards (see PhoneHeroRow).
+        val currentHeroes by rememberUpdatedState(displayHeroes)
+        LaunchedEffect(pagerState) {
+            while (true) {
+                delay(6_000)
+                while (true) {
+                    val heroes = currentHeroes
+                    if (heroes.size <= 1) break
+                    val nextReal = (pagerState.currentPage + 1) % heroes.size
+                    if (!pagerState.isScrollInProgress && !heroes[nextReal].isLoading) break
+                    delay(750)
+                }
+                if (currentHeroes.size > 1) {
+                    pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                }
             }
         }
 
@@ -1992,7 +2280,14 @@ object HomeScreen : Screen {
                 contentAlignment = Alignment.BottomCenter,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(grayColor)
+                    .background(
+                        animateColorAsState(
+                            ambientColors[displayHeroes[pagerState.currentPage % realCount].response.url]
+                                ?: grayColor,
+                            animationSpec = tween(300),
+                            label = "heroAmbientTV",
+                        ).value
+                    )
                     .rounded()
                     .onFocusChanged { newFocus ->
                         hasFocus = newFocus.hasFocus
@@ -2005,11 +2300,32 @@ object HomeScreen : Screen {
                     modifier = Modifier.semantics { role = Role.Carousel },
                     // itemSpacing = MaterialTheme.padding.medium
                 ) { page ->
-                    val uuid = row.sorted[page]
-                    val hero = row[uuid]!!
+                    val hero = displayHeroes.getOrNull(page % realCount) ?: return@HorizontalPager
+                    // fe69: red dot + LIVE at top-left for live cards (Hotstar/custom
+                    // cricket & sports, plus currently-live cricket matches).
+                    val isLiveHero = hero.response.url in liveHeroCardUrls ||
+                        (hero.response.apiName == CustomLiveStreamApi.SOURCE &&
+                            (hero.response.url.contains("/cricket/", ignoreCase = true) ||
+                                hero.response.url.contains("/sports/", ignoreCase = true)))
                     val interactionSource = remember { MutableInteractionSource() }
 
                     Box(contentAlignment = Alignment.BottomStart) {
+                        var fitMode by remember(hero.response.uuid) { mutableStateOf(false) }
+                        if (!hero.isLoading &&
+                            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+                        ) {
+                            AsyncImage(
+                                model = hero.response.backgroundImageRequest(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(
+                                        400.dp
+                                    )
+                                    .blur(18.dp),
+                            )
+                        }
                         AsyncImage(
                             model = if (hero.isLoading) {
                                 null
@@ -2022,22 +2338,28 @@ object HomeScreen : Screen {
                              * error = painterResource(R.drawable.poster),
                              * */
                             contentDescription = hero.response.name,
-                            contentScale = ContentScale.Crop,
+                            contentScale = if (fitMode) ContentScale.Fit else ContentScale.Crop,
                             clipToBounds = true,
-                            alignment = BiasAlignment(0f, -0.5f),
+                            alignment = if (fitMode) Alignment.Center else BiasAlignment(0f, -0.5f),
+                            onSuccess = { state ->
+                                val intrinsic = state.painter.intrinsicSize
+                                if (intrinsic.width > 0f && intrinsic.height > 0f) {
+                                    // TV hero slot is always wide.
+                                    fitMode = intrinsic.width < intrinsic.height
+                                }
+                                (state.result.image as? coil3.BitmapImage)?.bitmap
+                                    ?.let { averageColorOf(it) }
+                                    ?.let { ambientColors[hero.response.url] = Color(it) }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .animateContentSize()
                                 .height(
-                                    if (hasFocus) {
-                                        300.dp
-                                    } else {
-                                        200.dp
-                                    }
+                                    400.dp
                                 )
                                 .onFocusChanged { newFocus ->
                                     if (newFocus.isFocused) {
-                                        onAction(HomeAction.SelectHero(uuid))
+                                        onAction(HomeAction.SelectHero(hero.uuid))
                                     }
                                 }
                                 .let { modifier ->
@@ -2058,6 +2380,34 @@ object HomeScreen : Screen {
                                         hero.response.url, hero.response.apiName, hero.response.name
                                     )
                                 })
+
+                        if (isLiveHero) {
+                            Row(
+                                Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(start = 16.dp, top = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .background(Color(0xFFFF4438), CircleShape)
+                                )
+                                Text(
+                                    text = "LIVE",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = androidx.compose.ui.text.TextStyle(
+                                        shadow = Shadow(
+                                            Color.Black.copy(alpha = 0.8f),
+                                            Offset(0.5f, 0.5f),
+                                            2f
+                                        )
+                                    ),
+                                )
+                            }
+                        }
 
                         Box(
                             contentAlignment = Alignment.BottomStart,
@@ -2105,16 +2455,29 @@ object HomeScreen : Screen {
                         }
                     }
                 }
-                DotsIndicator(pagerState.currentPage, pagerState.settledPage, pagerState.pageCount)
+                DotsIndicator(pagerState.currentPage % realCount, pagerState.settledPage % realCount, realCount)
             }
 
             Spacer(Modifier.height(MaterialTheme.padding.extraSmall))
 
-            val uuid = row.sorted[pagerState.currentPage]
-            val hero = row[uuid]!!
+            val hero = displayHeroes[pagerState.currentPage % realCount]
 
             if (imageVisible[hero.response.uuid] != true && !hero.isLoading) {
-                Text(text = hero.response.name, style = MaterialTheme.typography.titleLarge)
+                val isLiveHero = hero.response.url in liveHeroCardUrls ||
+                    (hero.response.apiName == CustomLiveStreamApi.SOURCE &&
+                        (hero.response.url.contains("/cricket/", ignoreCase = true) ||
+                            hero.response.url.contains("/sports/", ignoreCase = true)))
+                Text(
+                    text = if (isLiveHero) {
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(color = Color(0xFFFF4438), fontSize = 14.sp)) { append("● ") }
+                            append(hero.response.name)
+                        }
+                    } else {
+                        AnnotatedString(hero.response.name)
+                    },
+                    style = MaterialTheme.typography.titleLarge
+                )
             }
 
             val isPreview = LocalInspectionMode.current
@@ -2135,6 +2498,14 @@ object HomeScreen : Screen {
                     verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
                     maxLines = 1
                 ) {
+                    val providerLabel = AndroidRepository.providerLabelFor(hero.response.apiName)
+                    if (providerLabel.isNotBlank()) {
+                        Text(
+                            text = providerLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     hero.response.contentRating?.let { tag ->
                         Tag(tag)
                     }
@@ -2248,282 +2619,6 @@ object HomeScreen : Screen {
         }
     }
 
-    fun bookmarkString(index: Int) =
-        when (index) {
-            0 -> R.string.type_watching
-            1 -> R.string.type_completed
-            2 -> R.string.type_on_hold
-            3 -> R.string.type_dropped
-            4 -> R.string.type_plan_to_watch
-            else -> R.string.type_none
-        }
-
-
-    @Composable
-    fun PhoneBookmarkRow(
-        activeInternalId: Int,
-        data: SearchableDataState<Int, ImmutableSearchResponse, ImmutableBookmarkSet>,
-        onAction: (HomeAction) -> Unit
-    ) {
-        val filteredItems = data.state.visibleOrder
-        require(filteredItems.isNotEmpty())
-
-        val pagerState = rememberPagerState(
-            initialPage = filteredItems.indexOf(activeInternalId).coerceAtLeast(0)
-        ) { filteredItems.size }
-
-        /**
-         * In the case of moving the last item from a selected row,
-         * it refocused on the last instead of crashing
-         * */
-        LaunchedEffect(filteredItems.size) {
-            if (pagerState.currentPage >= filteredItems.size) {
-                pagerState.scrollToPage(filteredItems.size - 1)
-            }
-        }
-
-        val rowExpanded = rememberSaveable { mutableStateOf(false) }
-
-        Row(
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusOutline()
-                .clickable {
-                    rowExpanded.value = true
-                }
-                .padding(
-                    top = MaterialTheme.padding.extraSmall,
-                    bottom = MaterialTheme.padding.extraSmall,
-                    end = MaterialTheme.padding.medium
-                )) {
-            HorizontalTab(
-                modifier = Modifier.weight(1.0f),
-                pagerState = pagerState,
-                size = filteredItems.size,
-                name = {
-                    stringResource(bookmarkString(filteredItems[it]))
-                },
-                containerColor = Color.Transparent,
-                edgePadding = MaterialTheme.padding.medium,
-                fillWidth = false,
-            )
-            Spacer(Modifier.width(MaterialTheme.padding.small))
-            Icon(
-                painter = painterResource(R.drawable.chevron_right),
-                contentDescription = stringResource(R.string.home_more_info)
-            )
-        }
-
-        val focusedInternalId =
-            filteredItems.getOrNull(pagerState.currentPage) ?: filteredItems.last()
-
-        LaunchedEffect(focusedInternalId) {
-            onAction(HomeAction.SetBookmarkSet(persistentSetOf(focusedInternalId)))
-        }
-
-        /*LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusGroup()
-                .focusRestorer(defaultFocusRequester),
-            horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
-            contentPadding = PaddingValues(horizontal = MaterialTheme.padding.small)
-        ) {
-            itemsIndexed(data.sorted, key = {index,internalId -> internalId}) { index, internalId ->
-                WhiteFilterChip(
-                    modifier = Modifier,
-                    selected = focusedInternalId == internalId,
-                    label = stringResource(bookmarkString(index = internalId)),
-                ) {
-                    focusedIndex = index
-                }
-            }
-        }*/
-        Spacer(Modifier.height(MaterialTheme.padding.small))
-
-        val rows = arrayOf(
-            rememberLazyListState(),
-            rememberLazyListState(),
-            rememberLazyListState(),
-            rememberLazyListState(),
-            rememberLazyListState(),
-            rememberLazyListState()
-        )
-
-        key("bookmark id" to activeInternalId) {
-            val alpha = remember { Animatable(0f) }
-            LaunchedEffect(Unit) {
-                alpha.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween()
-                )
-            }
-            Box(modifier = Modifier.graphicsLayer { this.alpha = alpha.value }) {
-                PhoneResumeRow(
-                    showTitle = false,
-                    listState = rows[activeInternalId],
-                    title =
-                        stringResource(bookmarkString(activeInternalId)),
-                    row = data.internalData,
-                    onAction = onAction,
-                    rowExpanded = rowExpanded,
-                )
-            }
-        }
-    }
-
-    //@OptIn(ExperimentalFoundationApi::class)
-    @Composable
-    fun TvBookmarkRow(
-        data: SearchableDataState<Int, ImmutableSearchResponse, ImmutableBookmarkSet>,
-        activeInternalId: Int,
-        onAction: (HomeAction) -> Unit
-    ) {
-        Column(
-            modifier = Modifier.focusGroup(),
-            verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.medium)
-        ) {
-            //al pxValue = with(LocalDensity.current) { MaterialTheme.padding.medium.toPx() }
-            //val newBringIntoViewSpec = remember(pxValue) { LeftAlignedFocusFollower(pxValue) }
-
-            var focusedIndex by rememberSaveable {
-                mutableIntStateOf(
-                    data.state.visibleOrder.indexOf(
-                        activeInternalId
-                    ).coerceAtLeast(0)
-                )
-            }
-
-            val listState = rememberLazyListState(focusedIndex)
-            val scope = rememberCoroutineScope()
-            val filteredItems = data.state.visibleOrder
-
-            val focusedInternalId = filteredItems.getOrNull(focusedIndex) ?: filteredItems.last()
-            SideEffect(focusedInternalId) {
-                onAction(HomeAction.SetBookmarkSet(persistentSetOf(focusedInternalId)))
-            }
-
-            //CompositionLocalProvider(LocalBringIntoViewSpec provides newBringIntoViewSpec) {
-            val defaultFocusRequester = remember { FocusRequester() }
-            // Box {
-            val hasFocus = remember { mutableStateOf(false) }
-            LazyRow(
-                state = listState,
-                horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
-                contentPadding = PaddingValues(horizontal = MaterialTheme.padding.medium),
-                modifier = Modifier
-                    .focusRestorer(defaultFocusRequester)
-                    .onFocusChanged { newFocus ->
-                        hasFocus.value = newFocus.hasFocus
-                    }
-            ) {
-                itemsIndexed(filteredItems, key = { _, i -> i }) { index, internalId ->
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                focusedIndex = index
-                                listState.scrollToItem(index = index)
-                            }
-                        },
-                        colors =
-                            if (focusedIndex == index) {
-                                if (hasFocus.value) {
-                                    Colors.whiteButton
-                                } else {
-                                    Colors.blackButton
-                                }
-                            } else {
-                                Colors.blackTransparentButton
-                            },
-                        modifier = Modifier
-                            .let { modifier ->
-                                if (focusedIndex == index) {
-                                    modifier.focusRequester(defaultFocusRequester)
-                                } else {
-                                    modifier
-                                }
-                            }
-                            .onFocusChanged { newFocus ->
-                                if (newFocus.hasFocus) {
-                                    focusedIndex = index
-                                }
-                            },
-                    ) {
-                        Text(text = stringResource(bookmarkString(index = internalId)))
-                    }
-                }
-                /*item("tail") {
-                    Spacer(modifier = Modifier.width(LocalWindowInfo.current.containerSize.width.dp))
-                }*/
-            }
-
-            /*Row {
-                Spacer(modifier = Modifier.width(MaterialTheme.padding.medium))
-                Button(
-                    onClick = {},
-                    enabled = false,
-                    colors =
-                        if (hasFocus.value) {
-                            ButtonColors(
-                                containerColor = MaterialTheme.colorScheme.onBackground,
-                                contentColor = MaterialTheme.colorScheme.surfaceVariant,
-                                disabledContainerColor = MaterialTheme.colorScheme.onBackground,
-                                disabledContentColor = MaterialTheme.colorScheme.surfaceVariant
-                            )
-                        } else {
-                            ButtonColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                contentColor = MaterialTheme.colorScheme.onBackground,
-                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                disabledContentColor = MaterialTheme.colorScheme.onBackground
-                            )
-                        },
-                ) {
-                    Text(text = stringResource(bookmarkString(index = focusedInternalId)))
-                }
-            }*/
-            //}
-            //}
-
-            val rowListState =
-                rememberSaveable(activeInternalId, saver = LazyListState.Saver) { LazyListState() }
-
-            /*val rows = arrayOf(
-                rememberLazyListState(),
-                rememberLazyListState(),
-                rememberLazyListState(),
-                rememberLazyListState(),
-                rememberLazyListState(),
-                rememberLazyListState()
-            )*/
-
-
-            /**
-             * Key is needed to reset to focus
-             * between two different compositions of different rows.
-             * */
-            key("bookmark id" to activeInternalId) {
-                val alpha = remember { Animatable(0f) }
-                LaunchedEffect(Unit) {
-                    alpha.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween()
-                    )
-                }
-                Box(modifier = Modifier.graphicsLayer { this.alpha = alpha.value }) {
-                    TvResumeRow(
-                        showTitle = false,
-                        listState = rowListState,
-                        title = stringResource(bookmarkString(activeInternalId)),
-                        row = data.internalData,
-                        onAction = onAction,
-                    )
-                }
-            }
-        }
-    }
 
     @Composable
     fun TvResumeRow(
@@ -2543,7 +2638,8 @@ object HomeScreen : Screen {
             items = row.sorted,
             key = { _, id -> id },
             transform = { id -> row[id]!! },
-            onAction = onAction
+            onAction = onAction,
+            posterScale = 0.8f
         )
     }
 
@@ -2583,7 +2679,8 @@ object HomeScreen : Screen {
             items = row.sorted,
             key = { _, id -> id },
             transform = { id -> row[id]!! },
-            onAction = onAction
+            onAction = onAction,
+            posterScale = 0.8f
         )
     }
 
@@ -2591,6 +2688,7 @@ object HomeScreen : Screen {
     fun TvSearchRow(
         row: ImmutableHomePageList,
         onAction: (HomeAction) -> Unit,
+        posterScale: Float = 1f,
     ) {
         TvRow(
             rowName = row.name,
@@ -2601,7 +2699,8 @@ object HomeScreen : Screen {
             items = row.items,
             key = { _, item -> item.uuid },
             transform = { response -> response },
-            onAction = onAction
+            onAction = onAction,
+            posterScale = posterScale
         )
     }
 
@@ -2610,6 +2709,7 @@ object HomeScreen : Screen {
         row: ImmutableHomePageList,
         rowExpanded: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
         onAction: (HomeAction) -> Unit,
+        posterScale: Float = 1f,
     ) {
         PhoneRow(
             rowExpanded = rowExpanded,
@@ -2622,6 +2722,7 @@ object HomeScreen : Screen {
             key = { _, item -> item.uuid },
             transform = { response -> response },
             onAction = onAction,
+            posterScale = posterScale
         )
     }
 
@@ -2638,7 +2739,8 @@ object HomeScreen : Screen {
         items: PersistentList<T>,
         key: (Int, T) -> V,
         transform: (T) -> ImmutableSearchResponse,
-        onAction: (HomeAction) -> Unit
+        onAction: (HomeAction) -> Unit,
+        posterScale: Float = 1f
     ) {
         val searchAction = remember<(SearchResponseAction) -> Unit>(onAction) {
             { item ->
@@ -2706,8 +2808,8 @@ object HomeScreen : Screen {
                     )
                 }
 
-                val posterWidth = posterWidth(isHorizontal)
-                val imageSize = calculateImageSize(isHorizontal)
+                val posterWidth = posterWidth(isHorizontal) * posterScale
+                val imageSize = calculateImageSize(isHorizontal, posterScale)
 
                 if (items.isEmpty()) {
                     Text(
@@ -2819,8 +2921,8 @@ object HomeScreen : Screen {
                     onAction(HomeAction.Expand(rowName))
                 }
             }
-            val posterWidth = posterWidth(isHorizontal)
-            val imageSize = calculateImageSize(isHorizontal)
+            val posterWidth = posterWidth(isHorizontal) * posterScale
+            val imageSize = calculateImageSize(isHorizontal, posterScale)
             val focusRequester = remember { FocusRequester() }
             val touchSlop = LocalViewConfiguration.current.touchSlop
             CompositionLocalProvider(LocalViewConfiguration provides (object :
@@ -2890,7 +2992,8 @@ object HomeScreen : Screen {
         items: PersistentList<T>,
         key: (Int, T) -> V,
         transform: (T) -> ImmutableSearchResponse,
-        onAction: (HomeAction) -> Unit
+        onAction: (HomeAction) -> Unit,
+        posterScale: Float = 1f
     ) {
         val searchAction = remember<(SearchResponseAction) -> Unit>(onAction) {
             { item ->
@@ -2898,8 +3001,8 @@ object HomeScreen : Screen {
             }
         }
 
-        val posterWidth = posterWidth(isHorizontal)
-        val imageSize = calculateImageSize(isHorizontal)
+        val posterWidth = posterWidth(isHorizontal) * posterScale
+        val imageSize = calculateImageSize(isHorizontal, posterScale)
         val pxValue = with(LocalDensity.current) { MaterialTheme.padding.medium.toPx() }
         val newBringIntoViewSpec = remember(pxValue) { LeftAlignedFocusFollower(pxValue) }
         CompositionLocalProvider(LocalBringIntoViewSpec provides newBringIntoViewSpec) {
@@ -3172,36 +3275,98 @@ object HomeScreen : Screen {
             text = {
                 val settings = rememberAccountData()
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    SwitchPreferenceWidget(
-                        preference = settings.home.heroEnabled,
-                        title = stringResource(R.string.hero),
-                        modifier = Modifier.rounded()
-                    )
-                    SwitchPreferenceWidget(
-                        preference = settings.home.continueWatchingEnabled,
-                        title = stringResource(R.string.continue_watching),
-                        modifier = Modifier.rounded()
-                    )
-                    SwitchPreferenceWidget(
-                        preference = settings.home.bookmarksEnabled,
-                        title = stringResource(R.string.error_bookmarks_text),
-                        modifier = Modifier.rounded()
-                    )
-
                     val removedRows by settings.home.removedRows.collectAsState()
-                    for ((apiName, name) in state.rowsOrdered) {
-                        val id = "$apiName/$name"
+                    // Hidden rows listed too (fe69): local hidden categories and
+                    // upstream removed rows for the active provider, so they can
+                    // be re-enabled right here. Both persist and restore via
+                    // backup (home_hidden_categories_v2 / rebuild_prefs).
+                    var hiddenRevision by remember { mutableIntStateOf(0) }
+                    val editContext = LocalContext.current
+                    val activeApiName = state.activeApi
+                    val localHiddenCategories =
+                        remember(activeApiName, hiddenRevision) {
+                            val api = activeApiName?.let { getApiFromNameNull(it) }
+                            if (api == null) {
+                                emptyList()
+                            } else {
+                                HomeCategorySettings.hiddenFor(
+                                    editContext,
+                                    HomeCategorySettings.providerKey(api)
+                                )
+                            }
+                        }
+                    val upstreamRemovedRows = removedRows.filter { id ->
+                        id.startsWith("$activeApiName/") &&
+                            state.rowsOrdered.none { (apiName, name) -> id == "$apiName/$name" }
+                    }
+                    if (localHiddenCategories.isNotEmpty() || upstreamRemovedRows.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.home_categories_filter_hidden_categories),
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.padding(MaterialTheme.padding.medium)
+                        )
+                    }
+                    for (category in localHiddenCategories) {
+                        SwitchPreferenceWidget(
+                            title = category,
+                            checked = false,
+                            onCheckedChanged = { isChecked ->
+                                if (isChecked) {
+                                    val api = activeApiName?.let { getApiFromNameNull(it) }
+                                    if (api != null) {
+                                        HomeCategorySettings.setHidden(
+                                            editContext,
+                                            HomeCategorySettings.providerKey(api),
+                                            category,
+                                            false
+                                        )
+                                        hiddenRevision++
+                                        AndroidRepository.reloadHomepage.trySend(Unit)
+                                    }
+                                }
+                            },
+                            modifier = Modifier.rounded()
+                        )
+                    }
+                    for (id in upstreamRemovedRows) {
+                        val name = id.substringAfter("/")
                         SwitchPreferenceWidget(
                             title = name,
-                            checked = !removedRows.contains(id),
+                            checked = false,
                             onCheckedChanged = { isChecked ->
-                                settings.home.removedRows.set(
-                                    if (isChecked) {
-                                        removedRows - id
-                                    } else {
-                                        removedRows + id
-                                    }
-                                )
+                                if (isChecked) {
+                                    settings.home.removedRows.set(removedRows - id)
+                                    AndroidRepository.reloadHomepage.trySend(Unit)
+                                }
+                            },
+                            modifier = Modifier.rounded()
+                        )
+                    }
+                    for ((apiName, name) in state.rowsOrdered) {
+                        // Visible-row toggles write the SAME permanent local
+                        // hidden store as Customisation -> Home categories
+                        // (home_hidden_categories_v2, backed up), so hide/show
+                        // from either place stays in sync and restores.
+                        val rowApi = remember(apiName, hiddenRevision) {
+                            getApiFromNameNull(apiName)
+                        }
+                        val rowProviderKey = rowApi?.let { HomeCategorySettings.providerKey(it) }
+                        val rowHidden = rowProviderKey != null &&
+                            HomeCategorySettings.isHidden(editContext, rowProviderKey, name)
+                        SwitchPreferenceWidget(
+                            title = name,
+                            checked = !rowHidden,
+                            onCheckedChanged = { isChecked ->
+                                if (rowProviderKey != null) {
+                                    HomeCategorySettings.setHidden(
+                                        editContext,
+                                        rowProviderKey,
+                                        name,
+                                        !isChecked
+                                    )
+                                    hiddenRevision++
+                                    AndroidRepository.reloadHomepage.trySend(Unit)
+                                }
                             },
                             modifier = Modifier.rounded()
                         )
@@ -3478,8 +3643,6 @@ object HomeScreen : Screen {
         selectedAPIName: String?,
         onAction: (HomeAction) -> Unit,
     ) {
-        val defaultFocusRequester: FocusRequester = remember { FocusRequester() }
-
         AlertDialog(
             containerColor = MaterialTheme.colorScheme.background,
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -3491,7 +3654,18 @@ object HomeScreen : Screen {
             },
             dismissButton = {},
             text = {
-                LazyColumn {
+                val firstIndex =
+                    dialog.data.sorted.indexOfFirst { dialog.data[it]?.name == selectedAPIName }
+                val listState: LazyListState = rememberLazyListState(
+                    if (firstIndex != -1) {
+                        firstIndex + 2
+                    } else {
+                        0
+                    }
+                )
+                val defaultFocusRequester = remember { FocusRequester() }
+
+                LazyColumn(state = listState, modifier = Modifier.focusRestorer(defaultFocusRequester)) {
                     item {
                         val textState = rememberTextFieldState()
                         SideEffect(textState.text) {
@@ -3502,11 +3676,12 @@ object HomeScreen : Screen {
                     }
 
                     item {
+                        val defaultHorizontalFocusRequester = remember { FocusRequester() }
                         LazyRow(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusGroup()
-                                .focusRestorer(defaultFocusRequester),
+                                .focusRestorer(defaultHorizontalFocusRequester),
                             horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
                             contentPadding = PaddingValues(horizontal = MaterialTheme.padding.small)
                         ) {
@@ -3517,7 +3692,7 @@ object HomeScreen : Screen {
                                 }
                                 val modifier = if (first) {
                                     first = false
-                                    Modifier.focusRequester(defaultFocusRequester)
+                                    Modifier.focusRequester(defaultHorizontalFocusRequester)
                                 } else {
                                     Modifier
                                 }
@@ -3551,7 +3726,13 @@ object HomeScreen : Screen {
                     items(dialog.data.sorted, key = { uuid -> uuid }) { uuid ->
                         val api = dialog.data[uuid]!!
                         val isSelected = selectedAPIName == api.name
-                        val (backgroundFocusRequester, button1FocusRequester, button2FocusRequester) = remember { FocusRequester.createRefs() }
+                        val (defaultBackgroundFocusRequester, button1FocusRequester, button2FocusRequester) = remember { FocusRequester.createRefs() }
+
+                        val backgroundFocusRequester = if(isSelected) {
+                            defaultFocusRequester
+                        } else {
+                            defaultBackgroundFocusRequester
+                        }
 
                         val interactionSource = remember { MutableInteractionSource() }
 
@@ -3601,16 +3782,26 @@ object HomeScreen : Screen {
                                 } else {
                                     Spacer(modifier = Modifier.size(24.dp))
                                 }
-                                Text(
-                                    text = api.name,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.onBackground
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(MaterialTheme.padding.medium)
-                                )
+                                Column(modifier = Modifier.padding(MaterialTheme.padding.medium)) {
+                                    Text(
+                                        text = api.name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onBackground
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                    val authorLabel = AndroidRepository.providerLabelFor(api.name)
+                                        .substringAfter(" - ", "").trim()
+                                    if (authorLabel.isNotBlank()) {
+                                        Text(
+                                            text = authorLabel,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
 
                             val settings =

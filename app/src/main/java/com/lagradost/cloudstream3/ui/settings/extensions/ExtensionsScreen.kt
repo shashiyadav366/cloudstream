@@ -661,10 +661,30 @@ object ExtensionsScreen : Screen {
          * The highlight is never in the viewmodel as it is a view issue.
          * */
         var highLight by highLightState
+        // Same plugin published by several repositories appears once here
+        // (installed instance wins), instead of once per mirror repository.
+        val visiblePluginUuids = remember(state.plugins) {
+            val installedNames = state.plugins.data.values
+                .mapNotNull {
+                    if (it.downloadLocation != null) it.info.internalName.lowercase() else null
+                }
+                .toSet()
+            val seen = HashSet<String>()
+            state.plugins.sorted.filter { uuid ->
+                val plugin = state.plugins[uuid] ?: return@filter false
+                val key = plugin.info.internalName.lowercase()
+                val isInstalledCopy = plugin.downloadLocation != null
+                val keep = when {
+                    key in installedNames -> isInstalledCopy
+                    else -> true
+                }
+                keep && seen.add(key)
+            }
+        }
         LaunchedEffect(highLight) {
             if (highLight == null) return@LaunchedEffect
             val list = if (state.searchPlugins) {
-                state.plugins.sorted
+                visiblePluginUuids
             } else {
                 state.repositories.sorted
             }
@@ -731,7 +751,7 @@ object ExtensionsScreen : Screen {
                     )
                 }
 
-                items(items = state.plugins.sorted, key = { uuid -> uuid }) { uuid ->
+                items(items = visiblePluginUuids, key = { uuid -> uuid }) { uuid ->
                     val plugin = state.plugins[uuid]!!
                     val isHighlighted = uuid == highLight
                     CompositionLocalProvider(

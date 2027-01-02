@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
@@ -52,6 +53,7 @@ fun CloudStreamThemeAppSettings(content: @Composable () -> Unit) {
     val posterShowTitle by settings.ui.posterShowTitle.collectAsState()
     val posterShowEpisode by settings.ui.posterShowEpisode.collectAsState()
     val posterSize by settings.ui.posterSize.collectAsState()
+    SideEffect { POSTER_SCALE = 1f + posterSize * 0.1f }
     val posterShowRating by settings.ui.posterShowRating.collectAsState()
     val bottomTitle by settings.ui.bottomTitle.collectAsState()
 
@@ -78,13 +80,13 @@ fun CloudStreamThemeAppSettings(content: @Composable () -> Unit) {
                 star = rememberVectorAsBitmap(Res.drawable.star_filled, TINY_SIZE, TINY_SIZE),
                 verticalFallbackPoster = rememberVectorAsBitmap(
                     Res.drawable.poster,
-                    VERTICAL_POSTER_WIDTH,
-                    VERTICAL_POSTER_WIDTH / VERTICAL_ASPECT_RATIO
+                    posterWidth(false),
+                    posterWidth(false) / VERTICAL_ASPECT_RATIO
                 ),
                 horizontalFallbackPoster = rememberVectorAsBitmap(
                     Res.drawable.poster_horizontal,
-                    HORIZONTAL_POSTER_WIDTH,
-                    HORIZONTAL_POSTER_WIDTH / HORIZONTAL_ASPECT_RATIO
+                    posterWidth(true),
+                    posterWidth(true) / HORIZONTAL_ASPECT_RATIO
                 )
             )
         ) {

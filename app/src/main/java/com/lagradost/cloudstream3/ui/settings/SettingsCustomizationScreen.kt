@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.plugins.NsfwPluginManager
 import com.lagradost.cloudstream3.providers.customlivestream.CustomLiveStreamVisibility
+import com.lagradost.cloudstream4.rememberAccountData
 import com.lagradost.cloudstream4.rememberAppSettings
 import com.mihon.presentation.settings.Preference
 import com.mihon.presentation.settings.SearchableSettings
@@ -21,6 +22,7 @@ object SettingsCustomizationScreen : SearchableSettings {
     @Composable
     override fun getPreferences(): List<Preference> {
         val settings = rememberAppSettings()
+        val accountSettings = rememberAccountData()
         return persistentListOf(
             Preference.PreferenceGroup(
                 title = stringResource(R.string.customization_home_title),
@@ -51,6 +53,8 @@ object SettingsCustomizationScreen : SearchableSettings {
             Preference.PreferenceGroup(
                 title = stringResource(R.string.title_home),
                 preferenceItems = persistentListOf(
+                    // New-home (Compose) sections, mirroring the upstream home
+                    // edit-menu toggles so fe69 customization controls the new UI.
                     Preference.PreferenceItem.SwitchPreference(
                         title = stringResource(R.string.live_cricket_events),
                         subtitle = stringResource(R.string.live_cricket_events_summary),

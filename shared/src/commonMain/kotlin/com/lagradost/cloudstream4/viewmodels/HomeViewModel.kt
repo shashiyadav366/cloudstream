@@ -272,7 +272,7 @@ data class DerivedMainAPIState(
 @Immutable
 data class FilterMainPageAPI(
     val tvTypes: PersistentSet<TvType> = TvType.entries.toSet().toPersistentSet(),
-    val query: FilterByQuery<ImmutableAPI> = FilterByQuery("") { it.name },
+    val query: FilterByQuery<ImmutableAPI> = FilterByQuery("") { "${it.name} ${it.author}" },
 ) : Function1<ImmutableAPI, Boolean> {
     override fun invoke(api: ImmutableAPI): Boolean = api.hasMainPage &&
             query(api) &&
@@ -332,6 +332,8 @@ data class ImmutableAPI(
     val supportedTypes: PersistentSet<TvType>,
     val isPinned: Boolean,
     val hasMainPage: Boolean,
+    /** Repository author (e.g. "phisher98"), populated app-side; searched too. */
+    val author: String = "",
     override val uuid: Uuid = Uuid.random()
 ) : UniqueItem
 
@@ -681,7 +683,7 @@ class HomeViewModel(val repository: PlatformRepository, val db: Database) :
                                         SearchableDataState.from(
                                             data = persistentMapOf(),
                                             state = ImmutableBookmarkSet.zero,
-                                            sortedBy = sortByLong { it.updateTime ?: 0L },
+                                            sortedBy = sortByLong { -(it.updateTime ?: 0L) },
                                             filteredBy = {
                                                 it.bookmark != null && bookmarksActive.contains(
                                                     it.bookmark

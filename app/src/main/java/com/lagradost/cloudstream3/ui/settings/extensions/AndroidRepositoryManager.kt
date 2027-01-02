@@ -17,6 +17,7 @@ import com.lagradost.cloudstream3.plugins.PluginManager.getPluginPath
 import com.lagradost.cloudstream3.plugins.PluginManager.getPluginSanitizedFileName
 import com.lagradost.cloudstream3.plugins.PluginManager.unloadPlugin
 import com.lagradost.cloudstream3.plugins.RepositoryManager.ONLINE_PLUGINS_FOLDER
+import com.lagradost.cloudstream3.plugins.RepositoryManager.getRepositoryAuthor
 import com.lagradost.cloudstream3.plugins.RepositoryManager.PREBUILT_REPOSITORIES
 import com.lagradost.cloudstream3.plugins.RepositoryManager.addRepository
 import com.lagradost.cloudstream3.plugins.RepositoryManager.convertRawGitUrl
@@ -217,7 +218,7 @@ object AndroidRepositoryManager : RepositoryManager {
                             pluginUrl = data.url,
                             repositoryTypes = emptyList(),
                         ).toPersistentList(),
-                        authors = persistentListOf(),
+                        authors = listOfNotNull(getRepositoryAuthor(repositoryUrl)).toPersistentList(),
                         status = 1,
                         iconUrl = null,
                         language = null,
@@ -335,7 +336,7 @@ object AndroidRepositoryManager : RepositoryManager {
                         pluginUrl = null,
                         repositoryTypes = emptyList(),
                     ).toPersistentList(),
-                    authors = persistentListOf(),
+                    authors = listOfNotNull(getRepositoryAuthor(plugin.url)).toPersistentList(),
                     status = 1,
                     iconUrl = null,
                     language = null,

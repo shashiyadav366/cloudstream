@@ -23,6 +23,8 @@ import com.google.android.material.navigation.NavigationBarItemView
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getActivity
 import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.ui.APIRepository.Companion.noneApi
+import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
+import com.lagradost.cloudstream3.plugins.RepositoryManager.getProviderLabel
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainActivity
@@ -339,6 +341,10 @@ private val previewViewpagerText: ViewGroup =
 private val previewTitleHolder: View? =
     itemView.findViewById(R.id.home_preview_title_holder)
 
+/** Hero title + provider block overlaid on the phone slider. Absent on TV. */
+private val previewTitleBlock: View? =
+    itemView.findViewById(R.id.home_preview_title_block)
+
 // private val previewHeader: FrameLayout = itemView.findViewById(R.id.home_preview)
 private val resumeHolder: View =
     itemView.findViewById(R.id.home_watch_holder)
@@ -425,6 +431,11 @@ private val homeNonePadding: View =
                 }
 
                 homePreviewText.text = cleanSliderTitle(item.name).html()
+                val providerLabel = runCatching {
+                    getApiFromNameNull(item.apiName)?.getProviderLabel()
+                }.getOrNull().orEmpty()
+                homePreviewProvider.text = providerLabel
+                homePreviewProvider.isVisible = providerLabel.isNotBlank()
                 homePreviewText.setLiveDotIndicator(item.isLiveDotCard())
                 populateChips(
                     homePreviewTags,
@@ -452,6 +463,13 @@ private val homeNonePadding: View =
             }
             (binding as? FragmentHomeHeadBinding)?.apply {
                 //homePreviewImage.setImage(item.posterUrl, item.posterHeaders)
+
+                homePreviewTitle.text = cleanSliderTitle(item.name).html()
+                val providerLabel = runCatching {
+                    getApiFromNameNull(item.apiName)?.getProviderLabel()
+                }.getOrNull().orEmpty()
+                homePreviewProvider.text = providerLabel
+                homePreviewProvider.isVisible = providerLabel.isNotBlank()
 
                 homePreviewPlay.setOnClickListener { view ->
                     viewModel.click(
@@ -715,6 +733,7 @@ private val homeNonePadding: View =
                     val previousPosition =
                         previewAdapter.realPosition(previewViewpager.currentItem)
                     previewAdapter.submitList(items)
+                    previewTitleBlock?.isVisible = true
                     // Warm every card's artwork now so the first swipe to each
                     // page (and auto-slide) does not wait on its decode.
                     previewAdapter.preloadArt(previewViewpager.context)
@@ -773,6 +792,7 @@ private val homeNonePadding: View =
                 }
 
                 state.isLoading -> {
+                    previewTitleBlock?.isGone = true
                     previewViewpager.isGone = true
                     // Phone: home_preview_viewpager_text is the outer 500dp frame and
                     // stays visible around the shimmer. TV: it is the text overlay
@@ -792,6 +812,7 @@ private val homeNonePadding: View =
                     homePreviewShimmer?.stopShimmer()
                     homePreviewShimmer?.isGone = true
                     previewAdapter.submitList(listOf())
+                    previewTitleBlock?.isGone = true
                     previewViewpager.setCurrentItem(0, false)
                     previewViewpager.isVisible = false
                     if (binding is FragmentHomeHeadTvBinding) {

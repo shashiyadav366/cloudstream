@@ -27,6 +27,54 @@
 
         <include layout="@layout/loading_hero_banner" />
 
+        <!-- Hero title + plugin/author label over the slider art (Play/Info row below). -->
+        <LinearLayout
+            android:id="@+id/home_preview_title_block"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
+            android:layout_marginBottom="104dp"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingHorizontal="16dp"
+            android:visibility="gone"
+            tools:visibility="visible">
+
+            <TextView
+                android:id="@+id/home_preview_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="2"
+                android:shadowColor="#B0000000"
+                android:shadowDx="0"
+                android:shadowDy="2"
+                android:shadowRadius="4"
+                android:textColor="#E9EAEE"
+                android:textSize="22sp"
+                android:textStyle="bold"
+                tools:text="Hero title" />
+
+            <TextView
+                android:id="@+id/home_preview_provider"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="1"
+                android:shadowColor="#B0000000"
+                android:shadowDx="0"
+                android:shadowDy="2"
+                android:shadowRadius="4"
+                android:textColor="#B3FFFFFF"
+                android:textSize="12sp"
+                android:visibility="gone"
+                tools:text="Provider - Author"
+                tools:visibility="visible" />
+        </LinearLayout>
+
         <!-- Search / refresh / profile header -->
         <LinearLayout
             android:id="@+id/home_padding"

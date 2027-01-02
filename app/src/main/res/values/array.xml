@@ -31,6 +31,8 @@
         <item>DNS.SB (DoT)</item>
         <item>DNS.WATCH (DoT)</item>
         <item>Canadian Shield (DoT)</item>
+        <item>Google (IP)</item>
+        <item>Cloudflare (IP)</item>
     </array>
     <array name="dns_pref_values">
         <item>0</item>
@@ -49,6 +51,8 @@
         <item>13</item>
         <item>14</item>
         <item>15</item>
+        <item>16</item>
+        <item>17</item>
     </array>
 
     <array name="apk_installer_pref">

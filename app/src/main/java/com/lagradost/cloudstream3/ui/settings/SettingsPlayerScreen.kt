@@ -29,6 +29,7 @@ import com.lagradost.cloudstream4.compose.EMULATOR
 import com.lagradost.cloudstream4.compose.PHONE
 import com.lagradost.cloudstream4.compose.TV
 import com.lagradost.cloudstream4.compose.isLayout
+import com.lagradost.cloudstream4.rememberAccountData
 import com.lagradost.cloudstream4.rememberAppSettings
 import com.mihon.presentation.settings.Preference
 import com.mihon.presentation.settings.SearchableSettings
@@ -46,6 +47,7 @@ object SettingsPlayerScreen : SearchableSettings {
     @Composable
     override fun getPreferences(): List<Preference> {
         val settings = rememberAppSettings()
+        val accountSettings = rememberAccountData()
 
         val context = LocalContext.current
         val defaultPlayerName = stringResource(R.string.player_settings_play_in_app)
@@ -282,6 +284,12 @@ object SettingsPlayerScreen : SearchableSettings {
                         title = stringResource(R.string.watch_history_settings),
                         subtitle = stringResource(R.string.watch_history_settings_des),
                         icon = painterResource(R.drawable.history_toggle_off_24px)
+                    ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        preference = accountSettings.home.heroEnabled,
+                        title = stringResource(R.string.hero),
+                        subtitle = stringResource(R.string.hero),
+                        icon = painterResource(R.drawable.poster)
                     ),
                 ),
             ),

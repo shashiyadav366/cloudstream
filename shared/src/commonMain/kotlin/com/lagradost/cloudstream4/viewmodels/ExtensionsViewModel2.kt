@@ -143,7 +143,11 @@ data class PluginSortBy(
                     query
                 )
             } ?: 0
-        return maxOf(score1, score2)
+        val score3 = Levenshtein.partialRatio(
+            plugin.info.authors.joinToString(" ").lowercase(),
+            query
+        )
+        return maxOf(score1, score2, score3)
     }
 }
 
@@ -168,7 +172,15 @@ data class PluginFilterByQuery(
                 )
             }
 
-        return score2 != null && score2 > ratio
+        if (score2 != null && score2 > ratio) return true
+
+        // Author match: searching an author name (e.g. "phisher") should
+        // return every extension by that author, not only name matches.
+        val authorScore = Levenshtein.partialRatio(
+            value.info.authors.joinToString(" ").lowercase(),
+            query
+        )
+        return authorScore > ratio
     }
 
     override fun equals(other: Any?): Boolean {

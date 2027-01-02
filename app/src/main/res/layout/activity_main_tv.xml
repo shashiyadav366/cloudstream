@@ -21,11 +21,29 @@
             app:layout_constraintBottom_toTopOf="@+id/cast_mini_controller_holder"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintTop_toBottomOf="@+id/nav_top_view"
             app:navGraph="@navigation/mobile_navigation" />
 
+        <!-- TV top toolbar (replaces the left rail): labelled destinations
+             incl. Browser, same menu as phone bottom nav. -->
+        <com.google.android.material.bottomnavigation.BottomNavigationView
+            android:id="@+id/nav_top_view"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:background="?attr/primaryGrayBackground"
+            app:itemIconTint="@color/item_select_color_tv"
+            app:itemTextColor="@color/item_select_color_tv"
+            app:labelVisibilityMode="labeled"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent"
+            app:menu="@menu/bottom_nav_menu" />
+
+        <!-- Kept in the hierarchy for view binding (ActivityMainBinding.bind
+             on the TV root requires it); visibility is driven by code. -->
         <com.google.android.material.navigationrail.NavigationRailView
             android:id="@+id/nav_rail_view"
+            android:visibility="gone"
             android:layout_width="wrap_content"
             android:layout_height="match_parent"
             android:background="?attr/primaryGrayBackground"

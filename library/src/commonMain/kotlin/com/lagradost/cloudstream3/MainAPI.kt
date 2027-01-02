@@ -2129,6 +2129,16 @@ interface LoadResponse {
             this.actors = actors?.map { ActorData(Actor(it)) }
         }
 
+        /**
+         * Compat alias for extensions compiled against newer API revisions
+         * that renamed the name-list overload to addActorsString
+         * (NoSuchMethodError: addActorsString(LoadResponse, List) otherwise).
+         */
+        @JvmName("addActorsString")
+        fun LoadResponse.addActorsString(actors: List<String>?) {
+            this.actors = actors?.map { ActorData(Actor(it)) }
+        }
+
         @JvmName("addActors")
         fun LoadResponse.addActors(actors: List<Pair<Actor, String?>>?) {
             this.actors = actors?.map { (actor, role) -> ActorData(actor, roleString = role) }
